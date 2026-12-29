@@ -1,0 +1,8 @@
+[package]
+name = "gittorrent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gittorrent-net = { path = "../net" }

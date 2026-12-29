@@ -1,0 +1,29 @@
+# Nothing in this workspace may open a network socket or look up a hostname.
+# Even the transport layer needs no exception: Arti opens its connections to Tor
+# inside its own crates. Unix sockets are allowed, since they never leave the
+# computer. scripts/check.sh enforces this list even where code uses #[allow].
+# Entries for crates that aren't dependencies yet have no effect until they are.
+
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "direct connection: use the Transport trait" },
+    { path = "std::net::TcpListener", reason = "direct connection: use the Transport trait" },
+    { path = "std::net::UdpSocket", reason = "direct connection: use the Transport trait" },
+    { path = "tokio::net::TcpStream", reason = "direct connection: use the Transport trait" },
+    { path = "tokio::net::TcpListener", reason = "direct connection: use the Transport trait" },
+    { path = "tokio::net::TcpSocket", reason = "direct connection: use the Transport trait" },
+    { path = "tokio::net::UdpSocket", reason = "direct connection: use the Transport trait" },
+    { path = "mio::net::TcpStream", reason = "direct connection: use the Transport trait" },
+    { path = "mio::net::TcpListener", reason = "direct connection: use the Transport trait" },
+    { path = "mio::net::UdpSocket", reason = "direct connection: use the Transport trait" },
+    { path = "socket2::Socket", reason = "direct connection: use the Transport trait" },
+]
+
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "hostname lookup outside Tor" },
+    { path = "tokio::net::lookup_host", reason = "hostname lookup outside Tor" },
+    { path = "libc::getaddrinfo", reason = "hostname lookup outside Tor" },
+    { path = "libc::socket", reason = "direct connection: use the Transport trait" },
+    { path = "nix::sys::socket::socket", reason = "direct connection: use the Transport trait" },
+    { path = "rustix::net::socket", reason = "direct connection: use the Transport trait" },
+    { path = "rustix::net::socket_with", reason = "direct connection: use the Transport trait" },
+]

@@ -1,0 +1,10 @@
+[package]
+name = "gittorrent-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Features starting with `test-` are for tests only. scripts/check.sh fails if
+# the release build turns one on.
+test-transport = []

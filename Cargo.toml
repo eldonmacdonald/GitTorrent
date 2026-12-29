@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/cli", "crates/net"]
+# What a plain `cargo build --release` builds. Never add test-only crates here.
+default-members = ["crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

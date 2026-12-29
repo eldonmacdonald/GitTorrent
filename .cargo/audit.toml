@@ -1,0 +1,7 @@
+# Known vulnerabilities that `cargo audit` ignores. Each one goes on its own line
+# with the reason after it, or scripts/check.sh fails:
+#     "RUSTSEC-0000-0000", # why it is safe to ignore for now
+# No other settings are allowed here, because some of them hide vulnerabilities.
+[advisories]
+ignore = [
+]
