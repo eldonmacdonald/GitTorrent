@@ -3,6 +3,7 @@ use std::io;
 use futures::stream::BoxStream;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::RepoId;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
@@ -21,6 +22,31 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Says why no node can be reached, if the network itself is the problem.
     fn problem(&self) -> Option<String>;
+
+    /// Finds out whether this node is connected to the network now. This can take
+    /// a few seconds.
+    fn network(&self) -> impl Future<Output = Network> + Send;
+
+    /// Names the path that a connection takes through the network. No other path
+    /// ever gets the same name while this program runs. Returns `None` if the
+    /// connection is already closed.
+    fn circuit(&self, stream: &Self::Stream) -> Option<String>;
+
+    /// Gets told what went wrong. If it was a single peer's fault, that peer is
+    /// named and was dropped.
+    fn report(&self, _peer: Option<OnionAddress>, _reason: &str) {}
+}
+
+/// Whether this node is connected to the network through which nodes reach each
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Network {
+    Connected,
+    /// Nothing has needed a connection yet.
+    Unused,
+    Connecting,
+    /// Connecting fails, for the reason to tell the user.
+    Blocked(String),
 }
 
 /// An address where other nodes can reach this one.

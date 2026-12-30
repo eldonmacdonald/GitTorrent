@@ -1,9 +1,14 @@
 //! What the programs `gittorrent` and `git-remote-gittorrent` have in common.
 
+pub mod commits;
 pub mod daemon;
+pub mod fetch;
 pub mod local;
+pub mod passphrase;
+pub mod push;
 #[cfg(feature = "test-transport")]
 mod test_network;
+mod unlocked;
 
 use std::env;
 use std::ffi::OsString;

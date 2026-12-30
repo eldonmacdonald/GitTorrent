@@ -168,17 +168,3 @@ fn only_the_owner_can_talk_to_the_daemon() {
     let folder = fs::metadata(node.data_dir().join("daemon")).unwrap();
     assert_eq!(folder.permissions().mode() & 0o777, 0o700);
 }
-
-#[test]
-fn pushing_fails_clearly_for_now() {
-    let alice = Node::new(&Network::new());
-    let repo = alice.repo("repo");
-    alice.share(&repo, &[]);
-    alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
-    let (ok, _, error) = alice.try_git(&repo, &["push", "origin", "main"]);
-    assert!(!ok);
-    assert!(
-        error.contains("publishing changes isn't possible yet"),
-        "{error}"
-    );
-}

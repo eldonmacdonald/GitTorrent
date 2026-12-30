@@ -9,6 +9,9 @@
 #   scripts/dev-net.sh block-tor <node>    block only the known Tor relays
 #   scripts/dev-net.sh unblock-tor <node>  unblock them
 #   scripts/dev-net.sh traffic <node>      list what it contacted since it started
+#   scripts/dev-net.sh testpeer <url>      join a repo as a peer that shows all it receives
+#   scripts/dev-net.sh testpeer --misbehave <name> <url>  the same, but misbehave
+#   scripts/dev-net.sh testpeer --list     list the ways in which it can misbehave
 #
 # Their files are in /tmp/gittorrent-dev-net, or the folder set with
 # GITTORRENT_DEV_NET. Delete it after `stop` to start again with empty nodes.
@@ -19,7 +22,8 @@
 set -uo pipefail
 
 nodes=(alice bob carol)
-declare -A addresses=([alice]=10.77.0.11 [bob]=10.77.0.12 [carol]=10.77.0.13)
+# The test peer is like a node, but runs only while the command `testpeer` does.
+declare -A addresses=([alice]=10.77.0.11 [bob]=10.77.0.12 [carol]=10.77.0.13 [testpeer]=10.77.0.14)
 router=10.77.0.1 # also the nodes' DNS server. pasta passes the lookups on.
 relays_url='https://onionoo.torproject.org/details?type=relay&fields=or_addresses'
 
@@ -100,7 +104,7 @@ stop_node() { # <node>
     fail "$1 didn't stop"
 }
 
-start() { # <node>...
+prepare() { # <cargo option>...
     need pasta passt
     need nft nftables
     need tcpdump tcpdump
@@ -108,7 +112,11 @@ start() { # <node>...
     # Other users can create folders in /tmp too, so make sure that this is ours.
     [[ -d $state ]] || mkdir -m 700 "$state" || exit 1
     [[ -O $state && ! -L $state ]] || fail "$state belongs to someone else"
-    env -u CARGO_BUILD_TARGET cargo build --release --target-dir target || exit 1
+    env -u CARGO_BUILD_TARGET cargo build --release --target-dir target "$@" || exit 1
+}
+
+start() { # <node>...
+    prepare
     local node
     for node in "$@"; do start_node "$node"; done
 }
@@ -181,8 +189,10 @@ EOF
         kill -0 "$recorder"
         sleep 0.1
     done
-    as_user "$1"
-    "${as_user[@]}" gittorrent daemon run &
+    if [[ $1 != testpeer ]]; then
+        as_user "$1"
+        "${as_user[@]}" gittorrent daemon run &
+    fi
     wait "$recorder"
 }
 
@@ -222,6 +232,27 @@ shell() { # <node>
         trap '' TTOU
         stty "$terminal"
     fi
+    return "$status"
+}
+
+# --- The test peer
+
+# Runs until it fails or Ctrl+C stops it.
+testpeer() { # <option or URL>...
+    prepare --package gittorrent-testpeer
+    local program=(gittorrent-testpeer --dev-net "$state" "$@") argument
+    for argument in "$@"; do
+        # These need no network.
+        [[ $argument != --list && $argument != --help && $argument != -h ]] || exec "target/release/${program[@]}"
+    done
+    ! node_pid testpeer >/dev/null ||
+        fail "the test peer is already running. To stop it, press Ctrl+C in its terminal, or run: scripts/dev-net.sh stop testpeer"
+    trap 'stop_node testpeer >/dev/null' EXIT
+    start_node testpeer
+    as_user testpeer
+    in_node testpeer "${as_user[@]}" "${program[@]}"
+    local status=$?
+    node_pid testpeer >/dev/null || echo "the test peer was stopped" >&2
     return "$status"
 }
 
@@ -332,7 +363,11 @@ state=${GITTORRENT_DEV_NET:-/tmp/gittorrent-dev-net}
 
 case "$#:${1:-}" in
 1:start) start "${nodes[@]}" ;;
-1:stop) stop "${nodes[@]}" ;;
+1:stop)
+    ! node_pid testpeer >/dev/null || stop testpeer
+    stop "${nodes[@]}"
+    ;;
+[2-9]:testpeer) testpeer "${@:2}" ;;
 3:run-node) # used by start
     state=$3
     run_node "$2"
@@ -340,7 +375,10 @@ case "$#:${1:-}" in
 2:start | 2:stop | 2:shell | 2:offline | 2:online | 2:block-tor | 2:unblock-tor | 2:traffic)
     [[ -v addresses[$2] ]] || fail "there is no node '$2'. The nodes are: ${nodes[*]}"
     case $1 in
-    start) start "$2" ;;
+    start)
+        [[ $2 != testpeer ]] || fail "the test peer needs the URL of a repo. Run: scripts/dev-net.sh testpeer '<url>'"
+        start "$2"
+        ;;
     stop) stop "$2" ;;
     shell) shell "$2" ;;
     offline)

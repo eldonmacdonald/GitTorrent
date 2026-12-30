@@ -105,7 +105,13 @@ check_tools() {
     local ok=0
     need "sudo apt install git" git || ok=1
     need "sudo apt install build-essential" cc || ok=1
-    need "sudo apt install tcpdump" tcpdump || ok=1 # used by a test
+    # The tests start real nodes, which need these.
+    need "sudo apt install passt" pasta || ok=1
+    need "sudo apt install nftables" nft || ok=1
+    need "sudo apt install tcpdump" tcpdump || ok=1
+    need "sudo apt install curl" curl || ok=1
+    # They also type passphrases in a terminal, which this provides.
+    need "sudo apt install bsdutils" script || ok=1
     need "see https://rustup.rs" cargo || return 1
     need "rustup component add clippy" cargo clippy || ok=1
     need "cargo install cargo-audit --locked" cargo audit || ok=1
@@ -181,9 +187,7 @@ plant_test_feature() {
     sed -i 's/^\[features\]$/&\ndefault = ["test-transport"]/' crates/net/Cargo.toml
 }
 plant_test_peer() {
-    mkdir -p crates/testpeer/src
-    echo 'pub fn planted() {}' >crates/testpeer/src/planted.rs
-    echo '#[path = "../../testpeer/src/planted.rs"] mod planted;' >>crates/cli/src/main.rs
+    sed -i 's|^default-members = \["crates/cli"|&, "crates/testpeer"|' Cargo.toml
 }
 plant_short_waits() {
     printf '//! TEST ONLY: planted\npub const SYNC_SECONDS: u64 = 1;\n' >crates/net/src/planted_waits.rs
@@ -235,7 +239,7 @@ self_test() {
         'test-only code: crates/net/src/loopback.rs' plant_test_transport
     catches "a test-only feature in a release build" check_release 'test-only features' plant_test_feature
     catches "the test peer in a release build" check_release \
-        'test-only code: crates/testpeer/src/planted.rs' plant_test_peer
+        'test-only code: crates/testpeer/src/main.rs' plant_test_peer
     catches "shortened waiting times in a release build" check_release \
         'test-only code: crates/net/src/planted_waits.rs' plant_short_waits
     if [[ $failed -ne 0 ]]; then

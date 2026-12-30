@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "each test program uses only some of this")]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 const GITTORRENT: &str = env!("CARGO_BIN_EXE_gittorrent");
+
+pub const PASSPHRASE: &str = "correct horse";
 
 /// Joins nodes to each other.
 #[derive(Clone)]
@@ -60,19 +63,67 @@ impl Node {
     pub fn new(network: &Network) -> Self {
         let node = Self::without_identity(network);
         node.create_identity();
+        node.unlock();
         node
     }
 
+    /// Its key is locked at first.
     pub fn create_identity(&self) {
-        let nickname = self.home.path().join("nickname");
-        fs::write(&nickname, "alice\n").unwrap();
-        let output = self
-            .command(GITTORRENT, self.home.path())
-            .args(["identity", "create"])
-            .stdin(fs::File::open(nickname).unwrap())
-            .output()
+        let input = format!("alice\n{PASSPHRASE}\n{PASSPHRASE}\n");
+        let (ok, _, error) = self.gittorrent(&["identity", "create"], &input);
+        assert!(ok, "{error}");
+    }
+
+    /// Unlocks the key until the daemon stops, or for 15 minutes.
+    pub fn unlock(&self) {
+        let input = format!("{PASSPHRASE}\n");
+        let (ok, _, error) = self.gittorrent(&["identity", "unlock"], &input);
+        assert!(ok, "{error}");
+    }
+
+    /// Runs GitTorrent with this input. Returns whether it succeeded, then what it
+    /// printed to stdout and stderr.
+    pub fn gittorrent(&self, args: &[&str], input: &str) -> (bool, String, String) {
+        let file = self.home.path().join("input");
+        fs::write(&file, input).unwrap();
+        let mut command = self.command(GITTORRENT, self.home.path());
+        run(command.args(args).stdin(fs::File::open(file).unwrap()))
+    }
+
+    /// Runs a shell command in a terminal of its own. Waits for each prompt, then
+    /// types the answer to it. Returns whether the command succeeded, then all that
+    /// the terminal showed.
+    pub fn in_terminal(
+        &self,
+        dir: &Path,
+        command: &str,
+        answers: &[(&str, &str)],
+    ) -> (bool, String) {
+        let mut terminal = self
+            .command("script", dir)
+            .args(["--quiet", "--return", "--command", command, "/dev/null"])
+            .env_remove("GIT_TERMINAL_PROMPT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        let mut keyboard = terminal.stdin.take().unwrap();
+        let mut screen = terminal.stdout.take().unwrap();
+        let mut shown = Vec::new();
+        for (prompt, answer) in answers {
+            let start = shown.len();
+            while !String::from_utf8_lossy(&shown[start..]).contains(prompt) {
+                let mut byte = [0];
+                let count = screen.read(&mut byte).unwrap();
+                let so_far = String::from_utf8_lossy(&shown);
+                assert_eq!(count, 1, "it never asked {prompt:?}: {so_far}");
+                shown.push(byte[0]);
+            }
+            writeln!(keyboard, "{answer}").unwrap();
+        }
+        screen.read_to_end(&mut shown).unwrap();
+        let ok = terminal.wait().unwrap().success();
+        (ok, String::from_utf8(shown).unwrap())
     }
 
     /// None of the developer's own settings reach the program.
@@ -88,7 +139,11 @@ impl Node {
             .env("PATH", std::env::join_paths(path).unwrap())
             .env("HOME", self.home.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Far enough from UTC to stand out if it leaks.
+            .env("TZ", "Asia/Kolkata")
             .env("GITTORRENT_TEST_NETWORK", self.network.dir.path())
+            // Otherwise it could ask in the terminal that runs the tests.
+            .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
         command
     }
@@ -126,6 +181,23 @@ impl Node {
     /// Returns whether it succeeded, then what it printed to stdout and stderr.
     pub fn init(&self, dir: &Path, args: &[&str]) -> (bool, String, String) {
         run(self.command(GITTORRENT, dir).arg("init").args(args))
+    }
+
+    /// Runs `gittorrent status`, which must succeed.
+    pub fn status(&self, args: &[&str]) -> String {
+        let mut command = self.command(GITTORRENT, self.home.path());
+        let (ok, output, error) = run(command.arg("status").args(args));
+        assert!(ok, "{error}");
+        assert_eq!(error, "");
+        output
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let mut command = self.command(GITTORRENT, self.home.path());
+        let (ok, output, error) = run(command.args(["identity", "show"]));
+        assert!(ok, "{error}");
+        let fingerprint = output.lines().find_map(|l| l.strip_prefix("Fingerprint: "));
+        fingerprint.expect(&output).to_owned()
     }
 
     pub fn share(&self, dir: &Path, args: &[&str]) -> String {

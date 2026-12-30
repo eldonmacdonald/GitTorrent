@@ -15,10 +15,13 @@ use std::{env, fs, thread};
 
 use gittorrent_core::chunks::PackId;
 use gittorrent_core::files::{create_private_dir, describe};
+use gittorrent_core::identity::Passphrase;
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{RepoId, State};
+use gittorrent_core::records::{Genesis, Records, RepoId, State};
 use gittorrent_core::url::RepoUrl;
+use gittorrent_net::monitor::Activity;
 use gittorrent_net::swarm::{Piece, Summary};
+use gittorrent_net::transport::Network;
 use serde::{Deserialize, Serialize};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,19 +34,42 @@ pub enum Request {
     WaitUntilReachable(RepoId),
     /// Stop serving a repo, and delete what is stored for it.
     Remove(RepoId),
-    /// Get a repo's state from this node or from the given peers.
-    State(RepoId, Vec<OnionAddress>),
+    /// Get a repo's records from this node or from the given peers.
+    Records(RepoId, Vec<OnionAddress>),
     /// Get some of a repo's packs from this node or from the given peers.
     Download(RepoId, Vec<OnionAddress>, Vec<PackId>),
+    /// Tell what is going on.
+    Status,
+    /// Decrypt the key and keep it for a limited time, which starts now.
+    Unlock(Passphrase),
+    /// Tell whether the key is unlocked.
+    CheckKey,
+    /// Sign the records of a new repo.
+    SignNewRepo(Genesis, State),
+    /// Sign the next state of a repo.
+    Sign(State),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Answer {
     Address(OnionAddress),
-    State(State),
+    Records(Records),
     Piece(Piece),
     Downloaded(Summary),
     Done,
+    Status(Status),
+    Signed(Vec<u8>),
+    /// It can't sign without the passphrase.
+    Locked,
+}
+
+/// What only the daemon knows.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub network: Network,
+    /// The repos that it serves, and where.
+    pub served: Vec<(RepoId, OnionAddress)>,
+    pub activity: Activity,
 }
 
 /// What the daemon sends: the length of the answer or error, then itself.
@@ -91,10 +117,70 @@ pub fn remove(data_dir: &Path, repo: RepoId) -> Result<(), Box<dyn Error>> {
     ask_to_do(data_dir, &Request::Remove(repo))
 }
 
-/// Gets the current state of the repo at a URL.
-pub fn state(data_dir: &Path, url: RepoUrl) -> Result<State, Box<dyn Error>> {
-    match ask(data_dir, &Request::State(url.repo, url.peers))? {
-        Answer::State(state) => Ok(state),
+/// Gets the current records of the repo at a URL.
+pub fn records(data_dir: &Path, url: RepoUrl) -> Result<Records, Box<dyn Error>> {
+    match ask(data_dir, &Request::Records(url.repo, url.peers))? {
+        Answer::Records(records) => Ok(records),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Asks the daemon what is going on. Returns `None` if it isn't running, instead
+/// of starting it.
+pub fn status(data_dir: &Path) -> Result<Option<Status>, Box<dyn Error>> {
+    let files = Files::new(data_dir);
+    let stream = match UnixStream::connect(&files.socket) {
+        Err(e) if is_stopped(&e) => return Ok(None),
+        result => result.map_err(|e| describe_socket(e, &files))?,
+    };
+    match send_through(stream, files, &Request::Status)?.next()? {
+        Answer::Status(status) => Ok(Some(status)),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Like `host`, but fails if the daemon isn't running, instead of starting it.
+pub fn host_if_running(data_dir: &Path, repo: RepoId) -> Result<OnionAddress, Box<dyn Error>> {
+    let files = Files::new(data_dir);
+    let stream = UnixStream::connect(&files.socket)?;
+    match send_through(stream, files, &Request::Host(repo))?.next()? {
+        Answer::Address(address) => Ok(address),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Unlocks the key, or restarts the time after which it locks.
+pub fn unlock(data_dir: &Path, passphrase: Passphrase) -> Result<(), Box<dyn Error>> {
+    ask_to_do(data_dir, &Request::Unlock(passphrase))
+}
+
+pub fn is_unlocked(data_dir: &Path) -> Result<bool, Box<dyn Error>> {
+    match ask(data_dir, &Request::CheckKey)? {
+        Answer::Done => Ok(true),
+        Answer::Locked => Ok(false),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Signs the records of a new repo, or returns `None` if the key is locked.
+pub fn sign_new_repo(
+    data_dir: &Path,
+    genesis: &Genesis,
+    state: &State,
+) -> Result<Option<Records>, Box<dyn Error>> {
+    let request = Request::SignNewRepo(genesis.clone(), state.clone());
+    match ask(data_dir, &request)? {
+        Answer::Records(records) => Ok(Some(records)),
+        Answer::Locked => Ok(None),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Does the same as `State::sign`, or returns `None` if the key is locked.
+pub fn sign(data_dir: &Path, state: &State) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    match ask(data_dir, &Request::Sign(state.clone()))? {
+        Answer::Signed(signed) => Ok(Some(signed)),
+        Answer::Locked => Ok(None),
         answer => Err(unexpected(&answer)),
     }
 }
@@ -134,7 +220,14 @@ fn ask(data_dir: &Path, request: &Request) -> Result<Answer, Box<dyn Error>> {
 /// Sends a request to the daemon, which is started if it isn't running.
 fn send(data_dir: &Path, request: &Request) -> Result<Answers, Box<dyn Error>> {
     let files = Files::new(data_dir);
-    let mut stream = connect(&files)?;
+    send_through(connect(&files)?, files, request)
+}
+
+fn send_through(
+    mut stream: UnixStream,
+    files: Files,
+    request: &Request,
+) -> Result<Answers, Box<dyn Error>> {
     let request = postcard::to_allocvec(request)?;
     // This fails if the daemon stops. Reading the answer then fails too, and
     // finds out why.
@@ -167,10 +260,20 @@ impl Answers {
     }
 }
 
+/// Whether connecting failed because no daemon is running.
+fn is_stopped(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
+fn describe_socket(error: io::Error, files: &Files) -> io::Error {
+    describe(error, "can't connect to the daemon through", &files.socket)
+}
+
 fn connect(files: &Files) -> Result<UnixStream, Box<dyn Error>> {
-    let describe = |e| describe(e, "can't connect to the daemon through", &files.socket);
-    let is_stopped =
-        |e: &io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused);
+    let describe = |e| describe_socket(e, files);
     match UnixStream::connect(&files.socket) {
         Err(e) if is_stopped(&e) => {}
         result => return Ok(result.map_err(describe)?),

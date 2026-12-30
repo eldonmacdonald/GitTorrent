@@ -21,7 +21,9 @@ export PATH="$PWD/target/release:$PATH"
 
 `gittorrent --version` then prints `gittorrent 0.1.0`.
 
-The checks need an internet connection, because `cargo audit` downloads the current list of known vulnerabilities.
+The steps give every made-up identity the passphrase `secret`. Type it whenever a command asks `Passphrase of your GitTorrent identity:`, which `gittorrent init` and `git push` do if nobody has entered it in the last 15 minutes. The expected output leaves this question out.
+
+The checks need an internet connection that allows Tor, because some tests start nodes that use the real Tor network. `cargo audit` also downloads the current list of known vulnerabilities.
 
 ## US-42: Check every change automatically
 
@@ -46,7 +48,7 @@ All checks passed.
 0
 ```
 
-The first run takes several minutes, because it builds Tor's libraries.
+Every run takes several minutes, because some tests use the real Tor network. The first takes longer, because it builds Tor's libraries.
 
 Now add a test that fails, and run the checks again:
 
@@ -142,7 +144,7 @@ sed -i '/RUSTSEC-2021-0003/d' .cargo/audit.toml
 
 ## US-01: Create an identity
 
-Keys aren't encrypted until US-06, so use only made-up identities. These steps use two throwaway data folders as nodes A and B, which keeps them away from any identity of your own. Start with:
+Use only made-up identities. These steps use two throwaway data folders as nodes A and B, which keeps them away from any identity of your own. Start with:
 
 ```
 export GITTORRENT_HOME=/tmp/gittorrent-a
@@ -174,6 +176,8 @@ Run `gittorrent identity create; echo $?` once for each row, and type the nickna
 | `_bob` | `a nickname must start and end with a letter or number` |
 | `bob` followed by a space | `a nickname must start and end with a letter or number` |
 
+US-06 covers the passphrase.
+
 Afterwards, `gittorrent identity show` still says that there is no identity.
 
 ### Create and show an identity
@@ -182,15 +186,23 @@ Afterwards, `gittorrent identity show` still says that there is no identity.
 gittorrent identity create; echo $?
 ```
 
-Type `Alice B-c_d.9`, which uses every kind of character allowed. Expected, with a different fingerprint:
+Type `Alice B-c_d.9`, which uses every kind of character allowed, then `secret` twice. Then just press Enter, because US-25 covers the backup. Expected, with a different fingerprint:
 
 ```
 Choose a nickname that you don't use anywhere else. Reusing one can link
 your work here to your other accounts. You can't change it later.
 Nickname: Alice B-c_d.9
+Choose a passphrase. Without it, nobody who gets your files can act as you.
+If you forget it, there is no way to recover your identity, even with a backup.
+Passphrase: 
+The same passphrase again: 
 Created your identity.
 Nickname:    Alice B-c_d.9
 Fingerprint: 5sns6namqtxilhqszlasdviclonhmpacqz3ofocihanqecacamqa
+Make a backup now. If you lose this computer or its files, your key can't be
+recovered without one. The backup is encrypted with your passphrase.
+File for the backup, or just press Enter to skip this: 
+There is no backup yet. To make one, run: gittorrent identity export <file>
 0
 ```
 
@@ -211,7 +223,7 @@ Expected: `create` doesn't ask for a nickname. It prints the existing identity, 
 GITTORRENT_HOME=/tmp/gittorrent-b gittorrent identity create
 ```
 
-Type `Alice B-c_d.9` again. Expected: the nickname is the same as on A, but the fingerprint is different.
+Type `Alice B-c_d.9` and `secret` twice again, and press Enter to skip the backup. Expected: the nickname is the same as on A, but the fingerprint is different.
 
 ### Clean up
 
@@ -250,7 +262,7 @@ error: there is no identity yet. To create one, run: gittorrent identity create
 Create one:
 
 ```
-echo Alice | gittorrent identity create
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 ```
 
 ### Repos that can't be shared
@@ -331,7 +343,7 @@ gittorrent init; echo $?
 git remote -v
 ```
 
-Expected, with a different ID and onion address in the URL. `main` and `v1` are listed, but not `side` and `v2`:
+Expected, with a different ID and onion address in the URL, and with your fingerprint. `main` and `v1` are listed, but not `side` and `v2`:
 
 ```
 Preparing it for others to download. This takes a while if it is large...
@@ -341,6 +353,7 @@ Shared this repo:
 URL: gittorrent://4301de13a4183e478dfd48110a5c67051f55f98df76a514c40680c51168c7676?peer=g5vhwoxdr6qm33n54upmebzxqtfh47bika3xduzdgmqee5vexidqwoid.onion
 To clone it, run: git clone 'gittorrent://4301de13a4183e478dfd48110a5c67051f55f98df76a514c40680c51168c7676?peer=g5vhwoxdr6qm33n54upmebzxqtfh47bika3xduzdgmqee5vexidqwoid.onion' repo-4301de13
 Added the URL as the remote 'origin'.
+New commits here are by Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid>, without a time or signature.
 Connecting to Tor, so that others can reach it. This can take a minute...
 Others can reach it now, whenever this computer is on and connected.
 0
@@ -381,6 +394,7 @@ URL: gittorrent://42022062638d7d525dab5cb600c595aaa3479eb2107862ff1d35a08e55f2cf
 To clone it, run: git clone 'gittorrent://42022062638d7d525dab5cb600c595aaa3479eb2107862ff1d35a08e55f2cff1?peer=lr6456xxc3uunuek4ab4ntbzmvz2jilrqgdjdrjgh43aizamk4rccaid.onion' repo-42022062
 This repo already has a remote named 'origin', which wasn't changed.
 Added the URL as the remote 'gittorrent'.
+New commits here are by Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid>, without a time or signature.
 Connecting to Tor, so that others can reach it. This can take a minute...
 Others can reach it now, whenever this computer is on and connected.
 0
@@ -403,7 +417,7 @@ unset GITTORRENT_HOME
 
 `scripts/dev-net.sh` keeps the nodes' files in `/tmp/gittorrent-dev-net`. It needs no root. To see all of its commands, run it without any.
 
-The same criteria, and those of US-27 and US-03, are also tested automatically. Those tests start nodes of their own and use the internet and the real Tor network, so `scripts/check.sh` skips them. After changing `scripts/dev-net.sh` or anything that uses the network, run: `cargo test --test dev_net -- --ignored`. It takes about 5 minutes.
+The same criteria, and those of US-27, US-03 and US-44, are also tested automatically. Those tests start nodes of their own and use the internet and the real Tor network, which takes about 4 minutes. `scripts/check.sh` includes them. To run only them: `cargo test --test dev_net`.
 
 ### Start the nodes
 
@@ -440,7 +454,7 @@ The prompt changes to `bob:~$`. In bob's terminal:
 echo ~
 git config --global --list
 git config --global user.name Robert
-echo Bob | gittorrent identity create
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
 gittorrent identity show
 ip -brief -4 address show eth0
 exit
@@ -598,7 +612,7 @@ scripts/dev-net.sh shell alice
 In alice's terminal:
 
 ```
-echo Alice | gittorrent identity create
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 for repo in one two; do
     git init $repo
     git -C $repo commit --allow-empty -m "first in $repo"
@@ -616,6 +630,7 @@ Shared this repo:
 URL: gittorrent://4301de13a4183e478dfd48110a5c67051f55f98df76a514c40680c51168c7676?peer=g5vhwoxdr6qm33n54upmebzxqtfh47bika3xduzdgmqee5vexidqwoid.onion
 To clone it, run: git clone 'gittorrent://4301de13a4183e478dfd48110a5c67051f55f98df76a514c40680c51168c7676?peer=g5vhwoxdr6qm33n54upmebzxqtfh47bika3xduzdgmqee5vexidqwoid.onion' repo-4301de13
 Added the URL as the remote 'origin'.
+New commits here are by Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid>, without a time or signature.
 Connecting to Tor, so that others can reach it. This can take a minute...
 Others can reach it now, whenever this computer is on and connected.
 ```
@@ -720,7 +735,7 @@ scripts/dev-net.sh start
 Open a terminal as alice with `scripts/dev-net.sh shell alice`. In it:
 
 ```
-echo Alice | gittorrent identity create
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 git init repo
 cd repo
 echo hello > greeting
@@ -764,6 +779,7 @@ Cloning into 'copy'...
 Connecting through Tor. This can take a minute...
 Receiving objects: 100% (7/7), 2.86 MiB | 95.00 KiB/s, done.
 Downloaded 3.0 MB from 1 peer.
+New commits here are by anonymous <anonymous@gittorrent.invalid>, without a time or signature. To use a name of your own, run: gittorrent identity create
 0
 ```
 
@@ -846,6 +862,1235 @@ Expected: nothing.
 ### Clean up
 
 Close the terminals of bob and carol, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-44: Test with a bad peer
+
+These steps use the nodes from US-43. The tests from US-43 also cover most of them. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+### Share two repos
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. In it:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo hello > greeting
+git add greeting
+git commit -m first
+gittorrent init
+cd ~
+```
+
+Do the same as bob in another terminal, with `Bob` as the nickname. Leave both open.
+
+### See everything that the test peer receives
+
+In a normal terminal, with the URL of alice's repo in quotes:
+
+```
+scripts/dev-net.sh testpeer '<url>'
+```
+
+Expected, usually within two minutes, after cargo's output. IDs, keys and hashes differ:
+
+```
+testpeer started, with the IP address 10.77.0.14
+Saving everything that it receives in /tmp/gittorrent-dev-net/testpeer/messages/1
+Joining the repo through Tor. This can take a minute...
+Received 0001-records:
+    protocol version: 3
+    size: 408 bytes
+    genesis record:
+        founder: iag7poujtgkam46e62xrbqgq65pz6pssn57uxdkqlejp6g62hhia
+        random value: acb72508d26b1608d706fe0f9b10975735894821dc1a63cacf377229ecd025f7
+    membership record:
+        signature: cd553e373484ebd6772e7457ac4694c7e04cc5993b68dd5efb15377c08cdda1bff6111b6b960f114c67b8f81871aec497c5b7d6222356d479fb47b19f97ce40d
+        repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
+        maintainer: iag7poujtgkam46e62xrbqgq65pz6pssn57uxdkqlejp6g62hhia
+    state:
+        signature: 6699e6265d7e41c2071a1eb4c802e2c22909a5fd9eb933daeb128ae6b74d00f47a6ed6ae52adeef14654be54ad156e292ca920513e1d3d028d5a68eb0b36d005
+        repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
+        number: 1
+        default branch: refs/heads/main
+        refs/heads/main: 5eb8c74890ab316fd712334b608029b2a7f1337a
+        pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
+Received 0002-manifest:
+    protocol version: 3
+    size: 40 bytes
+    pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
+    hash of chunk 1: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
+Received 0003-chunk:
+    protocol version: 3
+    size: 214 bytes
+    chunk size: 206 bytes
+    chunk hash: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
+    The chunk is part of a file with compressed git objects.
+Joined it. Waiting until others can reach this peer. This can take a minute...
+Ready, and behaving like any other peer.
+URL: gittorrent://7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1?peer=ix27bbkymbym7hjmo2ulydwayrr7lq3pdo3lfi5dqxjdjfo2tlf3quyd.onion
+To clone from it, run: git clone 'gittorrent://7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1?peer=ix27bbkymbym7hjmo2ulydwayrr7lq3pdo3lfi5dqxjdjfo2tlf3quyd.onion' copy
+```
+
+Run that clone command in bob's terminal. Expected: it succeeds, and `git -C copy log --oneline` shows alice's commit. The test peer prints what bob asked for:
+
+```
+Received 0004-request-for-records:
+    protocol version: 3
+    size: 38 bytes
+    repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
+Received 0005-request-for-manifest:
+    protocol version: 3
+    size: 38 bytes
+    pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
+Received 0006-request-for-chunks:
+    protocol version: 3
+    size: 39 bytes
+    pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
+    first chunk: 1
+```
+
+When Tor is slow, nodes ask again, so a message can also be there twice.
+
+Each message is saved in two files: one ending in `.txt` with what was printed, and one ending in `.bin` with the exact bytes that arrived. In another terminal, with the commit hash that the test peer printed after `refs/heads/main:`:
+
+```
+cd /tmp/gittorrent-dev-net/testpeer/messages
+ls 1
+grep -r '<hash>' .
+```
+
+Expected: both files of each message, and a line from `./1/0001-records.txt`.
+
+### Nodes give nothing away about themselves
+
+Stop the test peer with Ctrl+C. Run it again with the URL of bob's repo, and run the clone command that it prints in alice's terminal. Now both nodes have answered the test peer and asked it for something. Stop it again, then search the exact bytes:
+
+```
+cd /tmp/gittorrent-dev-net/testpeer/messages
+grep -laE -e 'alice|bob|10\.77\.0\.|[Ll]inux|0\.1\.0' -e "$(hostname)" -e "$(id -un)" */*.bin
+LC_ALL=C grep -laP '\x0a\x4d\x00[\x0b\x0c]' */*.bin
+head -qn 1 */*.txt | sort -u
+```
+
+Expected: only `protocol version: 3`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
+
+To check that no message contains the clock time, repeat the first exchange. Go back to the project folder and run the test peer with the URL of alice's repo. In bob's terminal, run the clone command that it prints, but with the folder `again`. Then stop the test peer, and compare every message with those of the first exchange:
+
+```
+cd /tmp/gittorrent-dev-net/testpeer/messages
+for run in 1 3; do sha256sum $run/*.bin | cut -c 1-64 | sort -u > /tmp/run-$run; done
+diff /tmp/run-1 /tmp/run-3 && echo same
+```
+
+Expected: `same`. If a message contained the time, it would differ.
+
+### List the kinds of misbehaviour
+
+From the project folder:
+
+```
+scripts/dev-net.sh testpeer --list
+```
+
+Expected:
+
+```
+Name                Story  What it sends
+changed-genesis     US-44  a genesis record with another founder
+changed-membership  US-44  a membership record with one more maintainer
+changed-state       US-44  a state with another commit on the default branch
+changed-manifest    US-44  a manifest with another hash for the last chunk
+changed-chunk       US-44  a last chunk with one changed byte
+forged-state        US-04  a newer state signed by someone else
+```
+
+### Clones from a misbehaving peer fail
+
+Do this once for each name in the table. Run the test peer with the URL of alice's repo:
+
+```
+scripts/dev-net.sh testpeer --misbehave <name> '<url>'
+```
+
+Once it prints `Ready, and misbehaving as requested.`, run the clone command that it prints in bob's terminal, with the folder `failed`. Then stop the test peer.
+
+| Name | The test peer prints a line starting with | Bob's error ends with |
+|---|---|---|
+| `changed-genesis` | `Sending a changed genesis record: the founder is` | `the genesis record doesn't match the repo ID` |
+| `changed-membership` | `Sending a changed membership record:` | `the membership record isn't a valid one signed by the repo's founder` |
+| `changed-state` | `Sending a changed state: refs/heads/main is at` | `the state isn't a valid one signed by a maintainer of the repo` |
+| `changed-manifest` | `Sending a changed manifest: the hash of chunk 1 is` | `a manifest doesn't match the repo's state` |
+| `changed-chunk` | `Sending a changed chunk: the last byte of chunk 1 of 1 is` | `a chunk doesn't match its manifest` |
+| `forged-state` | `Sending a forged state: number 2, where refs/heads/main is at` | `the state isn't a valid one signed by a maintainer of the repo` |
+
+Each time, bob's error starts with `error: couldn't get this repo from a peer:`. Right afterwards, `echo $?` prints `128`, and `ls` doesn't list `failed`.
+
+### It contacts only the test nodes
+
+After one of the runs above:
+
+```
+for node in alice bob testpeer; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing, because all of them used only Tor.
+
+Now give the test peer an onion address that isn't one of the nodes'. This one belongs to the Tor Project's website:
+
+```
+scripts/dev-net.sh testpeer "gittorrent://$(printf 'ab%.0s' {1..32})?peer=2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion"; echo $?
+scripts/dev-net.sh traffic testpeer
+```
+
+Expected, after cargo's output:
+
+```
+testpeer started, with the IP address 10.77.0.14
+error: refusing to contact 2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion, because no node that scripts/dev-net.sh is running shares this repo there
+1
+testpeer has contacted nothing since it started
+```
+
+### Clean up
+
+Close the terminals of alice and bob, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net /tmp/run-1 /tmp/run-3
+```
+
+## US-13: See node status
+
+These steps use the nodes from US-43. Nodes from before this story can't be used any more, because the official state now has a number: if `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. The tests from US-43 also cover most of these steps. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`, and one as bob in the same way. Leave both open.
+
+### Before there is a repo
+
+As alice:
+
+```
+gittorrent status
+```
+
+Expected:
+
+```
+Daemon: running
+Tor:    not connected, because there is no repo to serve or to get yet
+
+This node has no repos yet. To share one, run gittorrent init in it. To get one, run git clone with its URL.
+
+Recent problems: none
+```
+
+### The founder's repo
+
+As alice, share a repo that takes a while to download:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+head -c 6000000 /dev/urandom > noise
+git add noise
+git commit -m first
+gittorrent init
+gittorrent status
+```
+
+Expected at the end, with the fingerprint that `identity create` printed and the URL that `init` printed:
+
+```
+Daemon: running
+Tor:    connected
+
+Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
+  Founder:         rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Official state:  number 1, signed by rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Connected peers: 0
+  URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion
+  Note: This URL includes this node's address. Sharing it can link you to that address.
+
+Recent problems: none
+```
+
+There can be `1` connected peer for a moment, because the node also connects to its own address to check that it works.
+
+### Connected peers
+
+As bob, clone it:
+
+```
+git clone '<url>' copy
+```
+
+While it shows `Receiving objects`, run this as alice:
+
+```
+gittorrent status --verbose
+```
+
+Expected, among the rest. Times are in UTC. There can be more circuits, such as those with which alice's node checked its own address:
+
+```
+  Connected peers: 1
+  Peers:
+    unknown address  connected to this node. Tor doesn't tell where from
+```
+
+```
+  Tor circuits in the last hour:
+    4.14  answering a peer, opened 2026-12-30 02:52:40 UTC, last used 2026-12-30 02:52:41 UTC
+    3.8  answering a peer, opened 2026-12-30 02:52:46 UTC, in use
+```
+
+Nobody can see who connects to an onion address, so only the node that opened a connection knows the other one's address.
+
+### The reader's repo
+
+Once the clone has finished, as bob:
+
+```
+gittorrent status --verbose
+```
+
+Expected:
+
+```
+Daemon: running
+Tor:    connected
+
+Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
+  Founder:         rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Official state:  number 1, signed by rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Connected peers: 0
+  Peers:
+    m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion  not connected now
+  URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion
+  Note: This node doesn't serve the repo, so this URL has the addresses that it was cloned from.
+  Tor circuits in the last hour:
+    2.4  getting the official state, opened 2026-12-30 02:52:40 UTC, last used 2026-12-30 02:52:41 UTC
+    2.3  downloading, opened 2026-12-30 02:52:46 UTC, last used 2026-12-30 02:54:05 UTC
+
+This lists the circuits that connect this node to others. Tor also opens some of its own, such as to look up addresses.
+
+Recent problems: none
+```
+
+The repo ID, the fingerprints and the URL are the same as on alice's node. `gittorrent status` without `--verbose` leaves out the peers and the circuits. More than an hour later, `--verbose` no longer lists these circuits.
+
+To check that the URL works, open a terminal as carol and run `git ls-remote '<url>'` with the one that bob's `status` shows.
+
+### A rejected state
+
+In a normal terminal, run the test peer:
+
+```
+scripts/dev-net.sh testpeer --misbehave changed-state '<url>'
+```
+
+Once it is ready, run the clone command that it prints as bob, with the folder `failed`. The clone ends with an error. Then, as bob:
+
+```
+gittorrent status
+```
+
+Expected: the repo is shown as before, with state number 1. At the end, with the test peer's address:
+
+```
+Recent problems:
+  2026-12-30 02:56:04 UTC  repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4: dropped the peer ohap7cj5cyajqhb5ar2mo5egp2shy7xvdbzssaa2picukzxpama2usad.onion: the state isn't a valid one signed by a maintainer of the repo
+```
+
+Stop the test peer with Ctrl+C.
+
+### The daemon is stopped
+
+As bob:
+
+```
+kill $(cat ~/.local/share/gittorrent/daemon/pid)
+sleep 1
+gittorrent status
+pgrep gittorrent; echo $?
+```
+
+Expected: `status` starts and ends with the lines below, and still shows the repo in between. `pgrep` prints nothing, so `status` didn't start the daemon.
+
+```
+Daemon: not running. Commands that need it start it, such as: git fetch
+Tor:    not connected, because the daemon isn't running
+```
+
+```
+Recent problems: none known, because the daemon forgets them when it stops
+1
+```
+
+### Tor is blocked
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh block-tor carol
+```
+
+As carol, run `git ls-remote '<url>'`, which ends with an error after about 2.5 minutes. If carol was used before, first run `scripts/dev-net.sh stop carol` and `start carol`, then block Tor and open a new terminal. Then:
+
+```
+gittorrent status
+```
+
+Expected: this line, and the same reason under `Recent problems:`.
+
+```
+Tor:    not connected: can't connect to the Tor network. Check the internet connection, and whether something blocks Tor
+```
+
+### The internet connection is lost
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh offline alice
+```
+
+Expected: as alice, `gittorrent status` now takes about 10 seconds, and prints the same `Tor:` line as in the last step. After `scripts/dev-net.sh online alice`, it prints `Tor:    connected` again, within about two minutes.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-20: Commit safely by default
+
+These steps use alice and bob from US-43. Each has a home folder of their own, so your own git settings aren't touched. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+### Global settings that reveal a lot
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. Give her a real name, a signing key, and settings that sign everything. Her time zone is India's:
+
+```
+export TZ=Asia/Kolkata
+ssh-keygen -q -t ed25519 -N '' -C real-key -f ~/key
+git config --global user.name 'Real Name'
+git config --global user.email real@example.com
+git config --global gpg.format ssh
+git config --global user.signingKey ~/key
+git config --global commit.gpgSign true
+git config --global tag.gpgSign true
+cp ~/.gitconfig ~/settings-before
+```
+
+Then make a repo with a second branch, and look at its newest commit:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+git switch -c side
+git commit --allow-empty -m second
+git switch main
+git cat-file -p side
+```
+
+Expected: `Real Name <real@example.com>`, a time that ends in `+0530`, and `gpgsig` with a signature.
+
+### New commits and tags show none of that
+
+As alice, share the repo, then make a commit and a tag:
+
+```
+gittorrent init --all
+git commit --allow-empty -m new
+git tag -a v1 -m 'first version'
+git cat-file -p HEAD
+git cat-file -p v1
+cmp ~/.gitconfig ~/settings-before && echo unchanged
+```
+
+Expected: `init` prints a line that starts with `New commits here are by Alice <`. The commit and the tag show that name, with your fingerprint, and no `gpgsig` or `BEGIN SSH SIGNATURE`:
+
+```
+author Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid> 1798588800 +0000
+committer Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid> 1798588800 +0000
+```
+
+The tag still has an exact time and time zone, because git has no hook for tags. US-21 and US-22 deal with that. The last line is `unchanged`.
+
+### The name is the same in every repo
+
+As alice, with the URL that `init` printed:
+
+```
+git clone '<url>' ~/copy
+cd ~/copy
+git commit --allow-empty -m new
+git log -1 --format='%an <%ae>, %cn <%ce>'
+git -C ~/repo log -1 --format='%an <%ae>, %cn <%ce>'
+gittorrent identity show
+```
+
+Expected: both lines are the same, and contain the nickname and fingerprint that `identity show` prints.
+
+### Commits, amends and merges have no time
+
+As alice:
+
+```
+cd ~/repo
+echo two > file
+echo other > staged
+git add staged
+git commit -m 'Only file' file
+git log -1 --stat --format=fuller
+git status --short
+```
+
+Expected: both dates are midnight UTC, on the current day in UTC. The message is `Only file`, and only `file` is listed. `git status` still shows `A  staged`.
+
+```
+AuthorDate: Wed Dec 30 00:00:00 2026 +0000
+Commit:     Alice <rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq@gittorrent.invalid>
+CommitDate: Wed Dec 30 00:00:00 2026 +0000
+```
+
+The hash that `git commit` printed isn't the one that `git log` shows, because the hook ran in between. Now amend that commit, without what is staged:
+
+```
+git commit --amend --only -m 'Better message'
+git log -1 --stat --format=fuller
+git status --short
+```
+
+Expected: midnight UTC again, with the new message and still only `file`. `A  staged` remains.
+
+Then merge, while a change to `file` isn't committed. Git itself refuses to merge while something is staged, so commit that first:
+
+```
+git commit -m 'Add staged'
+echo three > file
+git merge side -m Merged
+git log -1 --format=fuller
+git status --short
+git restore file
+```
+
+Expected: midnight UTC, and the message `Merged`. `git status` shows ` M file`.
+
+### Other commits keep their hashes
+
+As alice, move a branch forward to a commit that is already published:
+
+```
+git fetch
+git switch -c behind origin/main
+git merge origin/side
+git rev-parse HEAD origin/side side
+```
+
+Expected: `git merge` prints `Fast-forward`, and the three hashes are the same.
+
+### Without an identity
+
+Open a terminal as bob with `scripts/dev-net.sh shell bob`. There:
+
+```
+git clone '<url>' copy
+cd copy
+git commit --allow-empty -m before
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
+git commit --allow-empty -m after
+git log -2 --format='%s: %an <%ae>'
+```
+
+Expected, with bob's fingerprint:
+
+```
+after: Bob <5sns6namqtxilhqszlasdviclonhmpacqz3ofocihanqecacamqa@gittorrent.invalid>
+before: anonymous <anonymous@gittorrent.invalid>
+```
+
+### Your own hooks still run
+
+As bob, add a hook to the repo, and then another one to the global settings:
+
+```
+printf '#!/bin/sh\necho hook in the repo\n' > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+git commit --allow-empty -m one
+mkdir ~/hooks
+printf '#!/bin/sh\necho global hook\n' > ~/hooks/post-commit
+chmod +x ~/hooks/post-commit
+git config --global core.hooksPath '~/hooks'
+git commit --allow-empty -m two
+git log -2 --format=fuller
+```
+
+Expected: the first commit prints `hook in the repo`. The second prints `global hook` and not the other one, because git uses the global folder instead of the repo's. Both commits show midnight UTC.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-04: Publish changes
+
+These steps use the nodes from US-43. The tests from US-43 also cover most of them. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open.
+
+### A repo with a reader
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+cd copy
+gittorrent status
+```
+
+Expected: `Official state:  number 1, signed by` and alice's fingerprint.
+
+### Push new commits
+
+As alice:
+
+```
+echo two > file
+git commit -am second
+git push origin main
+```
+
+Expected, with other hashes:
+
+```
+Published the official state number 2. Others can get it whenever this computer is on and connected.
+To gittorrent://…
+   3f0c1d2..9b7e4a5  main -> main
+```
+
+As carol:
+
+```
+git clone '<url>' copy
+cd copy
+git log --oneline
+gittorrent status
+```
+
+Expected: `git log` shows both commits, with the hashes that `git log --oneline` shows as alice. `status` shows `number 2`, signed with alice's fingerprint.
+
+### Push a branch and a tag
+
+As alice:
+
+```
+git switch -c side
+git commit --allow-empty -m 'on side'
+git tag v1
+git push origin side v1
+git rev-parse main side v1
+```
+
+As carol:
+
+```
+git clone '<url>' ~/second
+git -C ~/second rev-parse origin/main origin/side v1
+```
+
+Expected: the same three hashes.
+
+### Someone else can't push
+
+As carol, first without and then with an identity:
+
+```
+git ls-remote origin
+git commit --allow-empty -m mine
+git push origin main; echo $?
+printf 'Carol\nsecret\nsecret\n' | gittorrent identity create
+git push --force origin main; echo $?
+git push origin main:mine; echo $?
+git ls-remote origin
+```
+
+Expected: each push prints this error, followed by git's own `error: failed to push some refs`, and `1`. Both lists are the same.
+
+```
+error: you aren't a maintainer of this repo, so you can't change its branches and tags. To share your own version as a new repo, remove this remote, then run: gittorrent init
+```
+
+### Forged and altered states are rejected
+
+As bob, run `git ls-remote origin`. Then, in a normal terminal:
+
+```
+scripts/dev-net.sh testpeer --misbehave forged-state '<url>'
+```
+
+Once it is ready, copy the onion address from the end of the URL that it prints. As bob, add it to the URL of alice's repo, so that bob asks both of them:
+
+```
+git remote set-url origin '<url>&peer=<onion>'
+git ls-remote origin
+gittorrent status
+```
+
+Expected: the same hashes as before. The test peer prints a line that starts with `Sending a forged state: number 4, where refs/heads/main is at`. At the end, `status` shows, with the time, the repo ID and the test peer's address:
+
+```
+Recent problems:
+  2026-12-30 05:12:44 UTC  repo …: dropped the peer ….onion: the state isn't a valid one signed by a maintainer of the repo
+```
+
+Stop the test peer with Ctrl+C, and do the same with `--misbehave changed-state`. This time, the test peer's line starts with `Sending a changed state: refs/heads/main is at`.
+
+After alice answered, bob's node waits up to 20 seconds for the test peer. If Tor is so slow that the test peer printed nothing, run `git ls-remote origin` again.
+
+### Dropping official commits needs --force
+
+As alice:
+
+```
+git switch main
+git commit --amend -m 'second, but better'
+git push origin main; echo $?
+git push --force origin main; echo $?
+```
+
+Expected: the first push prints `! [rejected]        main -> main (non-fast-forward)` and `1`. The second prints `(forced update)` and `0`. As carol, `git ls-remote '<url>' main` prints the hash that `git rev-parse main` prints as alice.
+
+A clone that hasn't seen the newest commits can't drop them by accident either. As alice:
+
+```
+git clone '<url>' ~/other
+git commit --allow-empty -m third
+git push origin main
+cd ~/other
+git commit --allow-empty -m behind
+git push origin main; echo $?
+```
+
+Expected: the last push prints `! [rejected]        main -> main (fetch first)` and `1`.
+
+### Delete a branch
+
+As alice, still in `~/other`:
+
+```
+git push origin --delete side; echo $?
+git push origin --delete main; echo $?
+git ls-remote origin
+```
+
+Expected: the first prints ` - [deleted]         side` and `0`. The second prints the line below and `1`. The list has `main` and `v1`, but not `side`.
+
+```
+ ! [remote rejected] main (a clone checks this branch out, so it can't be deleted)
+```
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-05: Fetch updates
+
+These steps use alice and bob from US-43. The tests from US-43 also cover most of them. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice and bob with `scripts/dev-net.sh shell alice` and so on. Leave them open.
+
+### Clone a repo of 20 MB
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+head -c 20000000 /dev/urandom > noise
+echo one > file
+git add .
+git commit -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+cd copy
+```
+
+Expected: `Downloaded 20.0 MB from 1 peer.` This can take several minutes.
+
+### Fetch and pull a small change
+
+As alice:
+
+```
+echo two > file
+git commit -am second
+git push origin main
+git push origin main:side
+```
+
+As bob:
+
+```
+git fetch
+git ls-remote origin
+git for-each-ref refs/remotes
+git log --oneline
+```
+
+Expected: `git fetch` prints a line such as `Downloaded 260 bytes from 1 peer.`, far below 1 MB. Then it lists `main -> origin/main` and `[new branch]      side       -> origin/side`. `origin/main` and `origin/side` have the hashes that `git ls-remote` prints for `refs/heads/main` and `refs/heads/side`. `git log` shows only `first`, because a fetch doesn't change the current branch.
+
+As alice, change part of the large file and push that too:
+
+```
+printf changed | dd of=noise bs=1 seek=9000000 conv=notrunc
+git commit -am third
+git push origin main
+```
+
+As bob:
+
+```
+git pull
+git log --oneline
+sha256sum noise
+```
+
+Expected: again, far less than 1 MB was downloaded. `git log` shows all three commits, and `sha256sum noise` prints the same as alice's.
+
+### Nothing is new
+
+As bob:
+
+```
+git fetch; echo $?
+```
+
+Expected:
+
+```
+Connecting through Tor. This can take a minute...
+Downloaded nothing, because this repo already has everything.
+0
+```
+
+### Nobody can be reached
+
+As alice, make something to fetch with `git commit --allow-empty -m fourth` and `git push origin main`. Then, in a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+```
+
+As bob:
+
+```
+echo unfinished > file
+git for-each-ref > ~/before; git status >> ~/before; git diff >> ~/before
+git fetch; echo $?
+git for-each-ref > ~/after; git status >> ~/after; git diff >> ~/after
+cmp ~/before ~/after && echo unchanged
+```
+
+Expected, within 3 minutes:
+
+```
+Connecting through Tor. This can take a minute...
+error: couldn't reach anyone who shares this repo. They may be offline, or this computer may have lost its connection. Try again later
+128
+unchanged
+```
+
+After `scripts/dev-net.sh start alice` in the normal terminal, `git fetch` as bob works again.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-06: Protect my identity key
+
+These steps use the nodes from US-43. Keys from before this story aren't encrypted, and can't be used any more: if `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Delete your own data folder too if it has an identity from before. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice and bob with `scripts/dev-net.sh shell alice` and so on. Leave them open. All of this is also tested automatically, without waiting for 15 minutes: `cargo test -p gittorrent --all-features --test key --test identity`.
+
+### Choose a passphrase
+
+As alice, run `gittorrent identity create; echo $?` once for each row. Type `Alice` as the nickname, then what the row says. Each time, expect the error and then `1`. The terminal never shows what you type as a passphrase.
+
+| Passphrase | The same passphrase again | Error |
+|---|---|---|
+| nothing, just press Enter | isn't asked | `the passphrase can't be empty` |
+| `secret` | nothing, just press Enter | `the passphrase can't be empty` |
+| `secret` | `Secret` | `these two passphrases are different, so no identity was created` |
+
+`gittorrent identity show` still says that there is no identity. Run `gittorrent identity create` once more, type `secret` both times, and press Enter to skip the backup. Expected: `Created your identity.`
+
+### Share a repo to push to
+
+As alice, and type `secret` when asked:
+
+```
+git init repo
+cd repo
+git commit --allow-empty -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+cd copy
+```
+
+### Only the owner can use the files
+
+As alice:
+
+```
+ls -ld ~/.local/share/gittorrent
+ls -lR ~/.local/share/gittorrent
+head -3 ~/.local/share/gittorrent/identity
+```
+
+Expected:
+
+- Every folder in the data folder starts with `drwx------`, which keeps other users out of all that is in it.
+- `identity` and the files below `tor/state/keystore`, which are the keys of the onion address, start with `-rw-------`. `daemon/socket` starts with `srw-------`.
+- `identity` contains the nickname and the fingerprint in readable form. The key on its last line is encrypted.
+
+### A push asks for the passphrase
+
+As bob, note what is official:
+
+```
+git ls-remote origin
+```
+
+As alice, stop the daemon, which locks the key, then push with a wrong passphrase:
+
+```
+kill $(cat ~/.local/share/gittorrent/daemon/pid)
+git commit --allow-empty -m second
+git push origin main; echo $?
+```
+
+Type `wrong` when the push asks. Expected: `error: the passphrase is wrong`, git's own `error: failed to push some refs`, and `1`. As bob, run `git ls-remote origin` again. Expected: the same hashes as before. If he can't reach alice's node right after it restarted, try again a minute later.
+
+As alice, run `git push origin main` again and type `secret`. Expected: `Published the official state number 2.` Bob's `git ls-remote origin` now prints the hash of `git rev-parse main` as alice.
+
+### The key locks again
+
+As alice, right after that:
+
+```
+git commit --allow-empty -m third
+git push origin main
+```
+
+Expected: it doesn't ask. Wait until 15 minutes after you last typed the passphrase, then:
+
+```
+git commit --allow-empty -m fourth
+git push origin main
+```
+
+Expected: it asks. Type `secret`, then change the time:
+
+```
+gittorrent config
+gittorrent config unlock-minutes 1
+gittorrent config
+sleep 60
+git commit --allow-empty -m fifth
+git push origin main
+```
+
+Expected: `unlock-minutes 15`, then twice `unlock-minutes 1`. The push asks again. Press Ctrl+C instead of typing the passphrase. Then `gittorrent config unlock-minutes 0` prints `error: unlock-minutes must be a whole number from 1 to 1440, not "0"`.
+
+Set it back with `gittorrent config unlock-minutes 15`.
+
+### Everything else works while the key is locked
+
+As alice, lock the key and try the commands that don't publish anything. Use the URL of the repo in quotes:
+
+```
+kill $(cat ~/.local/share/gittorrent/daemon/pid)
+git fetch
+git clone '<url>' ~/again
+gittorrent status
+```
+
+As bob, `git pull` and `git clone '<url>' ~/again`.
+
+Expected: all of this works, and nothing asks for the passphrase. If bob can't reach alice's node right after it restarted, try again a minute later.
+
+### Push without a terminal
+
+As alice, with the key still locked. `setsid` runs a command without a terminal, as some editors do:
+
+```
+setsid --wait git push origin main; echo $?
+gittorrent identity unlock
+setsid --wait git push origin main; echo $?
+```
+
+Expected: the first push fails with this error and git's own, then `1`:
+
+```
+error: your key is locked, and there is no terminal to ask for the passphrase in. First run this in a terminal: gittorrent identity unlock
+```
+
+Type `secret` for `identity unlock`, which prints `Unlocked your key for 15 min, or until the daemon stops.` The second push then publishes the commit and ends with `0`.
+
+### A copy of the data folder
+
+Give carol a copy of everything that alice has. In a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+scripts/dev-net.sh stop carol
+rm -rf /tmp/gittorrent-dev-net/carol/home/.local/share/gittorrent
+mkdir -p /tmp/gittorrent-dev-net/carol/home/.local/share
+cp -r /tmp/gittorrent-dev-net/alice/home/.local/share/gittorrent /tmp/gittorrent-dev-net/carol/home/.local/share/
+scripts/dev-net.sh start carol
+scripts/dev-net.sh shell carol
+```
+
+In carol's terminal:
+
+```
+gittorrent identity show
+git clone '<url>' copy
+cd copy
+git ls-remote origin
+git commit --allow-empty -m stolen
+git push origin main; echo $?
+git ls-remote origin
+```
+
+Type a guess when the push asks. Expected: `show` prints alice's nickname and fingerprint, but the push ends with `error: the passphrase is wrong` and `1`. Both lists are the same.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-25: Back up my identity
+
+These steps use the nodes from US-43. Alice's node is the old computer, and carol's is the new one. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. All of this is also tested automatically: `cargo test -p gittorrent --all-features --test backup`.
+
+### Creating an identity asks for a backup
+
+As alice, run `gittorrent identity create`. Type `Alice`, then `secret` twice. Expected after that, with a different fingerprint:
+
+```
+Created your identity.
+Nickname:    Alice
+Fingerprint: 5sns6namqtxilhqszlasdviclonhmpacqz3ofocihanqecacamqa
+Make a backup now. If you lose this computer or its files, your key can't be
+recovered without one. The backup is encrypted with your passphrase.
+File for the backup, or just press Enter to skip this: 
+```
+
+Type `missing/backup`. Expected: `That didn't work:` with the reason, and the same question again. Now just press Enter. Expected: `There is no backup yet. To make one, run: gittorrent identity export <file>`
+
+### Export a backup
+
+As alice:
+
+```
+gittorrent identity export backup; echo $?
+ls -l backup
+cat backup
+gittorrent identity export backup; echo $?
+```
+
+Expected:
+
+- The first `export` prints `Saved a backup in` with the full path, how to restore it, and `0`.
+- `backup` starts with `-rw-------`. It contains the nickname and the fingerprint in readable form. The key on its last line is encrypted.
+- The second `export` ends with `File exists (os error 17)` and `1`, because it never replaces a file.
+
+### A wrong passphrase or a damaged file is refused
+
+As alice, make two damaged copies. The first ends too early, and the second has another nickname:
+
+```
+head -c 100 backup > short
+sed 's/Alice/Mallory/' backup > renamed
+```
+
+Run each of these commands as alice, and type what the table says:
+
+| Command | Type | Error |
+|---|---|---|
+| `gittorrent identity import backup; echo $?` | `wrong` | `the passphrase is wrong, or the backup is damaged, so nothing was changed` |
+| `gittorrent identity import short; echo $?` | isn't asked | the path, then `is damaged, or isn't a backup of an identity` |
+| `gittorrent identity import renamed; echo $?` | `secret` | `the passphrase is wrong, or the backup is damaged, so nothing was changed` |
+
+Each prints `1`. Afterwards, `gittorrent identity show` prints the same nickname and fingerprint as before. `gittorrent identity import backup` with `secret` prints `The backup works. This node already has this identity, so nothing was changed.`
+
+Now copy the files to carol, as you would with a USB stick. In a normal terminal:
+
+```
+cp /tmp/gittorrent-dev-net/alice/home/{backup,short,renamed} /tmp/gittorrent-dev-net/carol/home/
+```
+
+Run the three commands from the table as carol too. Expected: the same errors, and `gittorrent identity show` still says that there is no identity.
+
+### Import it on another computer
+
+As carol:
+
+```
+gittorrent identity import backup; echo $?
+gittorrent identity show
+```
+
+Type `secret`. Expected: `Imported your identity.` and `0`. Both commands print the same nickname and fingerprint as `gittorrent identity show` as alice.
+
+### Push from the new computer
+
+As alice, share a repo, and type `secret` when asked:
+
+```
+git init repo
+cd repo
+git commit --allow-empty -m old
+gittorrent init
+```
+
+As carol, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+cd copy
+git commit --allow-empty -m new
+git push origin main
+gittorrent status
+```
+
+Type `secret` when the push asks. Expected: the push prints `Published the official state number 2.`, then `This computer now shares the repo too, at a new URL:` with the URL that `status` also shows. In `status`, `Founder` and `signed by` both have alice's fingerprint.
+
+Now the old computer gets lost. In a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+```
+
+As bob, with the new URL in quotes:
+
+```
+git clone '<new url>' copy
+git -C copy log --format='%an %s'
+gittorrent status
+```
+
+Expected: `log` prints `Alice new` and `Alice old`. In `status`, the official state is `number 2`, signed by alice's fingerprint. If bob can't reach carol's node right after the push, try again a minute later.
+
+### A different identity is never replaced
+
+As bob, run `gittorrent identity create`. Type `Bob`, `secret` twice, and just press Enter to skip the backup. In a normal terminal:
+
+```
+cp /tmp/gittorrent-dev-net/alice/home/backup /tmp/gittorrent-dev-net/bob/home/
+```
+
+As bob:
+
+```
+gittorrent identity import ~/backup; echo $?
+gittorrent identity show
+```
+
+Expected: `import` doesn't ask for a passphrase. It prints Bob's identity, then `error: this node already has the identity above, which is a different one, so nothing was changed` and `1`. `show` prints the same identity.
+
+### Clean up
+
+Close the terminals, then:
 
 ```
 scripts/dev-net.sh stop

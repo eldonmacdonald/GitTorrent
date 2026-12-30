@@ -3,8 +3,9 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
@@ -14,6 +15,28 @@ impl Repo {
     /// Writes a pack with the whole history of what is in the snapshot, and with
     /// nothing else. Fails if git would refuse to import it.
     pub fn write_pack(&self, snapshot: &Snapshot, pack: &File) -> io::Result<()> {
+        let wanted: Vec<_> = snapshot.refs.values().map(String::as_str).collect();
+        self.write_objects(&wanted, &[], pack)
+    }
+
+    /// Writes a pack with what is in the history of the objects `wanted`, but not
+    /// in that of the objects `published`. Whoever imports it needs to have those
+    /// already. Returns false if there is nothing new. Fails if git would refuse
+    /// to import it.
+    pub fn write_new_pack(
+        &self,
+        wanted: &[&str],
+        published: &[&str],
+        pack: &File,
+    ) -> io::Result<bool> {
+        self.write_objects(wanted, published, pack)?;
+        // After "PACK" and a version comes the number of objects.
+        let mut count = [0; 4];
+        pack.read_exact_at(&mut count, 8)?;
+        Ok(count != [0; 4])
+    }
+
+    fn write_objects(&self, wanted: &[&str], published: &[&str], pack: &File) -> io::Result<()> {
         let objects = self.ask(&["--path-format=absolute", "--git-path", "objects"])?;
         let format = self.ask(&["--show-object-format"])?;
         let format = format!("--object-format={}", String::from_utf8_lossy(&format));
@@ -35,11 +58,20 @@ impl Repo {
             git
         };
         let init = ["init", "--quiet", "--bare", "--template=", &format];
-        succeeded(output_of(git(&init), "")?)?;
+        succeeded(output_of(git(&init), b"")?)?;
         let alternates = temp.path().join("objects/info/alternates");
         fs::write(&alternates, [&objects[..], b"\n"].concat())?;
 
-        let hashes: String = snapshot.refs.values().map(|h| format!("{h}\n")).collect();
+        // This repo may not have all that others published. Git can't leave out the
+        // history of something that it doesn't know.
+        let list: String = published.iter().map(|hash| format!("{hash}\n")).collect();
+        let check = git(&["cat-file", "--batch-check=%(objectname)"]);
+        let known = succeeded(output_of(check, list.as_bytes())?)?;
+        let known = String::from_utf8_lossy(&known);
+        let known = known.lines().filter(|line| !line.ends_with(" missing"));
+
+        let mut hashes: String = wanted.iter().map(|hash| format!("{hash}\n")).collect();
+        hashes.extend(known.map(|hash| format!("^{hash}\n")));
         let mut pack_objects = git(&[
             "pack-objects",
             "--quiet",
@@ -51,17 +83,30 @@ impl Repo {
             "--no-use-bitmap-index",
             // Otherwise the number of processor cores would make a difference.
             "--threads=1",
+            // Store a changed file as the difference to its published version.
+            "--thin",
         ]);
         pack_objects.stdout(pack.try_clone()?);
-        succeeded(output_of(pack_objects, &hashes)?)?;
+        succeeded(output_of(pack_objects, hashes.as_bytes())?).map_err(|error| {
+            io::Error::other(format!(
+                "can't collect what to publish. Part of this repo's history may be missing or damaged, such as in a shallow clone. {error}"
+            ))
+        })?;
 
-        // What `Import` does, apart from saving another copy.
-        fs::remove_file(alternates)?;
-        let index = temp.path().join("check.idx");
-        let mut check = git(&["index-pack", "--strict", "-o"]);
-        check
-            .args([index.as_os_str(), OsStr::new("/dev/stdin")])
-            .stdin(pack.try_clone()?);
+        // What `Import` does.
+        let mut check;
+        if published.is_empty() {
+            // Nobody has any of this repo's objects yet, so the pack must have
+            // everything. This doesn't save another copy.
+            fs::remove_file(alternates)?;
+            let index = temp.path().join("check.idx");
+            check = git(&["index-pack", "--strict", "-o"]);
+            check.args([index.as_os_str(), OsStr::new("/dev/stdin")]);
+        } else {
+            check = git(&["index-pack", "--strict", "--fix-thin", "--stdin"]);
+        }
+        (&*pack).rewind()?;
+        check.stdin(pack.try_clone()?);
         succeeded(check.output()?).map_err(|error| {
             io::Error::other(format!(
                 "git would refuse to clone this repo, because something in its history is damaged or breaks git's rules. To look for the problem, run: git fsck --strict. {error}"
@@ -70,8 +115,18 @@ impl Repo {
         Ok(())
     }
 
+    /// Whether this repo has everything in the history of these objects. Like git,
+    /// this relies on what the repo's own branches and tags have.
+    pub fn has_history(&self, hashes: &[&str]) -> io::Result<bool> {
+        let list: String = hashes.iter().map(|hash| format!("{hash}\n")).collect();
+        let args = "rev-list --objects --quiet --stdin --not --all";
+        let args: Vec<_> = args.split(' ').collect();
+        // Any other problem is one that git will report itself.
+        Ok(self.run(&args, &list)?.status.success())
+    }
+
     /// Asks `git rev-parse` for something that it prints on one line.
-    fn ask(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+    pub(crate) fn ask(&self, args: &[&str]) -> io::Result<Vec<u8>> {
         let args = [&["rev-parse"], args].concat();
         let mut answer = succeeded(self.run(&args, "")?)?;
         answer.pop_if(|last| *last == b'\n');
@@ -202,6 +257,134 @@ mod tests {
         }
     }
 
+    /// Like `pack`, but with only what is new since `published`.
+    fn new_pack(dir: &Path, wanted: &[&str], published: &[&str]) -> io::Result<Option<Vec<u8>>> {
+        let hashes = |names: &[&str]| -> Vec<String> {
+            let hash = |name: &&str| match name.len() {
+                40 => (*name).to_owned(),
+                _ => git(dir, &["rev-parse", name]),
+            };
+            names.iter().map(hash).collect()
+        };
+        let (wanted, published) = (hashes(wanted), hashes(published));
+        let wanted: Vec<_> = wanted.iter().map(String::as_str).collect();
+        let published: Vec<_> = published.iter().map(String::as_str).collect();
+        let mut file = tempfile::tempfile()?;
+        if !Repo::open(dir)?.write_new_pack(&wanted, &published, &file)? {
+            return Ok(None);
+        }
+        file.rewind()?;
+        let mut pack = Vec::new();
+        file.read_to_end(&mut pack)?;
+        Ok(Some(pack))
+    }
+
+    #[test]
+    fn a_new_pack_has_only_what_isnt_published() {
+        let source = repo_with_history();
+        let (_, first) = pack(source.path(), false).unwrap();
+        let copy = empty_repo();
+        import(copy.path(), &first).unwrap();
+        let before = objects(copy.path()).len();
+
+        let wanted = ["side", "side-tag", "main"];
+        let second = new_pack(source.path(), &wanted, &["main", "new"]).unwrap();
+        import(copy.path(), &second.unwrap()).unwrap();
+        // A commit, its folder and its file.
+        assert_eq!(objects(copy.path()).len(), before + 3);
+        let side = git(source.path(), &["rev-parse", "side"]);
+        git(copy.path(), &["update-ref", "refs/heads/side", &side]);
+        git(copy.path(), &["fsck", "--strict", "--no-dangling"]);
+
+        // What was published can be unknown here, and is left alone.
+        let unknown = "1".repeat(40);
+        let again = new_pack(source.path(), &["side"], &["main", &unknown]).unwrap();
+        assert_eq!(again.unwrap()[8..12], 3u32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_repo_has_a_history_only_if_nothing_is_missing() {
+        let source = repo_with_history();
+        let hash = |name: &str| git(source.path(), &["rev-parse", name]);
+        let (main, side, tag) = (hash("main"), hash("side"), hash("new"));
+        let has = |dir: &Path, hashes: &[&str]| Repo::open(dir).unwrap().has_history(hashes);
+        assert!(has(source.path(), &[&main, &side, &tag]).unwrap());
+        assert!(!has(source.path(), &[&main, &"1".repeat(40)]).unwrap());
+
+        // No branch or tag has to refer to it.
+        let copy = empty_repo();
+        assert!(!has(copy.path(), &[&main]).unwrap());
+        let (_, pack) = pack(source.path(), false).unwrap();
+        import(copy.path(), &pack).unwrap();
+        assert!(has(copy.path(), &[&main, &tag]).unwrap());
+        assert!(!has(copy.path(), &[&main, &side]).unwrap());
+
+        // The newest commit is there, but not the file in the one before it.
+        let file = hash("main~1:file");
+        let objects = copy.path().join(".git/objects");
+        let packs = copy.path().join("packs");
+        fs::rename(objects.join("pack"), &packs).unwrap();
+        for entry in fs::read_dir(packs).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "pack")
+            {
+                let mut unpack = command(copy.path(), &["unpack-objects", "-q"]);
+                unpack.stdin(File::open(path).unwrap());
+                assert!(unpack.status().unwrap().success());
+            }
+        }
+        assert!(has(copy.path(), &[&main]).unwrap());
+        fs::remove_file(objects.join(&file[..2]).join(&file[2..])).unwrap();
+        assert!(!has(copy.path(), &[&main]).unwrap());
+    }
+
+    #[test]
+    fn there_is_no_new_pack_without_anything_new() {
+        let source = repo_with_history();
+        for wanted in [&["old", "main"][..], &["main~1"], &[]] {
+            let pack = new_pack(source.path(), wanted, &["main"]).unwrap();
+            assert_eq!(pack, None, "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_change_to_a_large_file_makes_a_small_pack() {
+        let source = repo_with_similar_files();
+        // The message of the newest commit there is as long as the file.
+        let short = ["commit", "--amend", "--message=short"];
+        git(source.path(), &short);
+        let new = new_pack(source.path(), &["main"], &["main~1"]).unwrap();
+        let new = new.unwrap();
+        assert!(new.len() < 1000, "{}", new.len());
+        // It needs the earlier version.
+        let first = new_pack(source.path(), &["main~1"], &[]).unwrap().unwrap();
+        let copy = empty_repo();
+        assert!(import(copy.path(), &new).is_err());
+        import(copy.path(), &first).unwrap();
+        import(copy.path(), &new).unwrap();
+        let file = |dir: &Path| {
+            let main = git(source.path(), &["rev-parse", "main:file"]);
+            git(dir, &["cat-file", "blob", &main])
+        };
+        assert!(file(copy.path()) == file(source.path()));
+    }
+
+    #[test]
+    fn a_new_pack_needs_the_history_since_what_is_published() {
+        let source = repo_with_history();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", source.path().display());
+        git(dir.path(), &["clone", "--depth=1", &url, "."]);
+        commit(dir.path(), "four");
+        // The commit that the clone begins with is published, so nothing is missing.
+        assert!(new_pack(dir.path(), &["main"], &["main~1"]).is_ok());
+        let error = new_pack(dir.path(), &["main"], &["1".repeat(40).as_str()]);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("shallow clone"), "{error}");
+    }
+
     #[test]
     fn a_tag_can_be_on_something_other_than_a_commit() {
         let source = repo_with_history();
@@ -269,9 +452,12 @@ mod tests {
         let bad = git(dir.path(), &["commit-tree", &tree, "-m", "bad"]);
         git(dir.path(), &["reset", "--hard", &bad]);
 
-        let error = pack(dir.path(), false).unwrap_err().to_string();
-        assert!(error.contains("git would refuse to clone"), "{error}");
-        assert!(error.contains("zero-padded"), "{error}");
+        let first = pack(dir.path(), false).unwrap_err();
+        let later = new_pack(dir.path(), &["main"], &["side"]).unwrap_err();
+        for error in [first.to_string(), later.to_string()] {
+            assert!(error.contains("git would refuse to clone"), "{error}");
+            assert!(error.contains("zero-padded"), "{error}");
+        }
         // Following the advice shows the problem.
         let fsck = command(dir.path(), &["fsck", "--strict"]).output().unwrap();
         let output = [fsck.stdout, fsck.stderr].concat();

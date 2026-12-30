@@ -1,9 +1,14 @@
-//! Finds out what a git repo contains, and adds remotes to it.
+//! Finds out what a git repo contains, and changes its remotes, settings and
+//! newest commit.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use crate::sanitize::hide_time;
 
 pub struct Repo {
     dir: PathBuf,
@@ -117,13 +122,80 @@ impl Repo {
         })
     }
 
+    /// Finds what the user calls `name`, such as a branch or `HEAD~2`. Returns the
+    /// hash and the kind of that git object, such as "commit".
+    pub fn find(&self, name: &str) -> io::Result<(String, String)> {
+        let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+        let found = text(succeeded(self.run(&args, &format!("{name}\n"))?)?)?;
+        match found.trim_end().split_once(' ') {
+            Some((hash, kind)) if found.trim_end() != format!("{name} missing") => {
+                Ok((hash.to_owned(), kind.to_owned()))
+            }
+            _ => Err(io::Error::other(format!("this repo has no '{name}'"))),
+        }
+    }
+
+    /// Whether the history of the commit `new` contains the commit `old`. Both must
+    /// be in this repo.
+    pub fn is_ancestor(&self, old: &str, new: &str) -> io::Result<bool> {
+        let output = self.run(&["merge-base", "--is-ancestor", old, new], "")?;
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        succeeded(output)?;
+        Ok(true)
+    }
+
+    /// The folder for what GitTorrent keeps about this repo, which may not exist
+    /// yet. All of the repo's worktrees share it.
+    pub fn data_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.ask(&["--path-format=absolute", "--git-common-dir"])?;
+        Ok(Path::new(OsStr::from_bytes(&dir)).join("gittorrent"))
+    }
+
+    /// Changes a setting of only this repo.
+    pub(crate) fn set(&self, key: &str, value: &OsStr) -> io::Result<()> {
+        let mut git = command(&self.dir, &["config", "--local", "--replace-all", key]);
+        git.arg(value);
+        succeeded(output_of(git, b"")?)?;
+        Ok(())
+    }
+
+    /// Returns the hashes of the newest commit's parents.
+    pub fn parents(&self) -> io::Result<Vec<String>> {
+        let output = succeeded(self.run(&["rev-parse", "HEAD^@"], "")?)?;
+        Ok(text(output)?.lines().map(str::to_owned).collect())
+    }
+
+    /// Replaces the newest commit with one that differs only in its dates, which
+    /// are midnight UTC. Nobody else may have that commit yet. The index and the
+    /// files aren't touched. Returns whether this removed a signature.
+    pub fn hide_time_of_newest_commit(&self) -> io::Result<bool> {
+        let head = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let old = text(succeeded(self.run(&head, "")?)?)?;
+        let old = old.trim_end();
+        let commit = succeeded(self.run(&["cat-file", "commit", old], "")?)?;
+        let hidden = hide_time(&commit)?;
+        if hidden.commit == commit {
+            return Ok(false);
+        }
+        let write = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let git = command(&self.dir, &write);
+        let new = text(succeeded(output_of(git, &hidden.commit)?)?)?;
+        // This fails if something else has changed the branch since.
+        let reason = "gittorrent: hide the time";
+        let update = ["update-ref", "-m", reason, "HEAD", new.trim_end(), old];
+        succeeded(self.run(&update, "")?)?;
+        Ok(hidden.was_signed)
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Runs git with `input`, and returns its output even if git fails.
     pub(crate) fn run(&self, args: &[&str], input: &str) -> io::Result<Output> {
-        output_of(command(&self.dir, args), input)
+        output_of(command(&self.dir, args), input.as_bytes())
     }
 }
 
@@ -144,7 +216,7 @@ pub(crate) fn command(dir: &Path, args: &[&str]) -> Command {
 }
 
 /// Runs git with `input`, and returns what it printed even if it fails.
-pub(crate) fn output_of(mut git: Command, input: &str) -> io::Result<Output> {
+pub(crate) fn output_of(mut git: Command, input: &[u8]) -> io::Result<Output> {
     let mut child = git
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -152,7 +224,7 @@ pub(crate) fn output_of(mut git: Command, input: &str) -> io::Result<Output> {
         .map_err(|e| io::Error::new(e.kind(), format!("can't run git: {e}")))?;
     // Every command used here reads all of its input before it prints much, so
     // this can't get stuck. If git stops early, its own error says why.
-    let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let written = child.stdin.take().unwrap().write_all(input);
     let output = child.wait_with_output()?;
     if output.status.success() {
         written?;
@@ -297,6 +369,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn finds_an_object_by_any_name() {
+        let dir = repo_with_history();
+        let repo = Repo::open(dir.path()).unwrap();
+        for (name, kind) in [
+            ("main", "commit"),
+            ("refs/heads/side", "commit"),
+            ("HEAD~1", "commit"),
+            ("new", "tag"),
+            ("main^{tree}", "tree"),
+            ("main:file", "blob"),
+        ] {
+            let hash = git(dir.path(), &["rev-parse", name]);
+            assert_eq!(repo.find(name).unwrap(), (hash, kind.to_owned()));
+        }
+        let unknown = "1".repeat(40);
+        for name in ["missing", "-x", "", &unknown] {
+            assert_fails(repo.find(name), "this repo has no '");
+        }
+    }
+
+    #[test]
+    fn knows_whether_a_commit_is_in_the_history_of_another() {
+        let dir = repo_with_history();
+        let repo = Repo::open(dir.path()).unwrap();
+        for (old, new, expected) in [
+            ("main", "side", true),
+            ("old", "main", true),
+            ("main", "main", true),
+            ("side", "main", false),
+        ] {
+            assert_eq!(repo.is_ancestor(old, new).unwrap(), expected, "{old} {new}");
+        }
+        assert_fails(repo.is_ancestor(&"1".repeat(40), "main"), "git says: ");
+    }
+
+    #[test]
     fn works_in_a_subfolder() {
         let dir = repo_with_history();
         let subfolder = dir.path().join("sub");
@@ -390,5 +498,106 @@ pub(crate) mod tests {
         assert!(!repo.add_remote("origin", "second").unwrap());
         let expected = [("origin".to_owned(), "first".to_owned())];
         assert_eq!(repo.remotes().unwrap(), expected);
+    }
+
+    /// Makes a commit by someone else at a time that isn't midnight, on `HEAD`.
+    fn commit_at(dir: &Path, date: &str) -> String {
+        let output = Command::new("git")
+            .args(["commit", "--allow-empty", "--message=subject\n\n body \n"])
+            .current_dir(dir)
+            .envs([("GIT_AUTHOR_NAME", "A"), ("GIT_AUTHOR_EMAIL", "a@x")])
+            .envs([("GIT_COMMITTER_NAME", "C"), ("GIT_COMMITTER_EMAIL", "c@x")])
+            .envs([("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn hiding_the_time_changes_only_the_dates_of_the_newest_commit() {
+        for format in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            git(dir, &["init", &format!("--object-format={format}")]);
+            commit(dir, "one");
+            commit(dir, "two");
+            let old = commit_at(dir, "1700000000 +0530");
+            // Neither of these is part of it.
+            std::fs::write(dir.join("staged"), "x").unwrap();
+            git(dir, &["add", "staged"]);
+            std::fs::write(dir.join("file"), "changed").unwrap();
+            let status = git(dir, &["status", "--porcelain"]);
+
+            let repo = Repo::open(dir).unwrap();
+            assert!(!repo.hide_time_of_newest_commit().unwrap());
+            let raw = |hash: &str| git(dir, &["cat-file", "commit", hash]);
+            let expected = raw(&old).replace("1700000000 +0530", "1699920000 +0000");
+            assert_eq!(raw("HEAD"), expected);
+            assert_eq!(git(dir, &["status", "--porcelain"]), status);
+            assert_eq!(git(dir, &["branch", "--show-current"]), "main");
+            assert_eq!(repo.parents().unwrap(), [git(dir, &["rev-parse", "HEAD~"])]);
+
+            // There is nothing left to do.
+            let new = git(dir, &["rev-parse", "HEAD"]);
+            repo.hide_time_of_newest_commit().unwrap();
+            assert_eq!(git(dir, &["rev-parse", "HEAD"]), new);
+        }
+    }
+
+    #[test]
+    fn hiding_the_time_works_without_a_branch_and_in_the_first_commit() {
+        let dir = empty_repo();
+        commit_at(dir.path(), "1700000000 +0000");
+        git(dir.path(), &["switch", "--detach"]);
+        let main = git(dir.path(), &["rev-parse", "main"]);
+        let repo = Repo::open(dir.path()).unwrap();
+        repo.hide_time_of_newest_commit().unwrap();
+        assert_eq!(
+            git(dir.path(), &["log", "--format=%at %ct"]),
+            "1699920000 1699920000"
+        );
+        assert_eq!(git(dir.path(), &["rev-parse", "main"]), main);
+        assert_eq!(repo.parents().unwrap(), [""; 0]);
+    }
+
+    #[test]
+    fn hiding_the_time_fails_without_a_commit() {
+        let dir = empty_repo();
+        let repo = Repo::open(dir.path()).unwrap();
+        assert_fails(repo.hide_time_of_newest_commit(), "git says: ");
+    }
+
+    #[test]
+    fn every_worktree_has_the_same_data_folder() {
+        let dir = repo_with_history();
+        // Git shows the real path.
+        let expected = dir.path().canonicalize().unwrap().join(".git/gittorrent");
+        let folder = tempfile::tempdir().unwrap();
+        let worktree = folder.path().join("worktree");
+        git(
+            dir.path(),
+            &["worktree", "add", worktree.to_str().unwrap(), "side"],
+        );
+        let subfolder = dir.path().join("sub");
+        std::fs::create_dir(&subfolder).unwrap();
+        for dir in [dir.path(), &worktree, &subfolder] {
+            let repo = Repo::open(dir).unwrap();
+            assert_eq!(repo.data_dir().unwrap(), expected, "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_setting_replaces_every_earlier_value() {
+        let dir = empty_repo();
+        let repo = Repo::open(dir.path()).unwrap();
+        for value in ["one", "two"] {
+            git(dir.path(), &["config", "--add", "user.name", value]);
+        }
+        repo.set("user.name", OsStr::new("three")).unwrap();
+        let values = git(dir.path(), &["config", "--local", "--get-all", "user.name"]);
+        assert_eq!(values, "three");
     }
 }

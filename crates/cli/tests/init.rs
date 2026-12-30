@@ -159,6 +159,7 @@ fn init_needs_an_identity() {
     assert_eq!(node.git(&repo, &["remote"]), "");
 
     node.create_identity();
+    node.unlock();
     node.share(&repo, &[]);
 }
 
@@ -213,7 +214,8 @@ fn init_stores_nothing_if_it_cant_add_the_remote() {
 
 #[test]
 fn init_stores_nothing_if_the_daemon_cant_start() {
-    let node = Node::new(&Network::new());
+    let node = Node::without_identity(&Network::new());
+    node.create_identity();
     let repo = node.repo("repo");
     let daemon = node.data_dir().join("daemon");
     fs::write(&daemon, "in the way").unwrap();
@@ -221,6 +223,7 @@ fn init_stores_nothing_if_the_daemon_cant_start() {
     assert_eq!(node.git(&repo, &["remote"]), "");
 
     fs::remove_file(daemon).unwrap();
+    node.unlock();
     node.share(&repo, &[]);
 }
 

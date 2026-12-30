@@ -1,4 +1,5 @@
-//! TEST ONLY: replaces Tor with sockets in a folder, and shortens the waits.
+//! TEST ONLY: replaces Tor with sockets in a folder, and shortens the waits and
+//! the time that the key stays unlocked.
 
 use std::env;
 use std::path::Path;
@@ -6,6 +7,13 @@ use std::time::Duration;
 
 use gittorrent_net::loopback::Loopback;
 use gittorrent_net::swarm::Waits;
+
+/// How long each minute of `unlock-minutes` lasts: as many milliseconds as
+/// `GITTORRENT_TEST_MINUTE` says, if that is set.
+pub fn minute() -> Option<Duration> {
+    let milliseconds = env::var("GITTORRENT_TEST_MINUTE").ok()?;
+    Some(Duration::from_millis(milliseconds.parse().unwrap()))
+}
 
 /// The network in the folder `GITTORRENT_TEST_NETWORK`, if that is set.
 pub fn from_env(data_dir: &Path) -> Option<(Loopback, Waits)> {

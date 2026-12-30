@@ -96,7 +96,7 @@ As a developer, I want a test peer that shows everything it receives and misbeha
 **AC:**
 - `scripts/dev-net.sh testpeer '<url>'` joins a repo as an ordinary peer and prints a URL for cloning from it. It prints every record and message it receives in readable form, and saves each one as a file in a folder that can be searched with `grep`.
 - After it exchanges data with another node in both directions, the saved messages contain none of that node's IP address, username, hostname, operating system, software version or clock time. Only the protocol version appears.
-- `scripts/dev-net.sh testpeer --list` names each kind of misbehaviour and the story that uses it. When one is used, the test peer prints what it sent, so the tester knows the attack happened.
+- `scripts/dev-net.sh testpeer --list` names each kind of misbehaviour and the story that uses it, and `testpeer --misbehave <name> '<url>'` uses one. When one is used, the test peer prints what it sent, so the tester knows the attack happened.
 - A clone from the test peer alone, while it sends a changed genesis record, membership record, state, manifest or chunk, ends with a clear error naming what didn't match, and leaves no folder behind.
 - It refuses to contact anything except nodes started by `scripts/dev-net.sh`.
 

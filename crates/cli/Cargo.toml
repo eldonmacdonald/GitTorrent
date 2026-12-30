@@ -15,14 +15,33 @@ futures = "0.3"
 gittorrent-core = { path = "../core" }
 gittorrent-gitio = { path = "../gitio" }
 gittorrent-net = { path = "../net" }
+# Arti uses it too.
+humantime = "2"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+rustix = { version = "1.1.7", features = ["process", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+gittorrent-testpeer = { path = "../testpeer" }
 
 # These start daemons, which would connect to the real Tor network without it.
 [[test]]
+name = "backup"
+required-features = ["test-transport"]
+
+[[test]]
 name = "clone"
+required-features = ["test-transport"]
+
+[[test]]
+name = "commits"
+required-features = ["test-transport"]
+
+[[test]]
+name = "fetch"
 required-features = ["test-transport"]
 
 [[test]]
@@ -30,5 +49,21 @@ name = "init"
 required-features = ["test-transport"]
 
 [[test]]
+name = "key"
+required-features = ["test-transport"]
+
+[[test]]
+name = "push"
+required-features = ["test-transport"]
+
+[[test]]
 name = "sharing"
+required-features = ["test-transport"]
+
+[[test]]
+name = "status"
+required-features = ["test-transport"]
+
+[[test]]
+name = "test_peer"
 required-features = ["test-transport"]

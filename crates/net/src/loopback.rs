@@ -4,6 +4,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::stream;
 use gittorrent_core::onion::OnionAddress;
@@ -11,7 +12,7 @@ use gittorrent_core::records::RepoId;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
-use crate::transport::{Host, Transport};
+use crate::transport::{Host, Network, Transport};
 
 /// Every open address is a socket in `network`, named after the address. While
 /// that folder is missing, the network is down.
@@ -58,6 +59,17 @@ impl Transport for Loopback {
 
     fn problem(&self) -> Option<String> {
         (!self.network.exists()).then(|| "can't connect to the test network".to_owned())
+    }
+
+    async fn network(&self) -> Network {
+        self.problem().map_or(Network::Connected, Network::Blocked)
+    }
+
+    /// Every connection is its own path.
+    fn circuit(&self, _stream: &UnixStream) -> Option<String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        Some(format!("test.{number}"))
     }
 }
 

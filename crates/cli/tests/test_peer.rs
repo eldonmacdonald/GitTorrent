@@ -1,0 +1,402 @@
+//! Runs the test peer among nodes with real daemons, the real `git` and no Tor.
+
+mod common;
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Network, Node, url};
+use gittorrent_core::url::RepoUrl;
+use gittorrent_net::loopback::Loopback;
+use gittorrent_net::swarm::Waits;
+use gittorrent_testpeer::misbehaviour::Misbehaviour;
+use gittorrent_testpeer::{Options, run};
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+
+const WAITS: Waits = Waits {
+    retry: Duration::from_secs(1),
+    pause: Duration::from_millis(20),
+    slow: Duration::from_millis(100),
+    stall: Duration::from_secs(1),
+    give_up: Duration::from_secs(2),
+};
+
+#[derive(Clone, Default)]
+struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs until it is dropped.
+struct TestPeer {
+    output: Output,
+    dir: TempDir,
+    _runtime: Runtime,
+}
+
+impl TestPeer {
+    /// Joins the repo at `url`, and may contact only `nodes`.
+    fn join(
+        network: &Network,
+        nodes: &[&Node],
+        url: &str,
+        misbehaviour: Option<Misbehaviour>,
+    ) -> Result<Self, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Output::default();
+        let transport = Loopback {
+            network: network.dir.path().to_owned(),
+            node: dir.path().to_owned(),
+        };
+        let options = Options {
+            url: RepoUrl::parse(url).unwrap(),
+            misbehaviour,
+            nodes: nodes.iter().map(|node| node.data_dir()).collect(),
+            messages: dir.path().join("messages"),
+        };
+        let runtime = Runtime::new().unwrap();
+        let running = runtime.spawn(run(transport, WAITS, options, output.clone()));
+        let peer = Self {
+            output,
+            dir,
+            _runtime: runtime,
+        };
+        while !peer.output().contains("\nURL: ") {
+            if running.is_finished() {
+                let Err(error) = peer._runtime.block_on(running).unwrap();
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(peer)
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8(self.output.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Everything that it saved, sorted by name.
+    fn files(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self.dir.path().join("messages/1")).unwrap();
+        let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+        files.sort();
+        files
+    }
+
+    /// The names of the messages that it saved, and their exact bytes.
+    fn messages(&self) -> Vec<(String, Vec<u8>)> {
+        let mut files = self.files();
+        files.retain(|file| file.extension().unwrap() == "bin");
+        let read = |file: &PathBuf| {
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            // Without the number.
+            (name[5..].to_owned(), fs::read(file).unwrap())
+        };
+        files.iter().map(read).collect()
+    }
+}
+
+fn try_clone(node: &Node, url: &str, folder: &str) -> (bool, String) {
+    let (ok, _, error) = node.try_git(node.home.path(), &["clone", url, folder]);
+    (ok, error)
+}
+
+fn clone(node: &Node, url: &str, folder: &str) -> PathBuf {
+    let (ok, error) = try_clone(node, url, folder);
+    assert!(ok, "{error}");
+    node.home.path().join(folder)
+}
+
+/// A repo whose pack has three chunks.
+fn large_repo(node: &Node, name: &str) -> PathBuf {
+    let dir = node.repo(name);
+    let mut number = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        number = number
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        number.to_be_bytes()[0]
+    });
+    fs::write(dir.join("noise"), noise.take(700_000).collect::<Vec<_>>()).unwrap();
+    node.git(&dir, &["add", "."]);
+    node.git(&dir, &["commit", "--message=noise"]);
+    dir
+}
+
+fn names(messages: &[(String, Vec<u8>)]) -> Vec<&str> {
+    messages.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[test]
+fn it_joins_a_repo_and_shows_everything_that_it_receives() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
+    let repo = large_repo(&alice, "repo");
+    let shared = alice.share(&repo, &[]);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), None).unwrap();
+    let received = ["records", "manifest", "chunk", "chunk", "chunk"];
+    assert_eq!(names(&peer.messages()), received);
+
+    // Now only the test peer has the repo.
+    alice.stop_daemon();
+    let copy = clone(&bob, url(&peer.output()), "copy");
+    let head = |node: &Node, dir: &Path| node.git(dir, &["rev-parse", "HEAD", "v1"]);
+    assert_eq!(head(&bob, &copy), head(&alice, &repo));
+    bob.git(&copy, &["fsck", "--strict"]);
+
+    let messages = peer.messages();
+    let requests = [
+        "request-for-records",
+        "request-for-manifest",
+        "request-for-chunks",
+    ];
+    assert_eq!(names(&messages[received.len()..]), requests);
+
+    // What it prints is what it saves, and can be searched.
+    let output = peer.output();
+    let mut texts = peer.files();
+    texts.retain(|file| file.extension().unwrap() == "txt");
+    assert_eq!(texts.len(), messages.len());
+    for file in &texts {
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        let text = fs::read_to_string(file).unwrap();
+        let text = text.trim_end().replace('\n', "\n    ");
+        let printed = format!("Received {name}:\n    {text}\n");
+        assert!(output.contains(&printed), "{printed}{output}");
+    }
+    let hash = alice.git(&repo, &["rev-parse", "main"]);
+    let records = fs::read_to_string(&texts[0]).unwrap();
+    let line = format!("refs/heads/main: {}\n", hash.trim());
+    assert!(records.contains(&line), "{records}");
+}
+
+/// What a node sends to the test peer while it clones this repo.
+fn requests(peer: &TestPeer, node: &Node, folder: &str) -> Vec<(String, Vec<u8>)> {
+    let before = peer.messages().len();
+    clone(node, url(&peer.output()), folder);
+    peer.messages().split_off(before)
+}
+
+#[test]
+fn what_nodes_send_says_nothing_about_them() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let mut messages = Vec::new();
+    // Each of them answers the test peer, and asks it for the other's repo.
+    for (from, to) in [(&alice, &bob), (&bob, &alice)] {
+        let shared = from.share(&from.repo("repo"), &[]);
+        let join = || TestPeer::join(&network, &[from], url(&shared), None).unwrap();
+        let peer = join();
+        let answers = peer.messages();
+        let asked = requests(&peer, to, "copy");
+        assert!(!answers.is_empty() && !asked.is_empty());
+
+        // A later time and another node make no difference to a single byte, so
+        // nothing in the messages can depend on them.
+        thread::sleep(Duration::from_millis(1100));
+        assert_eq!(join().messages(), answers);
+        assert_eq!(requests(&peer, to, "again"), asked);
+        let carol = Node::without_identity(&network);
+        assert_eq!(requests(&peer, &carol, "copy"), asked);
+        messages.extend(answers);
+        messages.extend(asked);
+    }
+
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let mut secrets = vec![
+        hostname.trim().to_owned(),
+        std::env::var("USER").unwrap_or_default(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+        "Linux".to_owned(),
+        "linux".to_owned(),
+        "test@example.com".to_owned(),
+    ];
+    secrets.extend([&alice, &bob].map(|node| node.home.path().display().to_string()));
+    // Shorter ones could be there by chance.
+    secrets.retain(|secret| secret.len() > 3);
+    for (name, message) in &messages {
+        for secret in &secrets {
+            let mut parts = message.windows(secret.len());
+            assert!(
+                !parts.any(|part| part == secret.as_bytes()),
+                "{name}: {secret}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clone_is_refused_whatever_it_changes() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let shared = alice.share(&large_repo(&alice, "repo"), &[]);
+    let cases = [
+        (
+            Misbehaviour::ChangedGenesis,
+            "Sending a changed genesis record: the founder is ",
+            "the genesis record doesn't match the repo ID",
+        ),
+        (
+            Misbehaviour::ChangedMembership,
+            "Sending a changed membership record: ",
+            "the membership record isn't a valid one signed by the repo's founder",
+        ),
+        (
+            Misbehaviour::ChangedState,
+            "Sending a changed state: refs/heads/main is at ",
+            "the state isn't a valid one signed by a maintainer of the repo",
+        ),
+        (
+            Misbehaviour::ChangedManifest,
+            "Sending a changed manifest: the hash of chunk 3 is ",
+            "a manifest doesn't match the repo's state",
+        ),
+        (
+            Misbehaviour::ChangedChunk,
+            "Sending a changed chunk: the last byte of chunk 3 of 3 is ",
+            "a chunk doesn't match its manifest",
+        ),
+    ];
+    for (misbehaviour, sent, reason) in cases {
+        let peer = TestPeer::join(&network, &[&alice], url(&shared), Some(misbehaviour)).unwrap();
+        assert!(!peer.output().contains("Sending"), "{}", peer.output());
+        let start = Instant::now();
+        let (ok, error) = try_clone(&bob, url(&peer.output()), "copy");
+        assert!(!ok, "{misbehaviour:?}");
+        let reason = format!("error: couldn't get this repo from a peer: {reason}");
+        assert!(error.contains(&reason), "{misbehaviour:?}: {error}");
+        assert!(!bob.home.path().join("copy").exists(), "{misbehaviour:?}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(peer.output().contains(sent), "{}", peer.output());
+    }
+}
+
+#[test]
+fn status_shows_that_a_state_was_rejected_and_why() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
+    let shared = alice.share(&alice.repo("repo"), &[]);
+    let misbehaviour = Some(Misbehaviour::ChangedState);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), misbehaviour).unwrap();
+    let from_peer = peer.output();
+    let (_, address) = url(&from_peer).split_once("?peer=").unwrap();
+
+    // The repo is already known, and its state must not change.
+    clone(&bob, url(&shared), "copy");
+    let official = |status: &str| {
+        let line = status.lines().find(|line| line.contains("Official state:"));
+        line.expect(status).to_owned()
+    };
+    let before = official(&bob.status(&[]));
+    assert!(before.contains("number 1, signed by "), "{before}");
+    let (ok, _) = try_clone(&bob, url(&from_peer), "failed");
+    assert!(!ok);
+
+    let status = bob.status(&[]);
+    let reason = format!(
+        "dropped the peer {address}: the state isn't a valid one signed by a maintainer of the repo"
+    );
+    let (_, problems) = status.split_once("Recent problems:\n").expect(&status);
+    assert!(problems.trim_end().ends_with(&reason), "{status}");
+    assert!(problems.contains(" UTC  repo "), "{status}");
+    assert_eq!(official(&status), before);
+}
+
+#[test]
+fn a_forged_or_changed_state_doesnt_change_what_others_list() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let url = url(&shared);
+    let copy = clone(&bob, url, "copy");
+    alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    let list = || bob.git(&copy, &["ls-remote", "origin"]);
+    let before = list();
+    let head = alice.git(&repo, &["rev-parse", "main"]);
+    assert!(before.starts_with(head.trim()), "{before}");
+    let official = |status: &str| {
+        let line = status.lines().find(|line| line.contains("Official state:"));
+        line.expect(status).to_owned()
+    };
+    let state = official(&bob.status(&[]));
+    assert!(state.contains("number 2, signed by "), "{state}");
+
+    for (misbehaviour, sent) in [
+        (
+            Misbehaviour::ForgedState,
+            "Sending a forged state: number 3, where refs/heads/main is at ",
+        ),
+        (
+            Misbehaviour::ChangedState,
+            "Sending a changed state: refs/heads/main is at ",
+        ),
+    ] {
+        let peer = TestPeer::join(&network, &[&alice], url, Some(misbehaviour)).unwrap();
+        let output = peer.output();
+        let (_, address) = common::url(&output).split_once("?peer=").unwrap();
+        // Bob asks both the test peer and alice.
+        let both = format!("{url}&peer={address}");
+        bob.git(&copy, &["remote", "set-url", "origin", &both]);
+        assert_eq!(list(), before, "{misbehaviour:?}");
+        assert!(peer.output().contains(sent), "{}", peer.output());
+
+        let status = bob.status(&[]);
+        let reason = format!(
+            "dropped the peer {address}: the state isn't a valid one signed by a maintainer of the repo"
+        );
+        let (_, problems) = status.split_once("Recent problems:\n").expect(&status);
+        assert!(
+            problems.lines().next().unwrap().ends_with(&reason),
+            "{status}"
+        );
+        assert_eq!(official(&status), state);
+
+        // Without anyone honest, there is an error instead of a wrong answer.
+        let alone = common::url(&output);
+        let (ok, listed, error) = bob.try_git(&copy, &["ls-remote", alone]);
+        assert!(!ok && listed.is_empty(), "{listed}");
+        assert!(error.contains("the state isn't a valid one"), "{error}");
+        assert_eq!(official(&bob.status(&[])), state);
+    }
+}
+
+#[test]
+fn it_contacts_only_the_nodes_that_it_knows() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let from_alice = alice.share(&alice.repo("one"), &[]);
+    let from_bob = bob.share(&bob.repo("two"), &[]);
+    let (from_alice, from_bob) = (url(&from_alice), url(&from_bob));
+    let (_, stranger) = from_bob.split_once("?peer=").unwrap();
+    let refusal = format!("refusing to contact {stranger}");
+    let join = |nodes: &[&Node], url: &str| {
+        let error = TestPeer::join(&network, nodes, url, None).err().unwrap();
+        assert!(error.starts_with(&refusal), "{error}");
+    };
+
+    join(&[&alice], from_bob);
+    join(&[], from_bob);
+    // One that it knows doesn't make up for one that it doesn't.
+    join(&[&alice], &format!("{from_alice}&peer={stranger}"));
+    // Bob runs, but doesn't share that repo at this address.
+    join(&[&alice, &bob], &format!("{from_alice}&peer={stranger}"));
+
+    // It can't tell that a stopped node is one of them, and doesn't start it.
+    bob.stop_daemon();
+    join(&[&alice, &bob], from_bob);
+    assert!(bob.daemons().is_empty());
+}

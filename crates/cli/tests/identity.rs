@@ -1,5 +1,6 @@
 //! Runs the real program, with a temporary folder as the node's data folder.
 
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,8 +25,10 @@ fn gittorrent(data_dir: &Path, args: &[&str], input: &[u8]) -> (bool, String, St
     )
 }
 
+/// Creates an identity, with a valid passphrase after the nickname.
 fn create(data_dir: &Path, nickname: &[u8]) -> (bool, String, String) {
-    gittorrent(data_dir, &["identity", "create"], nickname)
+    let input = [nickname, b"secret\nsecret\n"].concat();
+    gittorrent(data_dir, &["identity", "create"], &input)
 }
 
 fn show(data_dir: &Path) -> (bool, String, String) {
@@ -42,7 +45,7 @@ fn create_warns_about_reuse_and_show_prints_the_same_identity() {
     let (ok, shown, _) = show(node.path());
     assert!(ok);
     assert!(shown.starts_with("Nickname:    alice\nFingerprint: "));
-    assert!(created.ends_with(&shown), "{created}\n{shown}");
+    assert!(created.contains(&shown), "{created}\n{shown}");
 }
 
 #[test]
@@ -85,9 +88,67 @@ fn a_refused_nickname_gives_the_reason_and_creates_nothing() {
         (b"al\xffice\n", "can't contain"),
         (b"abcdefghijklmnopqrstuvwxyz1234567\n", "at most 32"),
     ] {
-        let (ok, _, error) = create(node.path(), nickname);
+        let (ok, _, error) = gittorrent(node.path(), &["identity", "create"], nickname);
         assert!(!ok);
         assert!(error.contains(reason), "{error}");
     }
     assert!(!show(node.path()).0);
+}
+
+#[test]
+fn create_needs_the_same_passphrase_twice_and_refuses_an_empty_one() {
+    let node = tempfile::tempdir().unwrap();
+    for (passphrases, reason, prompts) in [
+        (&b""[..], "the passphrase can't be empty", 1),
+        (b"\n", "the passphrase can't be empty", 1),
+        (b"\nsecret\nsecret\n", "the passphrase can't be empty", 1),
+        (b"secret\n", "the passphrase can't be empty", 2),
+        (b"secret\n\n", "the passphrase can't be empty", 2),
+        (b"secret\nSecret\n", "passphrases are different", 2),
+    ] {
+        let input = [b"alice\n", passphrases].concat();
+        let (ok, output, error) = gittorrent(node.path(), &["identity", "create"], &input);
+        assert!(!ok, "{passphrases:?}");
+        assert!(error.contains(reason), "{error}");
+        let asked = output.matches("Passphrase: ").count()
+            + output.matches("The same passphrase again: ").count();
+        assert_eq!(asked, prompts, "{output}");
+    }
+    assert_eq!(fs::read_dir(node.path()).unwrap().count(), 0);
+
+    let (ok, output, error) = create(node.path(), b"alice\n");
+    assert!(ok, "{error}");
+    assert!(!output.contains("secret"), "{output}");
+    let saved = fs::read_to_string(node.path().join("identity")).unwrap();
+    assert!(!saved.contains("secret"), "{saved}");
+}
+
+#[test]
+fn unlock_needs_an_identity_first() {
+    let node = tempfile::tempdir().unwrap();
+    let (ok, _, error) = gittorrent(node.path(), &["identity", "unlock"], b"secret\n");
+    assert!(!ok);
+    assert!(error.contains("gittorrent identity create"), "{error}");
+}
+
+#[test]
+fn config_lists_the_settings_and_changes_them() {
+    let node = tempfile::tempdir().unwrap();
+    let config = |args: &[&str]| gittorrent(node.path(), &[&["config"], args].concat(), b"");
+    let listed = |minutes| (true, format!("unlock-minutes {minutes}\n"), String::new());
+    assert_eq!(config(&[]), listed(15));
+    assert_eq!(config(&["unlock-minutes", "30"]), listed(30));
+    assert_eq!(config(&[]), listed(30));
+
+    for (args, reason) in [
+        (&["unlock-minutes", "0"][..], "from 1 to 1440"),
+        (&["unlock-minutes", "soon"], "from 1 to 1440"),
+        (&["lock-minutes", "5"], "no setting \"lock-minutes\""),
+        (&["unlock-minutes"], "<VALUE>"),
+    ] {
+        let (ok, _, error) = config(args);
+        assert!(!ok, "{args:?}");
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(config(&[]), listed(30));
 }

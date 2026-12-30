@@ -6,12 +6,16 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use gittorrent::{data_dir, local};
-use gittorrent_core::chunks::PackId;
-use gittorrent_core::records::State;
+use gittorrent::push::{self, Pushed, Update};
+use gittorrent::{commits, data_dir, fetch, local};
+use gittorrent_core::clones::{Cloned, Clones};
+use gittorrent_core::records::{Records, State};
+use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::swarm::{Piece, Summary};
+
+const NOTHING_NEW: &str = "Downloaded nothing, because this repo already has everything.";
 
 fn main() -> ExitCode {
     match run() {
@@ -32,19 +36,67 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let mut stdout = io::stdout().lock();
     let mut options = Options::default();
-    // The packs of the state that git was told about.
-    let mut packs = Vec::new();
+    // What git was told about.
+    let mut official = None;
     let mut is_fetching = false;
+    let mut has_fetched = false;
+    let mut updates = Vec::new();
     for line in io::stdin().lock().lines() {
         let line = line?;
         match line.split(' ').next().unwrap_or_default() {
             // Git asks for each branch and tag that it wants, then sends this.
             "" if is_fetching => {
-                download(&url, &packs, &options)?;
-                is_fetching = false;
+                let (records, state): &(Records, State) = official
+                    .as_ref()
+                    .ok_or("git asked for a download too early")?;
+                // If this fails, git deletes the clone. Otherwise its new commits
+                // would show the user's own name.
+                let mut notice = None;
+                let repo = Repo::open(Path::new("."))?;
+                if options.cloning {
+                    notice = Some(commits::protect(&data_dir()?, &repo)?);
+                }
+                download(&url, &repo, state, &options)?;
+                remember_state(&repo, state, records);
+                if let Some(notice) = notice.filter(|_| !options.quiet) {
+                    eprintln!("{notice}");
+                }
+                remember(&url, records, true);
+                (is_fetching, has_fetched) = (false, true);
                 writeln!(stdout)?;
             }
-            "" => break,
+            // The same for each branch and tag to change.
+            "" if !updates.is_empty() => {
+                let (records, _): &(Records, State) =
+                    official.as_ref().ok_or("git asked for a push too early")?;
+                let repo = Repo::open(Path::new("."))?;
+                let data_dir = data_dir()?;
+                let pushed = push::push(&data_dir, &repo, &url, records, &updates, &options.push)?;
+                if let Some(number) = pushed.number.filter(|_| !options.quiet) {
+                    eprintln!(
+                        "Published the official state number {number}. Others can get it whenever this computer is on and connected."
+                    );
+                    if let Some(url) = &pushed.new_url {
+                        eprintln!("{}", describe_new_url(url));
+                    }
+                }
+                write!(stdout, "{}", report(&updates, &pushed))?;
+                updates.clear();
+            }
+            "" => {
+                // Git doesn't ask for anything if the repo has it all. If something
+                // failed, it doesn't send this either.
+                if let Some((records, state)) = &official
+                    && !has_fetched
+                    && fetch::is_fetch()
+                {
+                    if !options.quiet {
+                        eprintln!("{NOTHING_NEW}");
+                    }
+                    remember_state(&Repo::open(Path::new("."))?, state, records);
+                }
+                break;
+            }
             "capabilities" => writeln!(stdout, "fetch\noption\npush\nobject-format\n")?,
             "option" => {
                 let known = options.set(&line);
@@ -54,12 +106,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if io::stderr().is_terminal() {
                     eprintln!("Connecting through Tor. This can take a minute...");
                 }
-                let state = local::state(&data_dir()?, url.clone())?;
-                write!(stdout, "{}", list(&state))?;
-                packs = state.packs;
+                let records = local::records(&data_dir()?, url.clone())?;
+                let state = records.verify(url.repo)?;
+                // Listing a repo doesn't mean that the user wants to have it.
+                remember(&url, &records, false);
+                write!(stdout, "{}", list(&state, line == "list for-push"))?;
+                official = Some((records, state));
             }
             "fetch" => is_fetching = true,
-            "push" => return Err("publishing changes isn't possible yet".into()),
+            "push" => {
+                let update = Update::parse(&line);
+                updates.push(update.ok_or_else(|| format!("can't understand git: {line}"))?);
+            }
             _ => return Err(format!("git asked for something unknown: {line}").into()),
         }
         stdout.flush()?;
@@ -72,6 +130,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 struct Options {
     progress: bool,
     quiet: bool,
+    /// Git has just created the repo for this, so it is still empty.
+    cloning: bool,
+    /// Download everything again.
+    refetch: bool,
+    push: push::Options,
 }
 
 impl Options {
@@ -81,6 +144,20 @@ impl Options {
         match line.split(' ').collect::<Vec<_>>()[..] {
             ["option", "progress", value] => self.progress = value == "true",
             ["option", "verbosity", value] => self.quiet = value == "0",
+            ["option", "cloning", value] => self.cloning = value == "true",
+            // At first, git says "yes" here.
+            ["option", "refetch", value] => self.refetch = value != "false",
+            ["option", "dry-run", value] => self.push.dry_run = value == "true",
+            ["option", "atomic", value] => self.push.atomic = value == "true",
+            // Git quotes names with unusual characters, which this doesn't follow.
+            // For those, only --force can drop commits.
+            ["option", "cas", lease] if !lease.starts_with('"') => {
+                let Some((name, hash)) = lease.rsplit_once(':') else {
+                    return false;
+                };
+                let leases = &mut self.push.leases;
+                leases.insert(name.to_owned(), hash.to_owned());
+            }
             ["option", "object-format", ..] => {}
             _ => return false,
         }
@@ -88,11 +165,26 @@ impl Options {
     }
 }
 
-/// Adds everything that is official to the git repo that this runs in.
-fn download(url: &RepoUrl, packs: &[PackId], options: &Options) -> Result<(), Box<dyn Error>> {
-    let repo = Repo::open(Path::new("."))?;
+/// Adds everything that is official to a git repo.
+fn download(
+    url: &RepoUrl,
+    repo: &Repo,
+    official: &State,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
+    let packs = if options.refetch {
+        fetch::new_packs(official, None)
+    } else {
+        fetch::packs_to_get(repo, official)?
+    };
+    if packs.is_empty() {
+        if !options.quiet {
+            eprintln!("{NOTHING_NEW}");
+        }
+        return Ok(());
+    }
     let mut import = None;
-    let summary = local::download(&data_dir()?, url.clone(), packs.to_vec(), |piece| {
+    let summary = local::download(&data_dir()?, url.clone(), packs, |piece| {
         let mut current = match import.take() {
             Some(import) => import,
             None => repo.import(options.progress)?,
@@ -132,13 +224,67 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Lists the branches and tags, and which branch is the default one.
-fn list(state: &State) -> String {
+/// Lets the next fetch download only what is new since this state.
+fn remember_state(repo: &Repo, state: &State, records: &Records) {
+    // The user still gets what they asked git for.
+    if let Err(error) = fetch::remember(repo, state, records) {
+        eprintln!("warning: the next fetch may download more than it needs to: {error}");
+    }
+}
+
+/// Lets `gittorrent status` show this repo, or its new state. Unless `is_new`,
+/// only a repo that this node already cloned is updated.
+fn remember(url: &RepoUrl, records: &Records, is_new: bool) {
+    let save = || -> Result<(), Box<dyn Error>> {
+        let data_dir = data_dir()?;
+        let clones = Clones::new(&data_dir);
+        let is_known = clones.repos()?.contains(&url.repo);
+        // This node's own repos are in the store.
+        if !(is_new || is_known) || Store::new(&data_dir).repos()?.contains(&url.repo) {
+            return Ok(());
+        }
+        let cloned = Cloned {
+            records: records.clone(),
+            peers: url.peers.clone(),
+        };
+        Ok(clones.save(url.repo, cloned)?)
+    };
+    // The user still gets what they asked git for.
+    if let Err(error) = save() {
+        eprintln!("warning: `gittorrent status` won't show this repo correctly: {error}");
+    }
+}
+
+/// What a user has to know after pushing from another computer than before.
+fn describe_new_url(url: &RepoUrl) -> String {
+    format!(
+        "This computer now shares the repo too, at a new URL: {url}\nThe old URL doesn't have these changes yet. From now on, push only from this computer, because the two don't update each other."
+    )
+}
+
+/// Tells git what became of each update.
+fn report(updates: &[Update], pushed: &Pushed) -> String {
+    let mut report = String::new();
+    for (Update { name, .. }, refused) in updates.iter().zip(&pushed.refused) {
+        report += &match refused {
+            None => format!("ok {name}\n"),
+            // Another line would mean something else.
+            Some(reason) => format!("error {name} {}\n", reason.replace('\n', " ")),
+        };
+    }
+    report + "\n"
+}
+
+/// Lists the branches and tags. Unless this is for a push, which can't change
+/// that, it also says which branch is the default one.
+fn list(state: &State, for_push: bool) -> String {
     let mut list = String::new();
     if state.refs.values().any(|hash| hash.len() == 64) {
         list += ":object-format sha256\n";
     }
-    list += &format!("@{} HEAD\n", state.default_branch);
+    if !for_push {
+        list += &format!("@{} HEAD\n", state.default_branch);
+    }
     for (name, hash) in &state.refs {
         list += &format!("{hash} {name}\n");
     }
@@ -159,10 +305,40 @@ mod tests {
         assert!(options.set("option progress false"));
         assert!(options.set("option verbosity 0"));
         assert!(!options.progress && options.quiet);
+        assert!(!options.cloning);
+        assert!(options.set("option cloning true"));
+        assert!(options.cloning);
+        assert!(!options.push.dry_run && !options.push.atomic);
+        assert!(options.set("option dry-run true"));
+        assert!(options.push.dry_run && !options.push.atomic);
+        assert!(options.set("option atomic true"));
+        assert!(options.push.atomic);
+        assert!(options.set("option cas refs/heads/a:abc"));
+        assert_eq!(options.push.leases["refs/heads/a"], "abc");
+        assert!(!options.refetch);
+        // Git says both.
+        for value in ["yes", "true"] {
+            options.refetch = false;
+            assert!(options.set(&format!("option refetch {value}")));
+            assert!(options.refetch);
+        }
 
         for unknown in ["option depth 1", "option filter blob:none", "option"] {
             assert!(!options.set(unknown), "{unknown}");
         }
+    }
+
+    #[test]
+    fn a_report_has_one_line_for_each_update() {
+        let updates = ["push a:refs/heads/a", "push :refs/heads/b"];
+        let updates = updates.map(|line| Update::parse(line).unwrap());
+        let pushed = Pushed {
+            number: Some(2),
+            new_url: None,
+            refused: vec![None, Some("not\nthis".to_owned())],
+        };
+        let expected = "ok refs/heads/a\nerror refs/heads/b not this\n\n";
+        assert_eq!(report(&updates, &pushed), expected);
     }
 
     #[test]

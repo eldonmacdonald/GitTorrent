@@ -1,13 +1,13 @@
 //! Runs scripts/dev-net.sh with a temporary folder for the nodes' files.
 //!
-//! The tests marked as ignored start real nodes, which needs pasta and the
-//! internet. To run them: cargo test --test dev_net -- --ignored
+//! Many of the tests start real nodes, which needs pasta, nftables, tcpdump,
+//! curl and the internet. Those that use Tor take a few minutes.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempDir;
@@ -67,6 +67,19 @@ impl DevNet {
         output
     }
 
+    /// Creates an identity whose passphrase is `secret`, and unlocks its key. The
+    /// nickname isn't the node's name, which others must not see. Returns the
+    /// fingerprint.
+    fn create_identity(&self, node: &str) -> String {
+        let create = r"printf 'Nickname\nsecret\nsecret\n' | gittorrent identity create &&
+            echo secret | gittorrent identity unlock";
+        let output = self.shell(node, create);
+        assert!(output.contains("Unlocked your key"), "{output}");
+        let mut lines = output.lines();
+        let fingerprint = lines.find_map(|line| line.strip_prefix("Fingerprint: "));
+        fingerprint.expect(&output).to_owned()
+    }
+
     fn succeed(&self, args: &[&str]) {
         let (ok, _, error) = self.run(args, "");
         assert!(ok, "{args:?}: {error}");
@@ -77,6 +90,30 @@ impl DevNet {
         assert!(!ok, "{args:?}: {output}");
         assert_eq!(output, "", "{args:?}");
         assert!(error.contains(reason), "{args:?}: {error}");
+    }
+
+    /// Starts the test peer, and waits until it can be reached.
+    fn test_peer(&self, args: &[&str]) -> TestPeer {
+        let args = [&["testpeer"], args].concat();
+        let mut command = self.command(&args).spawn().unwrap();
+        let output = BufReader::new(command.stdout.take().unwrap());
+        let mut peer = TestPeer {
+            command,
+            output,
+            printed: String::new(),
+            url: String::new(),
+        };
+        while peer.url.is_empty() {
+            let start = peer.printed.len();
+            if peer.output.read_line(&mut peer.printed).unwrap() == 0 {
+                let error = peer.command.wait_with_output().unwrap().stderr;
+                panic!("{}{}", peer.printed, String::from_utf8_lossy(&error));
+            }
+            if let Some(url) = peer.printed[start..].strip_prefix("URL: ") {
+                peer.url = url.trim().to_owned();
+            }
+        }
+        peer
     }
 
     /// Lists a node's traffic, without the times.
@@ -122,6 +159,25 @@ impl DevNet {
         let mut command = self.command(&["traffic", "bob"]);
         command.env("PATH", format!("{}:{path}", bin.display()));
         run(command, "")
+    }
+}
+
+/// The command that runs the test peer. It also ends with its `DevNet`.
+struct TestPeer {
+    command: Child,
+    output: BufReader<ChildStdout>,
+    /// What it has printed.
+    printed: String,
+    url: String,
+}
+
+impl TestPeer {
+    /// Returns everything that it printed.
+    fn stop(mut self, net: &DevNet) -> String {
+        net.succeed(&["stop", "testpeer"]);
+        self.output.read_to_string(&mut self.printed).unwrap();
+        self.command.wait().unwrap();
+        self.printed
     }
 }
 
@@ -219,9 +275,11 @@ fn unknown_nodes_and_commands_are_refused() {
     for command in ["start", "stop", "shell"] {
         net.assert_fails(&[command, "dave"], "The nodes are: alice bob carol");
     }
+    net.assert_fails(&["start", "testpeer"], "the test peer needs the URL");
     for args in [
         &[][..],
         &["shell"],
+        &["testpeer"],
         &["restart"],
         &["start", "bob", "carol"],
     ] {
@@ -322,7 +380,6 @@ fn the_relay_list_is_updated_hourly_and_never_missing() {
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn nodes_are_separate_from_each_other_and_from_the_developer() {
     let net = DevNet::started();
 
@@ -337,7 +394,7 @@ fn nodes_are_separate_from_each_other_and_from_the_developer() {
         command,
         "git config --global user.name Changed
          git config --global user.name
-         echo Bob | gittorrent identity create
+         printf 'Bob\\nsecret\\nsecret\\n' | gittorrent identity create
          hostname",
     );
     assert_eq!(error, "");
@@ -368,7 +425,6 @@ fn nodes_are_separate_from_each_other_and_from_the_developer() {
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn a_node_can_be_cut_off_from_the_internet_or_only_from_tor() {
     let net = DevNet::started();
     let website = "curl --silent --head --max-time 10 https://example.com | grep -c '^HTTP.* 200'";
@@ -390,7 +446,6 @@ fn a_node_can_be_cut_off_from_the_internet_or_only_from_tor() {
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn traffic_includes_attempts_that_were_blocked() {
     let net = DevNet::started();
     net.shell("bob", "ping -c 1 -W 1 10.77.0.11");
@@ -415,7 +470,6 @@ fn traffic_includes_attempts_that_were_blocked() {
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn a_node_cannot_undo_what_was_done_to_it() {
     let net = DevNet::started();
     net.succeed(&["offline", "bob"]);
@@ -446,10 +500,9 @@ fn assert_used_only_tor(net: &DevNet, node: &str) {
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn repos_can_be_reached_through_tor_while_their_node_runs() {
     let net = DevNet::started();
-    net.shell("alice", "echo Alice | gittorrent identity create");
+    net.create_identity("alice");
     let shared = net.shell("alice", &(share("one") + &share("two")));
     let urls = urls(&shared);
     let [one, two] = urls[..] else {
@@ -471,6 +524,13 @@ fn repos_can_be_reached_through_tor_while_their_node_runs() {
     );
     assert_used_only_tor(&net, "alice");
 
+    // Only the owner can read any keys, including those of the onion addresses.
+    let keys = "cd ~/.local/share/gittorrent && find . -type f -path '*key*' && test -s identity";
+    assert!(!net.shell("alice", keys).is_empty());
+    let shared_with_others = "cd ~/.local/share/gittorrent &&
+        find . -mindepth 1 '(' -path './*' ! -path './*/*' -o -path '*key*' -o -name socket ')' -perm /077";
+    assert_eq!(net.shell("alice", shared_with_others), "");
+
     net.succeed(&["stop", "alice"]);
     net.assert_fails(&["shell", "alice"], "alice isn't running");
     let (ok, output, error) = net.run(&["shell", "bob"], &list(one));
@@ -483,15 +543,20 @@ fn repos_can_be_reached_through_tor_while_their_node_runs() {
     assert_eq!(net.shell("bob", &list(one)), first);
     let again = net.shell("alice", "cd one && gittorrent init");
     assert!(again.contains(&format!("URL: {one}\n")), "{again}");
+    // But it forgot the passphrase.
+    let push = "cd one && git commit --quiet --allow-empty --message=new && git push origin main";
+    let (ok, _, error) = net.run(&["shell", "alice"], push);
+    assert!(!ok);
+    assert!(error.contains("error: your key is locked"), "{error}");
+    assert_eq!(net.shell("bob", &list(one)), first);
     assert_used_only_tor(&net, "alice");
     assert_used_only_tor(&net, "bob");
 }
 
 #[test]
-#[ignore = "needs pasta and the internet"]
 fn a_repo_can_be_cloned_only_through_tor() {
     let net = DevNet::started();
-    net.shell("alice", "echo Alice | gittorrent identity create");
+    net.create_identity("alice");
     let files = "git init --quiet repo && cd repo && head -c 1000000 /dev/urandom > file &&
         git add . && git commit --quiet --message=files && git tag v1 && gittorrent init";
     let shared = net.shell("alice", files);
@@ -535,11 +600,361 @@ fn a_repo_can_be_cloned_only_through_tor() {
     }
 }
 
+/// Runs commands in several terminals at the same time.
+fn at_once<const N: usize>(
+    commands: [(&str, String); N],
+    net: &DevNet,
+) -> Vec<(bool, String, String)> {
+    std::thread::scope(|scope| {
+        let running = commands
+            .map(|(node, commands)| scope.spawn(move || net.run(&["shell", node], &commands)));
+        running.map(|result| result.join().unwrap()).into()
+    })
+}
+
 #[test]
-#[ignore = "needs pasta and the internet"]
+fn status_shows_the_connection_to_tor_and_the_circuits_used() {
+    let net = DevNet::started();
+    // Nothing has needed Tor yet, and asking doesn't change that.
+    let status = |node| net.shell(node, "gittorrent status --verbose");
+    let unused = "Daemon: running\nTor:    not connected, because there is no repo";
+    assert!(status("alice").starts_with(unused));
+    let (_, output, _) = net.run(&["traffic", "alice"], "");
+    assert_eq!(output, "alice has contacted nothing since it started\n");
+
+    let fingerprint = net.create_identity("alice");
+    let shared = at_once(["one", "two"].map(|folder| ("alice", share(folder))), &net);
+    let urls: Vec<_> = shared
+        .iter()
+        .map(|(_, shared, _)| urls(shared)[0])
+        .collect();
+
+    // While bob clones both, carol tries it without Tor.
+    net.succeed(&["block-tor", "carol"]);
+    let clone = |url, folder| ("bob", format!("git clone --quiet '{url}' {folder}"));
+    let list = format!("git ls-remote '{}' >&2; gittorrent status", urls[0]);
+    let results = at_once(
+        [
+            clone(urls[0], "one"),
+            clone(urls[1], "two"),
+            ("carol", list),
+        ],
+        &net,
+    );
+    for (ok, _, error) in &results[..2] {
+        assert!(ok, "{error}");
+    }
+    let status_of_carol = &results[2].1;
+    let reason = "can't connect to the Tor network. Check the internet connection";
+    let blocked = format!("\nTor:    not connected: {reason}");
+    assert!(status_of_carol.contains(&blocked), "{status_of_carol}");
+    let (_, problems) = status_of_carol
+        .split_once("Recent problems:\n")
+        .expect(status_of_carol);
+    assert!(problems.contains(reason), "{status_of_carol}");
+
+    let circuits = |status: &str, url: &str, purpose: &str| {
+        let id = &url["gittorrent://".len()..][..64];
+        let start = status.find(&format!("Repo {id}\n")).expect(status);
+        let section = status[start..].split("\n\n").next().unwrap();
+        let lines = section.lines().filter(|line| line.contains(purpose));
+        let ids = lines.map(|line| line.split_whitespace().next().unwrap().to_owned());
+        ids.collect::<Vec<_>>()
+    };
+    let signed = format!("number 1, signed by {}\n", fingerprint.trim());
+    for (node, purposes) in [
+        ("alice", &["  answering a peer, "][..]),
+        (
+            "bob",
+            &["  getting the official state, ", "  downloading, "],
+        ),
+    ] {
+        let status = status(node);
+        assert!(
+            status.starts_with("Daemon: running\nTor:    connected\n"),
+            "{status}"
+        );
+        assert_eq!(status.matches(&signed).count(), 2, "{status}");
+        let mut all = Vec::new();
+        for url in &urls {
+            assert!(status.contains(&format!("  URL: {url}\n")), "{status}");
+            for purpose in purposes {
+                let found = circuits(&status, url, purpose);
+                assert!(!found.is_empty(), "{purpose}: {status}");
+                all.extend(found);
+            }
+        }
+        // No circuit is used twice.
+        let count = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), count, "{status}");
+    }
+
+    // Arti itself doesn't notice that an open connection stopped working.
+    net.succeed(&["offline", "alice"]);
+    let offline = status("alice");
+    assert!(offline.contains(&blocked), "{offline}");
+    net.succeed(&["online", "alice"]);
+    let start = Instant::now();
+    while !status("alice").contains("\nTor:    connected\n") {
+        assert!(start.elapsed() < Duration::from_secs(120));
+    }
+
+    let stop = "kill $(cat ~/.local/share/gittorrent/daemon/pid) && sleep 1; gittorrent status";
+    let stopped = net.shell("bob", &format!("{stop}; pgrep gittorrent"));
+    assert!(stopped.starts_with("Daemon: not running."), "{stopped}");
+    assert!(stopped.ends_with("when it stops\n"), "{stopped}");
+}
+
+/// Checks that nothing that the test peer saved tells which node or computer it
+/// came from.
+fn assert_says_nothing_about_nodes(net: &DevNet) {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut secrets: Vec<Vec<u8>> = [
+        "alice",
+        "bob",
+        "carol",
+        "10.77.0.",
+        "Linux",
+        "linux",
+        release.trim(),
+        env!("CARGO_PKG_VERSION"),
+    ]
+    .map(|text| text.as_bytes().to_owned())
+    .into();
+    // Their IP addresses could also be sent as four bytes.
+    secrets.extend([11, 12, 13].map(|last| vec![10, 77, 0, last]));
+
+    let mut searched = 0;
+    for run in fs::read_dir(net.dir.path().join("testpeer/messages")).unwrap() {
+        for file in fs::read_dir(run.unwrap().path()).unwrap() {
+            let file = file.unwrap().path();
+            // The other files say the same in readable form, where a key's
+            // fingerprint could contain a short name by chance.
+            if file.extension().unwrap() != "bin" {
+                continue;
+            }
+            searched += 1;
+            let message = fs::read(&file).unwrap();
+            for secret in &secrets {
+                let found = message.windows(secret.len()).any(|part| part == secret);
+                assert!(!found, "{}: {secret:?}", file.display());
+            }
+        }
+    }
+    assert!(searched > 0);
+}
+
+#[test]
+fn the_test_peer_shows_what_nodes_send_through_tor_and_misbehaves() {
+    let net = DevNet::started();
+    let mut shared = String::new();
+    // Each of them answers the test peer, and asks it for the other's repo.
+    for (from, to) in [("alice", "bob"), ("bob", "alice")] {
+        net.create_identity(from);
+        shared = net.shell(from, &share("repo"));
+        let peer = net.test_peer(&[urls(&shared)[0]]);
+        let clone = format!("git clone --quiet '{}' copy", peer.url);
+        assert_eq!(
+            net.shell(to, &format!("{clone} && git -C copy rev-parse HEAD")),
+            net.shell(from, "git -C repo rev-parse main")
+        );
+        let printed = peer.stop(&net);
+        for name in [
+            "records",
+            "manifest",
+            "chunk",
+            "request-for-records",
+            "request-for-manifest",
+            "request-for-chunks",
+        ] {
+            let received = format!("-{name}:\n    protocol version: ");
+            assert!(printed.contains(&received), "{name}: {printed}");
+        }
+        assert_used_only_tor(&net, "testpeer");
+    }
+
+    let peer = net.test_peer(&["--misbehave", "changed-state", urls(&shared)[0]]);
+    let clone = format!("git clone '{}' copy; echo $?; ls -d copy", peer.url);
+    let (_, output, error) = net.run(&["shell", "carol"], &clone);
+    assert_eq!(output, "128\n", "{error}");
+    assert!(error.contains("the state isn't a valid one"), "{error}");
+    let printed = peer.stop(&net);
+    assert!(printed.contains("Sending a changed state: "), "{printed}");
+
+    assert_says_nothing_about_nodes(&net);
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn only_a_maintainers_push_changes_what_others_get_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    net.shell("bob", &format!("git clone --quiet '{url}' copy"));
+    net.shell(
+        "alice",
+        "cd repo && git commit --quiet --allow-empty --message=new && git tag v1 &&
+         git push --quiet origin main && git push --quiet origin main:side v1",
+    );
+
+    // Carol is new, and sees everything that was pushed.
+    net.shell("carol", &format!("git clone --quiet '{url}' copy"));
+    let hashes = |refs| format!("git rev-parse {refs}");
+    let copied = net.shell(
+        "carol",
+        &(String::from("cd copy && ") + &hashes("HEAD origin/side v1")),
+    );
+    let pushed = net.shell(
+        "alice",
+        &(String::from("cd repo && ") + &hashes("main main v1")),
+    );
+    assert_eq!(copied, pushed);
+    let state = format!(
+        "  Official state:  number 3, signed by {}\n",
+        fingerprint.trim()
+    );
+    let status = net.shell("carol", "gittorrent status");
+    assert!(status.contains(&state), "{status}");
+
+    // She can't change it.
+    let list = "cd copy && git ls-remote origin";
+    let listed = net.shell("carol", list);
+    net.create_identity("carol");
+    let push = "cd copy &&
+        git commit --quiet --allow-empty --message=mine && git push --force origin main";
+    let (ok, _, error) = net.run(&["shell", "carol"], push);
+    assert!(!ok);
+    assert!(error.contains("error: you aren't a maintainer"), "{error}");
+    assert_eq!(net.shell("carol", list), listed);
+
+    // Neither can the test peer, which bob asks along with alice.
+    let peer = net.test_peer(&["--misbehave", "forged-state", url]);
+    let (_, address) = peer.url.split_once("?peer=").unwrap();
+    let set = format!("cd copy && git remote set-url origin '{url}&peer={address}'");
+    net.shell("bob", &set);
+    assert_eq!(net.shell("bob", list), listed);
+    let status = net.shell("bob", "gittorrent status");
+    let reason = format!("dropped the peer {address}: the state isn't a valid one signed");
+    assert!(status.contains(&reason), "{status}");
+    assert!(status.contains(&state), "{status}");
+    let printed = peer.stop(&net);
+    assert!(
+        printed.contains("Sending a forged state: number 4"),
+        "{printed}"
+    );
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn an_imported_identity_can_push_from_another_node_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let old_url = urls(&shared)[0];
+    net.shell("alice", "gittorrent identity export backup");
+    let home = |node: &str| net.dir.path().join(node).join("home");
+    fs::copy(home("alice").join("backup"), home("carol").join("backup")).unwrap();
+
+    let import = "echo secret | gittorrent identity import backup &&
+        echo secret | gittorrent identity unlock";
+    let imported = net.shell("carol", import);
+    assert!(imported.contains(&fingerprint), "{imported}");
+    let push = format!(
+        "git clone --quiet '{old_url}' copy && cd copy &&
+         git commit --quiet --allow-empty --message=new && git push origin main"
+    );
+    let (ok, _, error) = net.run(&["shell", "carol"], &push);
+    assert!(ok, "{error}");
+    assert!(
+        error.contains("Published the official state number 2."),
+        "{error}"
+    );
+    let (_, new_url) = error.split_once("at a new URL: ").expect(&error);
+    let new_url = new_url.lines().next().unwrap();
+    assert_ne!(new_url, old_url);
+
+    // Everything is there without the old node.
+    net.succeed(&["stop", "alice"]);
+    let clone = format!("git clone --quiet '{new_url}' copy && git -C copy log --format=%s");
+    assert_eq!(net.shell("bob", &clone), "new\nrepo\n");
+    let status = net.shell("bob", "gittorrent status");
+    let state = format!("  Official state:  number 2, signed by {fingerprint}\n");
+    assert!(status.contains(&state), "{status}");
+    for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_fetch_downloads_only_what_is_new_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let files = "git init --quiet repo && cd repo && head -c 1000000 /dev/urandom > file &&
+        git add . && git commit --quiet --message=files && gittorrent init";
+    let shared = net.shell("alice", files);
+    let clone = format!("git clone --quiet '{}' copy", urls(&shared)[0]);
+    net.shell("bob", &clone);
+    let push = "cd repo && echo new > new && git add . && git commit --quiet --message=new &&
+        git push --quiet origin main && git rev-parse main";
+    let pushed = net.shell("alice", push);
+
+    let run = |commands: &str| net.run(&["shell", "bob"], &format!("cd copy && {commands}"));
+    let (ok, output, error) = run("git pull && git rev-parse main origin/main");
+    assert!(ok, "{error}");
+    assert!(output.ends_with(&pushed.repeat(2)), "{output}");
+    let mut lines = error.lines();
+    let summary = lines.find(|line| line.starts_with("Downloaded "));
+    let summary = summary.expect(&error);
+    assert!(summary.ends_with(" bytes from 1 peer."), "{summary}");
+    let (ok, _, error) = run("git fetch");
+    assert!(ok, "{error}");
+    assert!(error.contains("Downloaded nothing"), "{error}");
+
+    net.succeed(&["stop", "alice"]);
+    let start = Instant::now();
+    let list = "git for-each-ref; git status --porcelain";
+    let (_, before, _) = run(list);
+    let (ok, output, error) = run("git fetch");
+    assert!(!ok, "{output}");
+    assert!(error.contains("error: couldn't reach anyone"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(180));
+    assert_eq!(run(list).1, before);
+    for node in ["alice", "bob"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn the_test_peer_refuses_to_contact_other_computers() {
+    let net = DevNet::started();
+    let (ok, listed, error) = net.run(&["testpeer", "--list"], "");
+    assert!(ok, "{error}");
+    assert!(listed.contains("changed-genesis     US-44  "), "{listed}");
+
+    let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    let url = format!("gittorrent://{}?peer={onion}", "ab".repeat(32));
+    let (ok, _, error) = net.run(&["testpeer", &url], "");
+    assert!(!ok);
+    let refusal = format!("error: refusing to contact {onion}");
+    assert!(error.contains(&refusal), "{error}");
+    let (ok, output, error) = net.run(&["traffic", "testpeer"], "");
+    assert!(ok, "{error}");
+    assert_eq!(output, "testpeer has contacted nothing since it started\n");
+    // It doesn't keep running.
+    net.assert_fails(&["shell", "testpeer"], "testpeer isn't running");
+}
+
+#[test]
 fn blocking_tor_gives_a_clear_error_and_never_a_direct_connection() {
     let net = DevNet::started();
-    net.shell("alice", "echo Alice | gittorrent identity create");
+    net.create_identity("alice");
     net.succeed(&["block-tor", "alice"]);
     net.succeed(&["block-tor", "bob"]);
     let url = format!(

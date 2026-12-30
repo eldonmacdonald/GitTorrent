@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Seek};
 use std::path::Path;
 
-use gittorrent::local;
+use gittorrent::{commits, local, passphrase};
 use gittorrent_core::chunks::Manifest;
 use gittorrent_core::files::describe;
 use gittorrent_core::records::{Genesis, State};
@@ -30,6 +30,7 @@ pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
         println!("Added the URL as the remote '{remote}'.");
         state.repo
     };
+    println!("{}", commits::protect(data_dir, &repo)?);
 
     println!("Connecting to Tor, so that others can reach it. This can take a minute...");
     local::wait_until_reachable(data_dir, id).map_err(|error| {
@@ -49,6 +50,8 @@ fn share(
 ) -> Result<(State, RepoUrl, &'static str), Box<dyn Error>> {
     let identity = crate::load_identity(data_dir)?;
     let snapshot = repo.snapshot(all)?;
+    // Preparing a large repo takes a while, so this comes first.
+    passphrase::ensure_unlocked(data_dir)?;
     if io::stderr().is_terminal() {
         eprintln!("Preparing it for others to download. This takes a while if it is large...");
     }
@@ -62,19 +65,20 @@ fn share(
         return Err("this repo is too large to share".into());
     }
 
-    let genesis = Genesis::generate(&identity)?;
+    let genesis = Genesis::generate(identity.profile().key)?;
     let state = State {
         repo: genesis.id(),
+        number: 1,
         default_branch: snapshot.default_branch,
         refs: snapshot.refs,
         packs: vec![manifest.id()],
     };
-    let signed_state = state.sign(&identity);
-    if genesis.encode().len() + signed_state.len() > MAX_RECORDS {
+    let records = passphrase::sign_new_repo(data_dir, &genesis, &state)?;
+    if records.size() > MAX_RECORDS {
         return Err("this repo has too many branches and tags to share".into());
     }
 
-    store.add(&genesis, &signed_state, &manifest, &mut pack)?;
+    store.add(state.repo, &records, &mut [(manifest, pack)])?;
     let url = match host(data_dir, &state) {
         Ok(url) => url,
         Err(error) => {

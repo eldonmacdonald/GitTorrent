@@ -5,12 +5,18 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use tempfile::NamedTempFile;
+
 use crate::chunks::{CHUNK_SIZE, Manifest, PackId, read_chunk};
-use crate::files::{create_private_dir, describe};
-use crate::records::{Genesis, Records, RepoId, State};
+use crate::files::{create_private_dir, describe, write_private};
+use crate::onion::OnionAddress;
+use crate::records::{Records, RepoId, State};
 
 const GENESIS_FILE: &str = "genesis";
+const MEMBERSHIP_FILE: &str = "membership";
 const STATE_FILE: &str = "state";
+/// Has the address where this node serves the repo, once it has one.
+const ADDRESS_FILE: &str = "address";
 /// Has two files for each pack, named after its ID.
 const PACKS_DIR: &str = "packs";
 
@@ -29,27 +35,24 @@ impl Store {
         self.repos.join(id.to_string())
     }
 
-    /// Saves a new repo, given its first state as `State::sign` returns it, and
-    /// the pack that this state lists.
+    /// Saves the repo `id`, which this node doesn't have yet, given its records and
+    /// every pack that its state lists.
     pub fn add(
         &self,
-        genesis: &Genesis,
-        signed_state: &[u8],
-        manifest: &Manifest,
-        pack: &mut File,
+        id: RepoId,
+        records: &Records,
+        packs: &mut [(Manifest, File)],
     ) -> io::Result<()> {
-        let dir = self.dir(genesis.id());
-        self.write_new(&dir, genesis, signed_state, manifest, pack)
+        let dir = self.dir(id);
+        self.write_new(&dir, records, packs)
             .map_err(|e| describe(e, "can't save the repo in", &dir))
     }
 
     fn write_new(
         &self,
         dir: &Path,
-        genesis: &Genesis,
-        signed_state: &[u8],
-        manifest: &Manifest,
-        pack: &mut File,
+        records: &Records,
+        new_packs: &mut [(Manifest, File)],
     ) -> io::Result<()> {
         create_private_dir(&self.repos)?;
         // Moving the folder into place once it is complete means a crash can't
@@ -59,29 +62,85 @@ impl Store {
             .tempdir_in(&self.repos)?;
         let packs = temp.path().join(PACKS_DIR);
         create_private_dir(&packs)?;
-        pack.rewind()?;
-        let mut copy = File::create_new(pack_path(&packs, manifest.id()))?;
-        io::copy(pack, &mut copy)?;
-        copy.sync_all()?;
+        for (manifest, pack) in new_packs {
+            save_pack(&packs, manifest, pack)?;
+        }
         for (path, contents) in [
-            (manifest_path(&packs, manifest.id()), &manifest.encode()[..]),
-            (temp.path().join(GENESIS_FILE), &genesis.encode()),
-            (temp.path().join(STATE_FILE), signed_state),
+            (temp.path().join(GENESIS_FILE), &records.genesis),
+            (temp.path().join(MEMBERSHIP_FILE), &records.membership),
+            (temp.path().join(STATE_FILE), &records.state),
         ] {
             let mut file = File::create_new(path)?;
             file.write_all(contents)?;
             file.sync_all()?;
         }
-        File::open(packs)?.sync_all()?;
         File::open(temp.path())?.sync_all()?;
         fs::rename(temp.path(), dir)?;
         File::open(&self.repos)?.sync_all()
+    }
+
+    /// Replaces the state of a repo whose records are `old`, after saving the new
+    /// pack that the state lists, if there is one. If the repo has other records
+    /// by now, this changes nothing and returns false.
+    pub fn update(
+        &self,
+        id: RepoId,
+        old: &Records,
+        state: Vec<u8>,
+        pack: Option<(&Manifest, &mut File)>,
+    ) -> io::Result<bool> {
+        let new = Records {
+            state,
+            ..old.clone()
+        };
+        new.verify(id).map_err(io::Error::other)?;
+        let dir = self.dir(id);
+        let update = || {
+            // Two pushes at the same time could otherwise both replace the same
+            // state. This lock ends when the folder is closed.
+            let folder = File::open(&dir)?;
+            folder.lock()?;
+            if self.records(id)?.as_ref() != Some(old) {
+                return Ok(false);
+            }
+            // Until the state lists the pack, nobody asks for it. So a crash at
+            // any point leaves either the old state or the new one.
+            if let Some((manifest, pack)) = pack {
+                save_pack(&dir.join(PACKS_DIR), manifest, pack)?;
+            }
+            write_private(&dir.join(STATE_FILE), &new.state)?;
+            Ok(true)
+        };
+        update().map_err(|e| describe(e, "can't save the changes in", &dir))
     }
 
     /// Deletes everything stored for a repo.
     pub fn remove(&self, id: RepoId) -> io::Result<()> {
         let dir = self.dir(id);
         fs::remove_dir_all(&dir).map_err(|e| describe(e, "can't delete", &dir))
+    }
+
+    /// Remembers where this node serves a repo, for when the daemon isn't running.
+    pub fn set_address(&self, id: RepoId, address: OnionAddress) -> io::Result<()> {
+        if matches!(self.address(id), Ok(Some(saved)) if saved == address) {
+            return Ok(());
+        }
+        let path = self.dir(id).join(ADDRESS_FILE);
+        write_private(&path, address.to_string().as_bytes())
+            .map_err(|e| describe(e, "can't write", &path))
+    }
+
+    /// Returns `None` if this node has never served the repo.
+    pub fn address(&self, id: RepoId) -> io::Result<Option<OnionAddress>> {
+        let path = self.dir(id).join(ADDRESS_FILE);
+        let Some(address) = if_found(fs::read(&path), &path)? else {
+            return Ok(None);
+        };
+        let address = std::str::from_utf8(&address).ok();
+        match address.and_then(OnionAddress::parse) {
+            Some(address) => Ok(Some(address)),
+            None => Err(self.damaged(id)),
+        }
     }
 
     /// Lists the repos that this node has.
@@ -126,6 +185,7 @@ impl Store {
         };
         let records = Records {
             genesis: read(GENESIS_FILE)?,
+            membership: read(MEMBERSHIP_FILE)?,
             state: read(STATE_FILE)?,
         };
         match records.verify(id) {
@@ -175,6 +235,16 @@ impl Store {
     }
 }
 
+/// Copies a pack into the folder `packs`, even if it is already there.
+fn save_pack(packs: &Path, manifest: &Manifest, pack: &mut File) -> io::Result<()> {
+    let mut copy = NamedTempFile::new_in(packs)?;
+    pack.rewind()?;
+    io::copy(pack, &mut copy)?;
+    copy.as_file().sync_all()?;
+    copy.persist(pack_path(packs, manifest.id()))?;
+    write_private(&manifest_path(packs, manifest.id()), &manifest.encode())
+}
+
 fn pack_path(packs: &Path, id: PackId) -> PathBuf {
     packs.join(format!("{id}.pack"))
 }
@@ -199,6 +269,7 @@ mod tests {
 
     use super::*;
     use crate::identity::{Identity, Nickname};
+    use crate::records::Genesis;
 
     /// Has two chunks, the second of which is short.
     static PACK: [u8; CHUNK_SIZE + 3] = [7; CHUNK_SIZE + 3];
@@ -211,20 +282,33 @@ mod tests {
         (data_dir, store, state)
     }
 
+    fn identity() -> Identity {
+        Identity::generate(Nickname::parse("alice").unwrap()).unwrap()
+    }
+
+    fn file(contents: &[u8]) -> File {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents).unwrap();
+        file
+    }
+
     fn add_repo(store: &Store) -> State {
-        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
-        let genesis = Genesis::generate(&alice).unwrap();
-        let mut pack = tempfile::tempfile().unwrap();
-        pack.write_all(&PACK).unwrap();
+        add_repo_of(store, &identity())
+    }
+
+    fn add_repo_of(store: &Store, alice: &Identity) -> State {
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
         let manifest = Manifest::of(&PACK[..]).unwrap();
         let state = State {
             repo: genesis.id(),
+            number: 1,
             default_branch: "refs/heads/main".to_owned(),
             refs: BTreeMap::from([("refs/heads/main".to_owned(), "a".repeat(40))]),
             packs: vec![manifest.id()],
         };
-        let signed = state.sign(&alice);
-        store.add(&genesis, &signed, &manifest, &mut pack).unwrap();
+        let records = Records::new(&genesis, &state, alice);
+        let mut packs = [(manifest, file(&PACK))];
+        store.add(state.repo, &records, &mut packs).unwrap();
         state
     }
 
@@ -252,11 +336,111 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_can_be_added_with_several_packs_but_only_once() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let mut state = add_repo_of(&Store::new(&data_dir.path().join("other")), &alice);
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
+        state.repo = genesis.id();
+        let contents = [&b"one"[..], b"two"];
+        let mut packs = contents.map(|pack| (Manifest::of(pack).unwrap(), file(pack)));
+        state.packs = packs.iter().map(|(manifest, _)| manifest.id()).collect();
+        let records = Records::new(&genesis, &state, &alice);
+        store.add(state.repo, &records, &mut packs).unwrap();
+        for (&pack, contents) in state.packs.iter().zip(contents) {
+            let chunk = store.chunk(state.repo, pack, 0).unwrap();
+            assert_eq!(chunk.unwrap(), contents);
+            assert!(store.manifest(state.repo, pack).unwrap().is_some());
+        }
+
+        // Such as when two pushes do this at the same time.
+        state.number = 2;
+        let newer = Records::new(&genesis, &state, &alice);
+        assert!(store.add(state.repo, &newer, &mut packs).is_err());
+        assert_eq!(store.records(state.repo).unwrap(), Some(records));
+        assert_eq!(fs::read_dir(&store.repos).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_update_replaces_the_state_and_adds_its_pack() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let first = add_repo_of(&store, &alice);
+        let (id, old) = (first.repo, store.records(first.repo).unwrap().unwrap());
+
+        let manifest = Manifest::of(&b"new"[..]).unwrap();
+        let mut second = first.clone();
+        second.number = 2;
+        second.packs.push(manifest.id());
+        let signed = second.sign(&alice);
+        let mut pack = file(b"new");
+        // A push that crashed could have left the same pack behind.
+        let packs = store.dir(id).join(PACKS_DIR);
+        fs::write(pack_path(&packs, manifest.id()), "ne").unwrap();
+        let new_pack = Some((&manifest, &mut pack));
+        assert!(store.update(id, &old, signed.clone(), new_pack).unwrap());
+        assert_eq!(store.state(id).unwrap(), Some(second.clone()));
+        assert_eq!(store.manifest(id, manifest.id()).unwrap(), Some(manifest));
+        let chunk = |pack| store.chunk(id, pack, 0).unwrap();
+        assert_eq!(chunk(second.packs[1]).unwrap(), b"new");
+        assert_eq!(chunk(second.packs[0]).unwrap(), PACK[..CHUNK_SIZE]);
+        // Two files for each pack, and nothing temporary.
+        assert_eq!(fs::read_dir(packs).unwrap().count(), 4);
+
+        // Such as after a branch was deleted.
+        let old = store.records(id).unwrap().unwrap();
+        let mut third = second;
+        third.number = 3;
+        assert!(store.update(id, &old, third.sign(&alice), None).unwrap());
+        assert_eq!(store.state(id).unwrap(), Some(third));
+    }
+
+    #[test]
+    fn only_one_of_several_updates_at_the_same_time_wins() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let mut state = add_repo_of(&store, &alice);
+        let old = store.records(state.repo).unwrap().unwrap();
+        state.number = 2;
+        let update = |hash: &str| {
+            let mut state = state.clone();
+            let main = state.default_branch.clone();
+            state.refs.insert(main, hash.repeat(40));
+            let updated = store.update(state.repo, &old, state.sign(&alice), None);
+            updated.unwrap().then_some(state)
+        };
+        let winners: Vec<_> = std::thread::scope(|scope| {
+            let update = &update;
+            let all = ["b", "c", "d", "e"].map(|hash| scope.spawn(move || update(hash)));
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(store.state(state.repo).unwrap(), winners.into_iter().next());
+    }
+
+    #[test]
+    fn an_update_that_isnt_genuine_changes_nothing() {
+        let (_data_dir, store, state) = store_with_repo();
+        let old = store.records(state.repo).unwrap().unwrap();
+        let mut forged = state.clone();
+        forged.number = 2;
+        let manifest = Manifest::of(&b"new"[..]).unwrap();
+        let mut pack = file(b"new");
+        let new_pack = Some((&manifest, &mut pack));
+        let signed = forged.sign(&identity());
+        assert!(store.update(state.repo, &old, signed, new_pack).is_err());
+        assert_eq!(store.records(state.repo).unwrap(), Some(old));
+        assert_eq!(store.manifest(state.repo, manifest.id()).unwrap(), None);
+    }
+
+    #[test]
     fn has_no_pack_that_the_repo_doesnt_have() {
         let (_data_dir, store, state) = store_with_repo();
         let unknown_pack = Manifest::of(&b"other"[..]).unwrap().id();
-        let unknown_repo =
-            Genesis::generate(&Identity::generate(Nickname::parse("bob").unwrap()).unwrap());
+        let unknown_repo = Genesis::generate(identity().public_key());
         for (repo, pack) in [
             (state.repo, unknown_pack),
             (unknown_repo.unwrap().id(), state.packs[0]),
@@ -271,6 +455,21 @@ mod tests {
         let (_data_dir, _, state) = store_with_repo();
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(Store::new(empty.path()).state(state.repo).unwrap(), None);
+    }
+
+    #[test]
+    fn remembers_the_address_of_a_repo() {
+        let (_data_dir, store, state) = store_with_repo();
+        assert_eq!(store.address(state.repo).unwrap(), None);
+        for key in [1, 1, 2] {
+            let address = OnionAddress::from_public_key([key; 32]);
+            store.set_address(state.repo, address).unwrap();
+            assert_eq!(store.address(state.repo).unwrap(), Some(address));
+        }
+        let path = store.dir(state.repo).join(ADDRESS_FILE);
+        fs::write(path, "wrong").unwrap();
+        let error = store.address(state.repo).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -307,7 +506,7 @@ mod tests {
 
     #[test]
     fn reports_a_damaged_repo() {
-        for name in [GENESIS_FILE, STATE_FILE] {
+        for name in [GENESIS_FILE, MEMBERSHIP_FILE, STATE_FILE] {
             let (_data_dir, store, state) = store_with_repo();
             let path = store.dir(state.repo).join(name);
             let mut contents = fs::read(&path).unwrap();

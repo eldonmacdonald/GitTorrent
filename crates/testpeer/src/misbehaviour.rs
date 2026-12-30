@@ -1,0 +1,289 @@
+//! Everything that the test peer can do wrong.
+
+use clap::ValueEnum;
+use data_encoding::HEXLOWER;
+use gittorrent_core::chunks::{CHUNK_SIZE, PackId};
+use gittorrent_core::identity::{Identity, Nickname};
+use gittorrent_core::records::{Genesis, Membership, State};
+use serde::Serialize;
+
+use crate::Repo;
+use crate::readable::{decode, split_signed};
+
+/// Each of these changes one thing about what the test peer serves. It can't sign
+/// for anyone else, so the old signatures stay, or it signs with a key of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Misbehaviour {
+    ChangedGenesis,
+    ChangedMembership,
+    ChangedState,
+    ChangedManifest,
+    ChangedChunk,
+    ForgedState,
+}
+
+/// What makes a repo differ from the genuine one.
+pub(crate) struct Change {
+    pub part: Part,
+    pub description: String,
+}
+
+/// A part of a repo that other nodes ask for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Records,
+    Manifest(PackId),
+    Chunk(PackId, usize),
+}
+
+/// Lists every kind of misbehaviour, and the story that uses it.
+pub fn list() -> String {
+    let mut list = format!("{:<20}{:<7}{}\n", "Name", "Story", "What it sends");
+    for misbehaviour in Misbehaviour::value_variants() {
+        let (story, sends) = misbehaviour.explain();
+        list += &format!("{:<20}{story:<7}{sends}\n", misbehaviour.name());
+    }
+    list
+}
+
+impl Misbehaviour {
+    pub fn name(self) -> String {
+        let value = self.to_possible_value().expect("none is skipped");
+        value.get_name().to_owned()
+    }
+
+    fn explain(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ChangedGenesis => ("US-44", "a genesis record with another founder"),
+            Self::ChangedMembership => ("US-44", "a membership record with one more maintainer"),
+            Self::ChangedState => ("US-44", "a state with another commit on the default branch"),
+            Self::ChangedManifest => ("US-44", "a manifest with another hash for the last chunk"),
+            Self::ChangedChunk => ("US-44", "a last chunk with one changed byte"),
+            Self::ForgedState => ("US-04", "a newer state signed by someone else"),
+        }
+    }
+
+    /// Changes the repo that the test peer serves.
+    pub(crate) fn apply(self, repo: &mut Repo) -> Result<Change, String> {
+        let records = &mut repo.records;
+        let unreadable = "can't read the repo's records";
+        let (part, description) = match self {
+            Self::ChangedGenesis => {
+                let mut genesis: Genesis = decode(&records.genesis).ok_or(unreadable)?;
+                let old = genesis.founder;
+                genesis.founder = stranger()?.public_key();
+                records.genesis = genesis.encode();
+                let new = genesis.founder;
+                let description =
+                    format!("a changed genesis record: the founder is {new} instead of {old}");
+                (Part::Records, description)
+            }
+            Self::ChangedMembership => {
+                let new = stranger()?.public_key();
+                change_signed(&mut records.membership, |membership: &mut Membership| {
+                    membership.maintainers.push(new);
+                })
+                .ok_or(unreadable)?;
+                let description = format!(
+                    "a changed membership record: {new} is a maintainer too, under the founder's old signature"
+                );
+                (Part::Records, description)
+            }
+            Self::ChangedState => {
+                let mut moved = String::new();
+                change_signed(&mut records.state, |state: &mut State| {
+                    moved = move_default_branch(state);
+                })
+                .ok_or(unreadable)?;
+                let description = format!("a changed state: {moved}, under the old signature");
+                (Part::Records, description)
+            }
+            Self::ForgedState => {
+                let (_, mut state): (_, State) = split_signed(&records.state).ok_or(unreadable)?;
+                let forger = stranger()?;
+                state.number += 1;
+                let moved = move_default_branch(&mut state);
+                records.state = state.sign(&forger);
+                let description = format!(
+                    "a forged state: number {}, where {moved}, signed by {}, who isn't a maintainer",
+                    state.number,
+                    forger.public_key()
+                );
+                (Part::Records, description)
+            }
+            Self::ChangedManifest => {
+                let pack = repo.packs.last_mut().ok_or("the repo has no packs")?;
+                let unreadable = "can't read the pack's manifest";
+                let mut hashes: Vec<[u8; 32]> =
+                    decode(&pack.manifest.encode()).ok_or(unreadable)?;
+                let last = hashes.last_mut().ok_or("the pack is empty")?;
+                let old = HEXLOWER.encode(last);
+                last[0] ^= 1;
+                let new = HEXLOWER.encode(last);
+                pack.manifest = decode(&encode(&hashes)).ok_or(unreadable)?;
+                let description = format!(
+                    "a changed manifest: the hash of chunk {} is {new} instead of {old}",
+                    hashes.len()
+                );
+                (Part::Manifest(pack.id), description)
+            }
+            Self::ChangedChunk => {
+                let pack = repo.packs.last_mut().ok_or("the repo has no packs")?;
+                let count = pack.content.len().div_ceil(CHUNK_SIZE);
+                let last = pack.content.last_mut().ok_or("the pack is empty")?;
+                let old = *last;
+                *last ^= 1;
+                let description = format!(
+                    "a changed chunk: the last byte of chunk {count} of {count} is {last:#04x} instead of {old:#04x}"
+                );
+                (Part::Chunk(pack.id, count - 1), description)
+            }
+        };
+        Ok(Change { part, description })
+    }
+}
+
+/// Someone who has nothing to do with the repo.
+fn stranger() -> Result<Identity, String> {
+    let nickname = Nickname::parse("stranger").map_err(|e| e.to_string())?;
+    Identity::generate(nickname).map_err(|e| e.to_string())
+}
+
+/// Puts the default branch at a commit that doesn't exist, and says so.
+fn move_default_branch(state: &mut State) -> String {
+    let branch = &state.default_branch;
+    let Some(hash) = state.refs.get_mut(branch) else {
+        return format!("{branch} is missing");
+    };
+    let first = if hash.starts_with('0') { "1" } else { "0" };
+    let new = format!("{first}{}", &hash[1..]);
+    let old = std::mem::replace(hash, new);
+    format!("{branch} is at {hash} instead of {old}")
+}
+
+/// Changes a signed record, but keeps its signature.
+fn change_signed<T>(signed: &mut Vec<u8>, change: impl FnOnce(&mut T)) -> Option<()>
+where
+    T: Serialize + serde::de::DeserializeOwned,
+{
+    let (signature, mut record) = split_signed(signed)?;
+    change(&mut record);
+    *signed = [&signature[..], &encode(&record)].concat();
+    Some(())
+}
+
+fn encode(value: &impl Serialize) -> Vec<u8> {
+    postcard::to_allocvec(value).expect("every record can be encoded")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gittorrent_core::chunks::Manifest;
+    use gittorrent_core::records::{BadRecord, Records, RepoId};
+
+    use super::*;
+    use crate::Pack;
+
+    /// A genuine repo with two chunks.
+    fn new_repo() -> (RepoId, Repo) {
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
+        let content = vec![7; CHUNK_SIZE + 3];
+        let manifest = Manifest::of(&content[..]).unwrap();
+        let id = manifest.id();
+        let state = State {
+            repo: genesis.id(),
+            number: 1,
+            default_branch: "refs/heads/main".to_owned(),
+            refs: BTreeMap::from([("refs/heads/main".to_owned(), "0".repeat(40))]),
+            packs: vec![id],
+        };
+        let repo = Repo {
+            records: Records::new(&genesis, &state, &alice),
+            packs: vec![Pack {
+                id,
+                manifest,
+                content,
+            }],
+        };
+        (genesis.id(), repo)
+    }
+
+    #[test]
+    fn each_changed_record_is_the_only_wrong_one() {
+        for (misbehaviour, wrong) in [
+            (Misbehaviour::ChangedGenesis, BadRecord::Genesis),
+            (Misbehaviour::ChangedMembership, BadRecord::Membership),
+            (Misbehaviour::ChangedState, BadRecord::State),
+            (Misbehaviour::ForgedState, BadRecord::State),
+        ] {
+            let (id, mut repo) = new_repo();
+            let good = repo.records.clone();
+            assert!(good.verify(id).is_ok());
+            let change = misbehaviour.apply(&mut repo).unwrap();
+            assert_eq!(change.part, Part::Records);
+            let bad = repo.records;
+            assert_eq!(bad.verify(id), Err(wrong));
+
+            let differs = [
+                (good.genesis, bad.genesis),
+                (good.membership, bad.membership),
+                (good.state, bad.state),
+            ];
+            assert_eq!(differs.iter().filter(|(good, bad)| good != bad).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_forged_state_is_newer_and_really_signed() {
+        let (_, mut repo) = new_repo();
+        let change = Misbehaviour::ForgedState.apply(&mut repo).unwrap();
+        let (_, state): (_, State) = split_signed(&repo.records.state).unwrap();
+        assert_eq!(state.number, 2);
+        assert_eq!(
+            state.refs["refs/heads/main"],
+            format!("1{}", "0".repeat(39))
+        );
+        // Whoever signed it would have to be a maintainer.
+        let (_, signer) = change.description.split_once("signed by ").unwrap();
+        let signer = signer.split(',').next().unwrap();
+        let genesis: Genesis = decode(&repo.records.genesis).unwrap();
+        assert_ne!(signer, genesis.founder.to_string());
+    }
+
+    #[test]
+    fn a_changed_manifest_can_still_be_read() {
+        let (_, mut repo) = new_repo();
+        let change = Misbehaviour::ChangedManifest.apply(&mut repo).unwrap();
+        let pack = &repo.packs[0];
+        assert_eq!(change.part, Part::Manifest(pack.id));
+        assert_ne!(pack.manifest.id(), pack.id);
+        assert_eq!(pack.manifest.len(), 2);
+        assert!(pack.manifest.matches(0, &pack.content[..CHUNK_SIZE]));
+        assert!(!pack.manifest.matches(1, &pack.content[CHUNK_SIZE..]));
+    }
+
+    #[test]
+    fn only_the_last_chunk_is_changed() {
+        let (_, mut repo) = new_repo();
+        let change = Misbehaviour::ChangedChunk.apply(&mut repo).unwrap();
+        let pack = &repo.packs[0];
+        assert_eq!(change.part, Part::Chunk(pack.id, 1));
+        assert!(change.description.contains("chunk 2 of 2 is 0x06"));
+        assert!(pack.manifest.matches(0, &pack.content[..CHUNK_SIZE]));
+        assert!(!pack.manifest.matches(1, &pack.content[CHUNK_SIZE..]));
+    }
+
+    #[test]
+    fn the_list_names_each_kind_and_its_story() {
+        let list = list();
+        let kinds = Misbehaviour::value_variants();
+        assert_eq!(list.lines().count(), 1 + kinds.len());
+        for (line, kind) in list.lines().skip(1).zip(kinds) {
+            assert!(line.starts_with(&kind.name()), "{line}");
+            assert!(line.contains(" US-"), "{line}");
+        }
+    }
+}

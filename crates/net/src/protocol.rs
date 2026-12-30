@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Comes first in every message, before the length and the content.
-const VERSION: u8 = 1;
+pub const VERSION: u8 = 3;
 
 const MAX_REQUEST: u32 = 1024;
 const MAX_ANSWER: u32 = 16 * 1024 * 1024;
@@ -31,7 +31,7 @@ pub const MAX_MANIFEST: usize = MAX_RECORDS;
 const SERVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Request {
+pub enum Request {
     /// Names the repo, so that someone who only finds an address can't learn
     /// what is there.
     Records(RepoId),
@@ -44,7 +44,7 @@ enum Request {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Answer {
+pub enum Answer {
     Records(Records),
     UnknownRepo,
     /// What `Manifest::encode` returned.
@@ -110,14 +110,18 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Asks a peer for a repo's state, and checks that it is genuine.
-pub async fn request_state<S>(stream: &mut S, repo: RepoId) -> Result<State, Error>
+/// Asks a peer for a repo's records, and checks that they are genuine. Returns
+/// them with the state that they prove.
+pub async fn request_records<S>(stream: &mut S, repo: RepoId) -> Result<(Records, State), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     send(stream, &Request::Records(repo)).await?;
     match receive_answer(stream, MAX_ANSWER).await? {
-        Answer::Records(records) => records.verify(repo).map_err(Error::BadRecord),
+        Answer::Records(records) => match records.verify(repo) {
+            Ok(state) => Ok((records, state)),
+            Err(error) => Err(Error::BadRecord(error)),
+        },
         _ => Err(Error::Malformed),
     }
 }
@@ -305,17 +309,15 @@ mod tests {
     /// Has the pack `PACK`, which has two chunks.
     fn new_repo() -> (State, Records) {
         let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
-        let genesis = Genesis::generate(&alice).unwrap();
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
         let state = State {
             repo: genesis.id(),
+            number: 1,
             default_branch: "refs/heads/main".to_owned(),
             refs: BTreeMap::from([("refs/heads/main".to_owned(), "a".repeat(40))]),
             packs: vec![manifest().id()],
         };
-        let records = Records {
-            genesis: genesis.encode(),
-            state: state.sign(&alice),
-        };
+        let records = Records::new(&genesis, &state, &alice);
         (state, records)
     }
 
@@ -329,9 +331,9 @@ mod tests {
             result
         };
         let asking = async {
-            let result = request_state(&mut client, wanted).await;
+            let result = request_records(&mut client, wanted).await;
             drop(client);
-            result
+            result.map(|(_, state)| state)
         };
         let (served, answer) = tokio::join!(serving, asking);
         served.unwrap();
@@ -356,7 +358,7 @@ mod tests {
         let (mut client, mut server) = duplex(1 << 20);
         server.write_all(message).await.unwrap();
         server.shutdown().await.unwrap();
-        request_state(&mut client, repo).await.unwrap_err()
+        request_records(&mut client, repo).await.unwrap_err()
     }
 
     fn message(content: &impl Serialize) -> Vec<u8> {
@@ -409,9 +411,12 @@ mod tests {
         // Passes on only a part of each chunk at a time.
         let (mut client, mut server) = duplex(10_000);
         let serving = serve(&mut server, state.repo, &records);
+        let sent = &records;
         let asking = async move {
             let stream = &mut client;
-            let pack = request_state(stream, state.repo).await?.packs[0];
+            let (received, downloaded) = request_records(stream, state.repo).await?;
+            assert_eq!(received, *sent);
+            let pack = downloaded.packs[0];
             let manifest = request_manifest(stream, pack).await?;
             for first in [0, 1] {
                 request_chunks(stream, pack, first).await?;
@@ -420,7 +425,7 @@ mod tests {
                     assert!(PACK.chunks(CHUNK_SIZE).nth(index) == Some(&chunk[..]));
                 }
             }
-            request_state(stream, state.repo).await
+            request_records(stream, state.repo).await
         };
         let (served, downloaded) = tokio::join!(serving, asking);
         served.unwrap();
@@ -526,7 +531,8 @@ mod tests {
     fn the_largest_contents_fit_in_an_answer() {
         let records = Records {
             genesis: vec![0; 64],
-            state: vec![0; MAX_RECORDS - 64],
+            membership: vec![0; 128],
+            state: vec![0; MAX_RECORDS - 64 - 128],
         };
         let content = postcard::to_allocvec(&Answer::Records(records)).unwrap();
         assert!(content.len() <= MAX_ANSWER as usize);

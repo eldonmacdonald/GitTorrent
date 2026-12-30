@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/core", "crates/gitio", "crates/net"]
+members = ["crates/cli", "crates/core", "crates/gitio", "crates/net", "crates/testpeer"]
 # What a plain `cargo build --release` builds. Never add test-only crates here.
 default-members = ["crates/cli"]
 
@@ -8,3 +8,11 @@ default-members = ["crates/cli"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+# These make unlocking a key slow on purpose. Without optimizations, it would take
+# several seconds in tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
