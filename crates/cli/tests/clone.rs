@@ -144,10 +144,12 @@ fn repos_with_sha256_hashes_can_be_cloned() {
 #[test]
 fn a_clone_shows_progress_and_then_how_much_was_downloaded() {
     let network = Network::new();
-    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let alice = Node::new(&network);
     let output = alice.share(&filled_repo(&alice, "repo"), &[]);
     let url = url(&output);
+    let reader = || Node::without_identity(&network);
 
+    let bob = reader();
     let (copy, error) = clone(&bob, url, &["--progress"]);
     assert!(error.contains("Receiving objects: 100%"), "{error}");
     let summary = |error: &str| {
@@ -158,15 +160,20 @@ fn a_clone_shows_progress_and_then_how_much_was_downloaded() {
     let expected = "Downloaded 70";
     assert!(summary(&error).starts_with(expected), "{error}");
     assert!(summary(&error).ends_with(" kB from 1 peer."), "{error}");
+    let shares = "This computer now shares the repo too";
+    assert!(error.contains(shares), "{error}");
 
-    fs::remove_dir_all(&copy).unwrap();
-    let (copy, error) = clone(&bob, url, &[]);
+    let (_, error) = clone(&reader(), url, &[]);
     assert!(!error.contains("Receiving"), "{error}");
     assert!(summary(&error).starts_with(expected), "{error}");
-
-    fs::remove_dir_all(copy).unwrap();
-    let (_, error) = clone(&bob, url, &["--quiet"]);
+    let (_, error) = clone(&reader(), url, &["--quiet"]);
     assert_eq!(error, "");
+
+    // Bob's node still has all of it.
+    fs::remove_dir_all(copy).unwrap();
+    let (_, error) = clone(&bob, url, &[]);
+    assert!(summary(&error).starts_with("Downloaded nothing"), "{error}");
+    assert!(!error.contains(shares), "{error}");
 
     // The founder's node doesn't need to download anything.
     network.take_down();

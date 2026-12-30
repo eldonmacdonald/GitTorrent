@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Network, Node, url};
+use common::{MADE_UP, Network, Node, assert_times_are_hidden, git_objects, url};
+use gittorrent_core::identity::LockedIdentity;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::loopback::Loopback;
 use gittorrent_net::swarm::Waits;
@@ -189,6 +190,21 @@ fn requests(peer: &TestPeer, node: &Node, folder: &str) -> Vec<(String, Vec<u8>)
     peer.messages().split_off(before)
 }
 
+/// Shares a repo with a commit from before `init` and one that was pushed after it.
+/// Returns its URL.
+fn share_and_push(node: &Node) -> String {
+    let repo = node.home.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    node.git(&repo, &["init", "--quiet"]);
+    let commit = ["commit", "--quiet", "--allow-empty", "--message=new"];
+    let mut first = node.command("git", &repo);
+    assert!(first.args(commit).envs(MADE_UP).status().unwrap().success());
+    let url = url(&node.share(&repo, &[])).to_owned();
+    node.git(&repo, &commit);
+    node.git(&repo, &["push", "--quiet", "origin", "main"]);
+    url
+}
+
 #[test]
 fn what_nodes_send_says_nothing_about_them() {
     let network = Network::new();
@@ -196,8 +212,8 @@ fn what_nodes_send_says_nothing_about_them() {
     let mut messages = Vec::new();
     // Each of them answers the test peer, and asks it for the other's repo.
     for (from, to) in [(&alice, &bob), (&bob, &alice)] {
-        let shared = from.share(&from.repo("repo"), &[]);
-        let join = || TestPeer::join(&network, &[from], url(&shared), None).unwrap();
+        let shared = share_and_push(from);
+        let join = || TestPeer::join(&network, &[from], &shared, None).unwrap();
         let peer = join();
         let answers = peer.messages();
         let asked = requests(&peer, to, "copy");
@@ -207,7 +223,6 @@ fn what_nodes_send_says_nothing_about_them() {
         // nothing in the messages can depend on them.
         thread::sleep(Duration::from_millis(1100));
         assert_eq!(join().messages(), answers);
-        assert_eq!(requests(&peer, to, "again"), asked);
         let carol = Node::without_identity(&network);
         assert_eq!(requests(&peer, &carol, "copy"), asked);
         messages.extend(answers);
@@ -226,6 +241,16 @@ fn what_nodes_send_says_nothing_about_them() {
     secrets.extend([&alice, &bob].map(|node| node.home.path().display().to_string()));
     // Shorter ones could be there by chance.
     secrets.retain(|secret| secret.len() > 3);
+
+    let chunks = messages.iter().filter(|(name, _)| name == "chunk");
+    let objects = git_objects(chunks.map(|(_, message)| &message[..]));
+    let text = String::from_utf8_lossy(&objects);
+    for node in [&alice, &bob] {
+        let author = format!("author alice <{}@gittorrent.invalid> ", node.fingerprint());
+        assert!(text.contains(&author), "{text}");
+    }
+    assert_times_are_hidden(&text);
+    messages.push(("git objects".to_owned(), objects));
     for (name, message) in &messages {
         for secret in &secrets {
             let mut parts = message.windows(secret.len());
@@ -235,6 +260,53 @@ fn what_nodes_send_says_nothing_about_them() {
             );
         }
     }
+}
+
+#[test]
+fn a_node_that_seeds_a_repo_doesnt_say_whose_it_is() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
+    bob.create_identity_as("Bob-the-Reader");
+    bob.unlock();
+    let shared = share_and_push(&alice);
+    clone(&bob, &shared, "copy");
+    // The identity is in use on this node.
+    let own = bob.share(&bob.repo("own"), &[]);
+    let status = bob.status(&[]);
+    let urls = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("  URL: "));
+    let seeded = urls.filter(|&seeded| seeded != url(&own));
+    let [seeded] = seeded.collect::<Vec<_>>()[..] else {
+        panic!("{status}")
+    };
+
+    // It gets everything from bob, since nobody else is there.
+    alice.stop_daemon();
+    let peer = TestPeer::join(&network, &[&bob], seeded, None).unwrap();
+    let mut messages = peer.messages();
+    let received = ["records", "manifest", "chunk", "manifest", "chunk"];
+    assert_eq!(names(&messages), received);
+    let chunks = messages.iter().filter(|(name, _)| name == "chunk");
+    let objects = git_objects(chunks.map(|(_, message)| &message[..]));
+    messages.push(("git objects".to_owned(), objects));
+    for file in peer.files() {
+        messages.push((file.display().to_string(), fs::read(file).unwrap()));
+    }
+
+    let has = |secret: &[u8]| {
+        let mut parts = messages.iter().flat_map(|(_, m)| m.windows(secret.len()));
+        parts.any(|part| part == secret)
+    };
+    // Records contain keys as bytes instead of text.
+    let key = |node: &Node| {
+        let identity = LockedIdentity::load(&node.data_dir()).unwrap().unwrap();
+        postcard::to_allocvec(&identity.profile().key).unwrap()
+    };
+    // The founder's are there, so this would find them.
+    assert!(has(alice.fingerprint().as_bytes()) && has(&key(&alice)));
+    assert!(!has(b"Bob-the-Reader"));
+    assert!(!has(bob.fingerprint().as_bytes()) && !has(&key(&bob)));
 }
 
 #[test]
@@ -324,6 +396,7 @@ fn a_forged_or_changed_state_doesnt_change_what_others_list() {
     let copy = clone(&bob, url, "copy");
     alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
     alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    bob.git(&copy, &["fetch", "--quiet"]);
     let list = || bob.git(&copy, &["ls-remote", "origin"]);
     let before = list();
     let head = alice.git(&repo, &["rev-parse", "main"]);

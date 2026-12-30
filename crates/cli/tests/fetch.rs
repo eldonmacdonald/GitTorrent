@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use common::{Network, Node, url};
 
 const NOTHING_NEW: &str = "Downloaded nothing, because this repo already has everything.\n";
+const ALREADY_HERE: &str = "Downloaded nothing, because this computer already has the repo.\n";
 
 /// Bytes that don't compress, and differ for each seed.
 fn noise(seed: u64, length: usize) -> Vec<u8> {
@@ -208,11 +209,15 @@ fn every_clone_downloads_only_what_it_doesnt_have() {
     let newer = clone(&bob, &url, "newer");
     push_noise(&alice, &repo, 2);
 
-    // The one that is behind gets both pushes, whatever the other one has.
-    let size = downloaded(&bob, &newer, &["fetch"]);
-    assert!(is_one_push(size), "{size}");
+    // Bob's node has the first push, but only one of his clones does.
     let size = downloaded(&bob, &copy, &["fetch"]);
-    assert!((200e3..210e3).contains(&size), "{size}");
+    assert!(is_one_push(size), "{size}");
+    // By now it has both.
+    let error = messages(&bob, &newer, &["fetch"]);
+    assert!(error.contains(ALREADY_HERE), "{error}");
+    for copy in [&copy, &newer] {
+        assert_up_to_date(&bob, copy);
+    }
 
     // A worktree shares what the repo has.
     push_noise(&alice, &repo, 3);
@@ -221,9 +226,9 @@ fn every_clone_downloads_only_what_it_doesnt_have() {
     assert!(is_one_push(size), "{size}");
     assert_eq!(messages(&bob, &copy, &["fetch"]), NOTHING_NEW);
 
-    // This asks for everything on purpose.
-    let size = downloaded(&bob, &copy, &["fetch", "--refetch"]);
-    assert!(size > 600e3, "{size}");
+    // This asks for everything on purpose, but the node still has it.
+    let error = messages(&bob, &copy, &["fetch", "--refetch"]);
+    assert!(error.contains(ALREADY_HERE), "{error}");
     for copy in [&copy, &newer] {
         bob.git(copy, &["fetch", "--quiet"]);
         assert_up_to_date(&bob, copy);
@@ -357,9 +362,9 @@ fn a_fetch_that_fails_partway_changes_no_branch_and_can_be_repeated() {
 }
 
 #[test]
-fn what_git_has_deleted_since_is_downloaded_again() {
+fn what_git_has_deleted_since_comes_back() {
     let network = Network::new();
-    let (alice, repo, _, bob, copy) = shared(&network);
+    let (alice, repo, url, bob, copy) = shared(&network);
     let push = |args: &[&str]| alice.git(&repo, &[&["push", "--quiet", "origin"], args].concat());
     alice.git(&repo, &["switch", "--quiet", "side"]);
     push_noise(&alice, &repo, 1);
@@ -373,19 +378,18 @@ fn what_git_has_deleted_since_is_downloaded_again() {
     let (has_it, _, _) = bob.try_git(&copy, &["cat-file", "-e", &side]);
     assert!(!has_it);
 
-    // The same commits come back, with another one on top. Everything else is
-    // still there, so it isn't downloaded.
+    // The same commits come back, with another one on top. Bob's node still has
+    // everything but that one.
     push(&["side"]);
     push_noise(&alice, &repo, 2);
     let size = downloaded(&bob, &copy, &["fetch"]);
-    assert!((200e3..210e3).contains(&size), "{size}");
+    assert!((100e3..110e3).contains(&size), "{size}");
     assert_up_to_date(&bob, &copy);
     // A new clone gets each pack once.
-    let args = ["clone", &bob.git(&copy, &["remote", "get-url", "origin"])];
-    let args = [args[0], args[1].trim(), "again"];
-    let size = downloaded(&bob, bob.home.path(), &args);
+    let carol = Node::without_identity(&network);
+    let size = downloaded(&carol, carol.home.path(), &["clone", &url, "copy"]);
     assert!((500e3..515e3).contains(&size), "{size}");
-    assert_up_to_date(&bob, &bob.home.path().join("again"));
+    assert_up_to_date(&carol, &carol.home.path().join("copy"));
 
     // Here, git has deleted what the next commit builds on.
     bob.git(&copy, &["update-ref", "-d", "refs/remotes/origin/side"]);

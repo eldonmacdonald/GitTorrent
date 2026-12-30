@@ -7,7 +7,6 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use gittorrent::local::{self, Status};
-use gittorrent_core::clones::Clones;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::{Proven, Records, RepoId};
 use gittorrent_core::store::Store;
@@ -31,31 +30,22 @@ struct Repo {
 
 struct Details {
     proven: Proven,
-    source: Source,
-}
-
-enum Source {
-    /// This node, at this address once it has served the repo.
-    Own(Option<OnionAddress>),
-    /// The peers in the URL that it was cloned from.
-    Peers(Vec<OnionAddress>),
+    /// Where this node serves it, once it has done so.
+    address: Option<OnionAddress>,
+    /// Whom this node got it from. There are none if it publishes the repo itself.
+    peers: Vec<OnionAddress>,
 }
 
 /// Reads what is stored, which works without the daemon.
 fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
-    let (store, clones) = (Store::new(data_dir), Clones::new(data_dir));
-    let load = |id| {
-        if let Some(records) = store.records(id)? {
-            return details(&records, id, Source::Own(store.address(id)?)).map(Some);
-        }
-        match clones.load(id)? {
-            Some(cloned) => details(&cloned.records, id, Source::Peers(cloned.peers)).map(Some),
-            // It was removed in the meantime.
-            None => Ok(None),
-        }
+    let store = Store::new(data_dir);
+    let load = |id| match store.records(id)? {
+        Some(records) => details(&records, id, store.address(id)?, store.peers(id)?).map(Some),
+        // It was removed in the meantime.
+        None => Ok(None),
     };
-    // Without duplicates, and in the same order each time.
-    let ids: BTreeSet<_> = store.repos()?.into_iter().chain(clones.repos()?).collect();
+    // In the same order each time.
+    let ids: BTreeSet<_> = store.repos()?.into_iter().collect();
     let repos = ids.into_iter().filter_map(|id| {
         let details = load(id).transpose()?;
         Some(Repo { id, details })
@@ -63,9 +53,18 @@ fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
     Ok(repos.collect())
 }
 
-fn details(records: &Records, id: RepoId, source: Source) -> io::Result<Details> {
+fn details(
+    records: &Records,
+    id: RepoId,
+    address: Option<OnionAddress>,
+    peers: Vec<OnionAddress>,
+) -> io::Result<Details> {
     let proven = records.prove(id).map_err(io::Error::other)?;
-    Ok(Details { proven, source })
+    Ok(Details {
+        proven,
+        address,
+        peers,
+    })
 }
 
 /// Everything that `gittorrent status` prints. Without the daemon, `daemon` is
@@ -142,24 +141,22 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
         let served = daemon.served.iter().find(|(repo, _)| *repo == id);
         served.map(|&(_, address)| address)
     });
-    let (peers, note) = match &details.source {
-        Source::Own(saved) => match (served, saved) {
-            (Some(address), _) => (
-                vec![address],
-                "This URL includes this node's address. Sharing it can link you to that address.",
-            ),
-            (None, Some(address)) => (
-                vec![*address],
-                "This URL includes this node's address. Sharing it can link you to that address. Nobody can clone from it now, because this node isn't serving the repo.",
-            ),
-            (None, None) => (
-                Vec::new(),
-                "Nobody can clone from this URL yet, because this node hasn't served the repo.",
-            ),
-        },
-        Source::Peers(peers) => (
-            peers.clone(),
-            "This node doesn't serve the repo, so this URL has the addresses that it was cloned from.",
+    let (peers, note) = match (served, details.address) {
+        (Some(address), _) => (
+            vec![address],
+            "This URL includes this node's address. Sharing it can link you to that address.",
+        ),
+        (None, Some(address)) => (
+            vec![address],
+            "This URL includes this node's address. Sharing it can link you to that address. Nobody can clone from it now, because this node isn't serving the repo.",
+        ),
+        (None, None) if details.peers.is_empty() => (
+            Vec::new(),
+            "Nobody can clone from this URL yet, because this node hasn't served the repo.",
+        ),
+        (None, None) => (
+            details.peers.clone(),
+            "This node hasn't served the repo yet, so this URL has the addresses that it was cloned from.",
         ),
     };
 
@@ -172,11 +169,7 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
         proven.founder, proven.state.number, proven.signer
     );
     if verbose {
-        let known = match &details.source {
-            Source::Own(_) => &[][..],
-            Source::Peers(peers) => peers,
-        };
-        text += &describe_peers(activity, id, known);
+        text += &describe_peers(activity, id, &details.peers);
     }
     text + &format!("  URL: {url}\n  Note: {note}\n")
 }
@@ -263,7 +256,7 @@ mod tests {
     }
 
     /// A repo whose seventh state was signed by someone other than its founder.
-    fn repo(source: Source) -> (Repo, String, String) {
+    fn repo(address: Option<OnionAddress>, peers: &[OnionAddress]) -> (Repo, String, String) {
         let identity = || Identity::generate(Nickname::parse("a").unwrap()).unwrap();
         let (founder, maintainer) = (identity(), identity());
         let genesis = Genesis::generate(founder.public_key()).unwrap();
@@ -284,7 +277,7 @@ mod tests {
             membership: membership.sign(&founder),
             state: state.sign(&maintainer),
         };
-        let details = details(&records, id, source);
+        let details = details(&records, id, address, peers.to_vec());
         let repo = Repo { id, details };
         (
             repo,
@@ -332,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_repo_is_shown_with_its_founder_state_and_signer() {
-        let (repo, founder, signer) = repo(Source::Own(Some(address(1))));
+        let (repo, founder, signer) = repo(Some(address(1)), &[]);
         let id = repo.id;
         let peer = |address| Peer { repo: id, address };
         let activity = Activity {
@@ -356,31 +349,33 @@ mod tests {
 
     #[test]
     fn the_url_has_an_address_even_if_this_node_isnt_serving_the_repo() {
-        for (source, byte, note) in [
+        // The second one is cloned, and the third one also hasn't been served yet.
+        for (own, peers, byte, note) in [
+            (Some(address(1)), &[][..], 1, "Nobody can clone from it now"),
             (
-                Source::Own(Some(address(1))),
+                Some(address(1)),
+                &[address(2)],
                 1,
                 "Nobody can clone from it now",
             ),
-            (Source::Peers(vec![address(2)]), 2, "doesn't serve the repo"),
+            (None, &[address(2)], 2, "hasn't served the repo yet"),
         ] {
-            let is_own = matches!(source, Source::Own(_));
-            let (repo, ..) = repo(source);
+            let (repo, ..) = repo(own, peers);
             let url = format!("  URL: gittorrent://{}?peer={}", repo.id, address(byte));
             let text = describe(None, &[repo], false);
             assert_has(&text, &url);
             assert_has(&text, "  Connected peers: 0");
             assert!(text.contains(note), "{text}");
-            assert_eq!(text.contains("can link you"), is_own, "{text}");
+            assert_eq!(text.contains("can link you"), own.is_some(), "{text}");
         }
     }
 
     #[test]
     fn verbose_lists_peers_and_circuits_under_their_repo() {
-        let known = vec![address(1), address(2), address(2)];
-        let (first, ..) = repo(Source::Peers(known));
-        let (second, ..) = repo(Source::Own(None));
-        let (unknown, ..) = repo(Source::Own(None));
+        let known = [address(1), address(2), address(2)];
+        let (first, ..) = repo(Some(address(3)), &known);
+        let (second, ..) = repo(None, &[]);
+        let (unknown, ..) = repo(None, &[]);
         let circuit = |id: &str, repo: &Repo, purpose, closed| Circuit {
             id: id.to_owned(),
             repo: repo.id,
@@ -430,7 +425,7 @@ mod tests {
 
     #[test]
     fn problems_have_a_time_and_a_reason_with_the_newest_first() {
-        let (repo, ..) = repo(Source::Own(None));
+        let (repo, ..) = repo(None, &[]);
         let id = repo.id;
         let problem = |peer, reason: &str, after| Problem {
             time: time() + Duration::from_secs(after),
@@ -457,8 +452,8 @@ mod tests {
 
     #[test]
     fn a_damaged_repo_doesnt_hide_the_others() {
-        let (good, founder, _) = repo(Source::Own(None));
-        let (mut bad, ..) = repo(Source::Own(None));
+        let (good, founder, _) = repo(None, &[]);
+        let (mut bad, ..) = repo(None, &[]);
         bad.details = Err(io::Error::other("it is damaged"));
         let text = describe(None, &[bad, good], false);
         assert_has(&text, "  Problem: it is damaged");

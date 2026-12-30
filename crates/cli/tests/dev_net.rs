@@ -3,6 +3,8 @@
 //! Many of the tests start real nodes, which needs pasta, nftables, tcpdump,
 //! curl and the internet. Those that use Tor take a few minutes.
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -10,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
+use common::{MADE_UP, assert_times_are_hidden, git_objects};
 use tempfile::TempDir;
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/dev-net.sh");
@@ -427,7 +430,8 @@ fn nodes_are_separate_from_each_other_and_from_the_developer() {
 #[test]
 fn a_node_can_be_cut_off_from_the_internet_or_only_from_tor() {
     let net = DevNet::started();
-    let website = "curl --silent --head --max-time 10 https://example.com | grep -c '^HTTP.* 200'";
+    // `cargo audit` needs this website too, so the checks depend on only one.
+    let website = "curl --silent --head --max-time 10 https://github.com | grep -c '^HTTP.* 200'";
     let both = ("bob", connect(RELAY) + website);
     let check = || net.shell(both.0, &both.1);
     assert_eq!(check(), "connected\n1\n");
@@ -677,7 +681,9 @@ fn status_shows_the_connection_to_tor_and_the_circuits_used() {
         assert_eq!(status.matches(&signed).count(), 2, "{status}");
         let mut all = Vec::new();
         for url in &urls {
-            assert!(status.contains(&format!("  URL: {url}\n")), "{status}");
+            // Bob shares them too, but at addresses of his own.
+            let is_alices = status.contains(&format!("  URL: {url}\n"));
+            assert_eq!(is_alices, node == "alice", "{status}");
             for purpose in purposes {
                 let found = circuits(&status, url, purpose);
                 assert!(!found.is_empty(), "{purpose}: {status}");
@@ -708,8 +714,8 @@ fn status_shows_the_connection_to_tor_and_the_circuits_used() {
 }
 
 /// Checks that nothing that the test peer saved tells which node or computer it
-/// came from.
-fn assert_says_nothing_about_nodes(net: &DevNet) {
+/// came from, or when. The fingerprints are of those who made commits.
+fn assert_says_nothing_about_nodes(net: &DevNet, fingerprints: &[String]) {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
     let mut secrets: Vec<Vec<u8>> = [
         "alice",
@@ -726,34 +732,56 @@ fn assert_says_nothing_about_nodes(net: &DevNet) {
     // Their IP addresses could also be sent as four bytes.
     secrets.extend([11, 12, 13].map(|last| vec![10, 77, 0, last]));
 
-    let mut searched = 0;
+    let mut messages = Vec::new();
     for run in fs::read_dir(net.dir.path().join("testpeer/messages")).unwrap() {
         for file in fs::read_dir(run.unwrap().path()).unwrap() {
             let file = file.unwrap().path();
             // The other files say the same in readable form, where a key's
             // fingerprint could contain a short name by chance.
-            if file.extension().unwrap() != "bin" {
-                continue;
-            }
-            searched += 1;
-            let message = fs::read(&file).unwrap();
-            for secret in &secrets {
-                let found = message.windows(secret.len()).any(|part| part == secret);
-                assert!(!found, "{}: {secret:?}", file.display());
+            if file.extension().unwrap() == "bin" {
+                messages.push((file.display().to_string(), fs::read(&file).unwrap()));
             }
         }
     }
-    assert!(searched > 0);
+    // Their names start with the order in which they arrived.
+    messages.sort();
+
+    let chunks = messages
+        .iter()
+        .filter(|(name, _)| name.ends_with("-chunk.bin"));
+    let objects = git_objects(chunks.map(|(_, message)| &message[..]));
+    let mut objects = String::from_utf8_lossy(&objects).into_owned();
+    assert_times_are_hidden(&objects);
+    for fingerprint in fingerprints {
+        let author = format!("author Nickname <{fingerprint}@gittorrent.invalid> ");
+        assert!(objects.contains(&author), "{objects}");
+        objects = objects.replace(fingerprint, "");
+    }
+    messages.push(("git objects".to_owned(), objects.into_bytes()));
+
+    for (name, message) in &messages {
+        for secret in &secrets {
+            let found = message.windows(secret.len()).any(|part| part == secret);
+            assert!(!found, "{name}: {}", String::from_utf8_lossy(secret));
+        }
+    }
 }
 
 #[test]
 fn the_test_peer_shows_what_nodes_send_through_tor_and_misbehaves() {
     let net = DevNet::started();
     let mut shared = String::new();
+    let mut fingerprints = Vec::new();
+    let made_up = MADE_UP.map(|(name, value)| format!("export {name}='{value}'\n"));
     // Each of them answers the test peer, and asks it for the other's repo.
     for (from, to) in [("alice", "bob"), ("bob", "alice")] {
-        net.create_identity(from);
-        shared = net.shell(from, &share("repo"));
+        fingerprints.push(net.create_identity(from).trim().to_owned());
+        shared = net.shell(from, &(made_up.concat() + &share("repo")));
+        net.shell(
+            from,
+            "cd repo && git commit --quiet --allow-empty --message=new &&
+             git push --quiet origin main",
+        );
         let peer = net.test_peer(&[urls(&shared)[0]]);
         let clone = format!("git clone --quiet '{}' copy", peer.url);
         assert_eq!(
@@ -783,7 +811,7 @@ fn the_test_peer_shows_what_nodes_send_through_tor_and_misbehaves() {
     let printed = peer.stop(&net);
     assert!(printed.contains("Sending a changed state: "), "{printed}");
 
-    assert_says_nothing_about_nodes(&net);
+    assert_says_nothing_about_nodes(&net, &fingerprints);
     for node in ["alice", "bob", "carol", "testpeer"] {
         assert_used_only_tor(&net, node);
     }
@@ -838,6 +866,7 @@ fn only_a_maintainers_push_changes_what_others_get_through_tor() {
     let set = format!("cd copy && git remote set-url origin '{url}&peer={address}'");
     net.shell("bob", &set);
     assert_eq!(net.shell("bob", list), listed);
+    net.shell("bob", "cd copy && git fetch --quiet");
     let status = net.shell("bob", "gittorrent status");
     let reason = format!("dropped the peer {address}: the state isn't a valid one signed");
     assert!(status.contains(&reason), "{status}");
@@ -847,6 +876,46 @@ fn only_a_maintainers_push_changes_what_others_get_through_tor() {
         printed.contains("Sending a forged state: number 4"),
         "{printed}"
     );
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_clone_stays_available_through_tor_after_the_founder_left() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let hash = net.shell("alice", "git -C repo rev-parse main");
+    let create = r"printf 'Quiet-Reader\nsecret\nsecret\n' | gittorrent identity create";
+    let created = net.shell("bob", create);
+    let fingerprint = created
+        .lines()
+        .find_map(|line| line.strip_prefix("Fingerprint: "))
+        .expect(&created);
+    let clone = |url: &str| format!("git clone --quiet '{url}' copy && git -C copy rev-parse HEAD");
+    assert_eq!(net.shell("bob", &clone(urls(&shared)[0])), hash);
+
+    // Bob's terminal is closed by now, and only his node has the repo.
+    net.succeed(&["stop", "alice"]);
+    let status = net.shell("bob", "gittorrent status");
+    let url = status.lines().find_map(|line| line.strip_prefix("  URL: "));
+    let url = url.expect(&status);
+    assert_eq!(net.shell("carol", &clone(url)), hash);
+
+    let printed = net.test_peer(&[url]).stop(&net);
+    assert!(printed.contains("-chunk:\n"), "{printed}");
+    let messages = net.dir.path().join("testpeer/messages/1");
+    let mut searched = 0;
+    for file in fs::read_dir(messages).unwrap() {
+        let message = fs::read(file.unwrap().path()).unwrap();
+        for secret in ["Quiet-Reader", fingerprint] {
+            let mut parts = message.windows(secret.len());
+            assert!(!parts.any(|part| part == secret.as_bytes()), "{secret}");
+        }
+        searched += 1;
+    }
+    assert!(searched >= 6, "{searched}");
     for node in ["alice", "bob", "carol", "testpeer"] {
         assert_used_only_tor(&net, node);
     }

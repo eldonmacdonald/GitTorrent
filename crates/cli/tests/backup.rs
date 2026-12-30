@@ -197,7 +197,9 @@ fn a_push_from_another_computer_is_accepted_as_the_same_maintainer() {
     let copy = clone(&laptop, &old_url, "copy");
     commit(&laptop, &copy, "from the new computer");
     laptop.git(&copy, &["push", "--dry-run", "origin", "main"]);
-    assert_eq!(laptop.stored_repos(), 0);
+    let signer = format!("signed by {}", alice.fingerprint());
+    let unchanged = format!("number 2, {signer}");
+    assert!(laptop.status(&[]).contains(&unchanged));
 
     let (ok, _, error) = laptop.try_git(&copy, &["push", "origin", "main"]);
     assert!(ok, "{error}");
@@ -242,12 +244,15 @@ fn a_push_from_another_computer_is_accepted_as_the_same_maintainer() {
 }
 
 #[test]
-fn a_first_push_that_fails_shares_nothing() {
+fn a_first_push_that_fails_publishes_nothing() {
     let network = Network::new();
     let (alice, _, url) = shared(&network);
     let laptop = other_computer(&network, &alice);
     let copy = clone(&laptop, &url, "copy");
     commit(&laptop, &copy, "new");
+    // As if the user had copied only the git repo to this computer.
+    laptop.stop_daemon();
+    fs::remove_dir_all(laptop.data_dir().join("repos")).unwrap();
     let push = || laptop.try_git(&copy, &["push", "origin", "main"]);
     let (ok, _, error) = push();
     assert!(!ok);

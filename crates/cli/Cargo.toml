@@ -57,6 +57,10 @@ name = "push"
 required-features = ["test-transport"]
 
 [[test]]
+name = "seed"
+required-features = ["test-transport"]
+
+[[test]]
 name = "sharing"
 required-features = ["test-transport"]
 

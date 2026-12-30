@@ -514,7 +514,7 @@ Expected: `0 received` for bob while offline, `2 received` for alice, then `2 re
 ```
 cat > /tmp/reach <<'EOF'
 timeout 5 bash -c '</dev/tcp/217.196.147.77/443' && echo relay: yes || echo relay: no
-curl -s -o /dev/null -m 10 https://example.com && echo website: yes || echo website: no
+curl -s -o /dev/null -m 10 https://github.com && echo website: yes || echo website: no
 EOF
 scripts/dev-net.sh shell bob < /tmp/reach
 scripts/dev-net.sh block-tor bob
@@ -780,6 +780,7 @@ Connecting through Tor. This can take a minute...
 Receiving objects: 100% (7/7), 2.86 MiB | 95.00 KiB/s, done.
 Downloaded 3.0 MB from 1 peer.
 New commits here are by anonymous <anonymous@gittorrent.invalid>, without a time or signature. To use a name of your own, run: gittorrent identity create
+This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status
 0
 ```
 
@@ -886,12 +887,16 @@ git init repo
 cd repo
 echo hello > greeting
 git add greeting
-git commit -m first
+export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+git -c user.name='Made Up' -c user.email=made-up@example.com commit -m first
+unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 gittorrent init
 cd ~
 ```
 
 Do the same as bob in another terminal, with `Bob` as the nickname. Leave both open.
+
+The first commit gets a made-up name and time, because `gittorrent init` publishes earlier commits as they are until US-24. GitTorrent itself must hide the name and time of every later commit.
 
 ### See everything that the test peer receives
 
@@ -931,8 +936,8 @@ Received 0002-manifest:
     hash of chunk 1: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
 Received 0003-chunk:
     protocol version: 3
-    size: 214 bytes
-    chunk size: 206 bytes
+    size: 220 bytes
+    chunk size: 212 bytes
     chunk hash: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
     The chunk is part of a file with compressed git objects.
 Joined it. Waiting until others can reach this peer. This can take a minute...
@@ -973,7 +978,16 @@ Expected: both files of each message, and a line from `./1/0001-records.txt`.
 
 ### Nodes give nothing away about themselves
 
-Stop the test peer with Ctrl+C. Run it again with the URL of bob's repo, and run the clone command that it prints in alice's terminal. Now both nodes have answered the test peer and asked it for something. Stop it again, then search the exact bytes:
+Stop the test peer with Ctrl+C. In bob's terminal, publish an ordinary commit:
+
+```
+cd ~/repo
+git commit --allow-empty -m second
+git push origin main
+cd ~
+```
+
+Run the test peer again with the URL of bob's repo, and run the clone command that it prints in alice's terminal. Now both nodes have answered the test peer and asked it for something. Stop it again, then search the exact bytes:
 
 ```
 cd /tmp/gittorrent-dev-net/testpeer/messages
@@ -984,7 +998,26 @@ head -qn 1 */*.txt | sort -u
 
 Expected: only `protocol version: 3`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
 
-To check that no message contains the clock time, repeat the first exchange. Go back to the project folder and run the test peer with the URL of alice's repo. In bob's terminal, run the clone command that it prints, but with the folder `again`. Then stop the test peer, and compare every message with those of the first exchange:
+Git compresses what is in commits and files, so those commands can't see it. Unpack all of it, then search that too:
+
+```
+git init -q /tmp/objects
+for chunk in */*-chunk.bin; do
+    size=$(awk '/^chunk size/ { print $3 }' "${chunk%.bin}.txt")
+    tail -c "$size" "$chunk" | git -C /tmp/objects unpack-objects -q
+done
+git -C /tmp/objects cat-file --batch-all-objects --batch > /tmp/objects/all
+grep -aE -e 'alice|bob|10\.77\.0\.|[Ll]inux|0\.1\.0' -e "$(hostname)" -e "$(id -un)" /tmp/objects/all
+grep -aE '^(author|committer) ' /tmp/objects/all | sort -u
+```
+
+Expected: only four lines, from the last command. Two are by `Made Up`, and two by `Bob` with his fingerprint. Each ends with a time and `+0000`. The time is midnight UTC, so this prints `0` for each of them:
+
+```
+grep -aE '^(author|committer) ' /tmp/objects/all | awk '{ print $(NF - 1) % 86400 }'
+```
+
+To check that no message contains the clock time, repeat the first exchange. Go back to the project folder and run the test peer with the URL of alice's repo. Bob's node has this repo by now, so it would ask for less. In a new terminal, run the clone command that the test peer prints as carol. Then stop the test peer, and compare every message with those of the first exchange:
 
 ```
 cd /tmp/gittorrent-dev-net/testpeer/messages
@@ -1016,7 +1049,16 @@ forged-state        US-04  a newer state signed by someone else
 
 ### Clones from a misbehaving peer fail
 
-Do this once for each name in the table. Run the test peer with the URL of alice's repo:
+By now, bob's node has alice's repo, so it wouldn't download a manifest or chunk again. As alice, share a repo that nobody else has:
+
+```
+git init ~/other
+cd ~/other
+git commit --allow-empty -m first
+gittorrent init
+```
+
+Do this once for each name in the table. Run the test peer with the URL of that repo:
 
 ```
 scripts/dev-net.sh testpeer --misbehave <name> '<url>'
@@ -1063,11 +1105,11 @@ testpeer has contacted nothing since it started
 
 ### Clean up
 
-Close the terminals of alice and bob, then:
+Close the terminals of alice, bob and carol, then:
 
 ```
 scripts/dev-net.sh stop
-rm -r /tmp/gittorrent-dev-net /tmp/run-1 /tmp/run-3
+rm -rf /tmp/gittorrent-dev-net /tmp/objects /tmp/run-1 /tmp/run-3
 ```
 
 ## US-13: See node status
@@ -1182,8 +1224,8 @@ Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Connected peers: 0
   Peers:
     m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion  not connected now
-  URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion
-  Note: This node doesn't serve the repo, so this URL has the addresses that it was cloned from.
+  URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=pufjscr6f6o3rrdtmlhtnbpaapokywqs7kxh6nqkhfhdgk6rxxpwsdqd.onion
+  Note: This URL includes this node's address. Sharing it can link you to that address.
   Tor circuits in the last hour:
     2.4  getting the official state, opened 2026-12-30 02:52:40 UTC, last used 2026-12-30 02:52:41 UTC
     2.3  downloading, opened 2026-12-30 02:52:46 UTC, last used 2026-12-30 02:54:05 UTC
@@ -1193,7 +1235,7 @@ This lists the circuits that connect this node to others. Tor also opens some of
 Recent problems: none
 ```
 
-The repo ID, the fingerprints and the URL are the same as on alice's node. `gittorrent status` without `--verbose` leaves out the peers and the circuits. More than an hour later, `--verbose` no longer lists these circuits.
+The repo ID and the fingerprints are the same as on alice's node. The URL has another address, because bob's node shares the repo too. The address under `Peers:` is the one in alice's URL. There can be more circuits, such as those of others who connect to bob's node. `gittorrent status` without `--verbose` leaves out the peers and the circuits. More than an hour later, `--verbose` no longer lists these circuits.
 
 To check that the URL works, open a terminal as carol and run `git ls-remote '<url>'` with the one that bob's `status` shows.
 
@@ -2053,7 +2095,7 @@ git push origin main
 gittorrent status
 ```
 
-Type `secret` when the push asks. Expected: the push prints `Published the official state number 2.`, then `This computer now shares the repo too, at a new URL:` with the URL that `status` also shows. In `status`, `Founder` and `signed by` both have alice's fingerprint.
+Type `secret` when the push asks. Expected: the push prints `Published the official state number 2.`, then `This computer now shares the repo too, at a new URL:` with the URL that `status` also shows. It isn't the one that alice's `init` printed. In `status`, `Founder` and `signed by` both have alice's fingerprint.
 
 Now the old computer gets lost. In a normal terminal:
 
@@ -2087,6 +2129,107 @@ gittorrent identity show
 ```
 
 Expected: `import` doesn't ask for a passphrase. It prints Bob's identity, then `error: this node already has the identity above, which is a different one, so nothing was changed` and `1`. `show` prints the same identity.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-07: Seed what I clone
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. The first two parts and the search for bob's identity are also tested automatically without Tor: `cargo test -p gittorrent --all-features --test seed --test test_peer`.
+
+### Clone a repo, then close the terminal
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo hello > greeting
+git add greeting
+git commit -m first
+gittorrent init
+git rev-parse main
+```
+
+As bob, with the URL that `init` printed in quotes. His nickname is one that can't be anywhere by chance:
+
+```
+printf 'Quiet-Reader\nsecret\nsecret\n' | gittorrent identity create
+git clone '<url>' copy
+gittorrent status
+```
+
+Expected: `git clone` ends with the line below. In `status`, the URL has the same repo ID as alice's, but another address.
+
+```
+This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status
+```
+
+Copy the URL that `status` shows, and the fingerprint that `identity create` printed. Then close bob's terminal.
+
+### Clone it again without the founder
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+```
+
+As carol, with the URL from bob's `status` in quotes:
+
+```
+git clone '<url of bob>' copy
+git -C copy rev-parse HEAD
+git -C copy fsck; echo $?
+```
+
+Expected: the clone succeeds, and `rev-parse` prints the same hash as it did for alice. `fsck` prints `0`. If carol can't reach bob's node yet, try again a minute later, because a new address takes a while to become reachable.
+
+With alice's URL, `git clone '<url>' failed` as carol ends with `error: couldn't reach anyone who shares this repo`, so the copy did come from bob.
+
+### It is still shared after a restart
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh start bob
+```
+
+As carol, `git ls-remote '<url of bob>'` prints the same hash as before, within two minutes. Nobody ran a command as bob for this.
+
+### Bob's identity isn't in what he sends
+
+In a normal terminal, download everything from bob with the test peer:
+
+```
+scripts/dev-net.sh testpeer '<url of bob>'
+```
+
+Once it prints `Ready, and behaving like any other peer.`, stop it with Ctrl+C. Then, with bob's fingerprint:
+
+```
+cd /tmp/gittorrent-dev-net/testpeer/messages/1
+ls
+grep -rlai -e quiet-reader -e '<fingerprint of bob>' .; echo $?
+grep -l 'founder: ' *.txt
+cd -
+```
+
+Expected: `ls` lists the records, a manifest and a chunk, each as a `.bin` and a `.txt` file. The first `grep` finds nothing and prints `1`. The second one prints `0001-records.txt`, which names alice as the founder.
 
 ### Clean up
 

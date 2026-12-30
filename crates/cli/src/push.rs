@@ -3,8 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::File;
-use std::io::{self, IsTerminal, Seek, Write};
+use std::io::Seek;
 use std::path::Path;
 
 use gittorrent_core::chunks::Manifest;
@@ -15,9 +14,9 @@ use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::protocol::{MAX_MANIFEST, MAX_RECORDS};
-use gittorrent_net::swarm::Piece;
 
-use crate::{fetch, local, passphrase};
+use crate::passphrase;
+use crate::seed::{self, Copies};
 
 /// A change to one branch or tag that the user asked git for.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +60,7 @@ pub struct Options {
 pub struct Pushed {
     /// The number of the new state, or `None` if nothing was published.
     pub number: Option<u64>,
-    /// Where others can get the repo from this node, if it didn't have it before.
+    /// Where others can get the repo from this node, if it didn't publish it before.
     pub new_url: Option<RepoUrl>,
     /// Why each update was refused, if it was.
     pub refused: Vec<Option<String>>,
@@ -84,7 +83,7 @@ pub fn push(
         .ok_or("you aren't a maintainer of this repo, so you can't change its branches and tags. To share your own version as a new repo, remove this remote, then run: gittorrent init")?;
     let store = Store::new(data_dir);
     // Otherwise this is another computer than the one that shared the repo.
-    let has_repo = store.state(id)?.is_some();
+    let is_published_here = store.state(id)?.is_some() && store.peers(id)?.is_empty();
 
     let find = |name: &str| repo.find(name).map_err(|error| error.to_string());
     let check_move = |old: &str, new: &str| {
@@ -132,7 +131,7 @@ pub fn push(
         refs,
         ..proven.state.clone()
     };
-    let mut new_pack = None;
+    let mut new_packs = Vec::new();
     if has_new {
         pack.rewind()?;
         let manifest = Manifest::of(&pack)?;
@@ -143,99 +142,32 @@ pub fn push(
         // and now comes back. Those who have the last state get only what is listed
         // after it, so it has to be listed again.
         state.packs.push(manifest.id());
-        new_pack = Some((manifest, pack));
+        new_packs.push((manifest, pack));
     }
     let signed = passphrase::sign(data_dir, &state)?;
     if official.size() - official.state.len() + signed.len() > MAX_RECORDS {
         return Err("this repo would have too many branches and tags".into());
     }
     let mut new_url = None;
-    let is_published = if has_repo {
-        let new_pack = new_pack.as_mut().map(|(manifest, pack)| (&*manifest, pack));
-        store.update(id, official, signed, new_pack)?
-    } else {
-        let mut packs = download(data_dir, url, &proven.state)?;
-        packs.extend(new_pack);
-        let records = Records {
-            state: signed,
-            ..official.clone()
-        };
-        new_url = share(data_dir, &store, url, &records, &mut packs)?;
-        new_url.is_some()
-    };
-    if !is_published {
+    if !is_published_here {
+        // The new state builds on every pack of the last one.
+        let seeded = seed::seed(data_dir, url, official, Copies::new(data_dir))?;
+        new_url = Some(RepoUrl {
+            repo: id,
+            peers: vec![seeded.address],
+        });
+    }
+    if !store.update(id, official, signed, &mut new_packs)? {
         return Err("another push changed this repo in the meantime, so nothing was published. Run git fetch, then push again".into());
+    }
+    if let Err(error) = store.set_published(id) {
+        eprintln!("warning: this computer still asks others for the repo's newest state: {error}");
     }
     Ok(Pushed {
         number: Some(state.number),
         new_url,
         refused,
     })
-}
-
-/// Gets every pack of a repo that this node doesn't have. The user's git repo has
-/// the same commits, but not in the same packs, which others have to get unchanged.
-fn download(
-    data_dir: &Path,
-    url: &RepoUrl,
-    state: &State,
-) -> Result<Vec<(Manifest, File)>, Box<dyn Error>> {
-    if io::stderr().is_terminal() {
-        eprintln!(
-            "Getting the whole repo, so that others can get it from this computer. This takes a while if it is large..."
-        );
-    }
-    let new_file =
-        || tempfile::tempfile_in(data_dir).map_err(|e| describe(e, "can't write to", data_dir));
-    let mut packs = Vec::new();
-    let mut pack = new_file()?;
-    // The daemon has checked every piece.
-    local::download(
-        data_dir,
-        url.clone(),
-        fetch::new_packs(state, None),
-        |piece| {
-            match piece {
-                Piece::Chunk(chunk) => pack
-                    .write_all(&chunk)
-                    .map_err(|e| describe(e, "can't write to", data_dir))?,
-                Piece::EndOfPack => {
-                    let mut complete = std::mem::replace(&mut pack, new_file()?);
-                    complete.rewind()?;
-                    packs.push((Manifest::of(&complete)?, complete));
-                }
-            }
-            Ok(())
-        },
-    )?;
-    Ok(packs)
-}
-
-/// Makes this node share a repo that it didn't have. Returns the URL with this
-/// node's address, or `None` if another push did the same in the meantime.
-fn share(
-    data_dir: &Path,
-    store: &Store,
-    url: &RepoUrl,
-    records: &Records,
-    packs: &mut [(Manifest, File)],
-) -> Result<Option<RepoUrl>, Box<dyn Error>> {
-    if let Err(error) = store.add(url.repo, records, packs) {
-        return match store.state(url.repo)? {
-            Some(_) => Ok(None),
-            None => Err(error.into()),
-        };
-    }
-    match local::host(data_dir, url.repo) {
-        Ok(address) => Ok(Some(RepoUrl {
-            repo: url.repo,
-            peers: vec![address],
-        })),
-        Err(error) => {
-            store.remove(url.repo)?;
-            Err(error)
-        }
-    }
 }
 
 /// Returns the branches and tags after these updates, and why each update was

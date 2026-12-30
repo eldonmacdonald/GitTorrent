@@ -7,10 +7,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use gittorrent::push::{self, Pushed, Update};
+use gittorrent::seed::{self, Copies};
 use gittorrent::{commits, data_dir, fetch, local};
-use gittorrent_core::clones::{Cloned, Clones};
 use gittorrent_core::records::{Records, State};
-use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::swarm::{Piece, Summary};
@@ -56,14 +55,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if options.cloning {
                     notice = Some(commits::protect(&data_dir()?, &repo)?);
                 }
-                download(&url, &repo, state, &options)?;
+                let copies = download(&url, &repo, state, &options)?;
                 remember_state(&repo, state, records);
                 if let Some(notice) = notice.filter(|_| !options.quiet) {
                     eprintln!("{notice}");
                 }
-                remember(&url, records, true);
                 (is_fetching, has_fetched) = (false, true);
                 writeln!(stdout)?;
+                // Git can go on, whatever else this node still has to get. It waits
+                // for this program at the end.
+                stdout.flush()?;
+                seed(&url, records, copies, options.quiet);
             }
             // The same for each branch and tag to change.
             "" if !updates.is_empty() => {
@@ -94,6 +96,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                         eprintln!("{NOTHING_NEW}");
                     }
                     remember_state(&Repo::open(Path::new("."))?, state, records);
+                    let copies = Ok(Copies::new(&data_dir()?));
+                    seed(&url, records, copies, options.quiet);
                 }
                 break;
             }
@@ -108,8 +112,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 let records = local::records(&data_dir()?, url.clone())?;
                 let state = records.verify(url.repo)?;
-                // Listing a repo doesn't mean that the user wants to have it.
-                remember(&url, &records, false);
                 write!(stdout, "{}", list(&state, line == "list for-push"))?;
                 official = Some((records, state));
             }
@@ -165,13 +167,16 @@ impl Options {
     }
 }
 
-/// Adds everything that is official to a git repo.
+/// Adds everything that is official to a git repo. Returns copies of what it
+/// downloaded, if this node needs them, or why they couldn't be made.
 fn download(
     url: &RepoUrl,
     repo: &Repo,
     official: &State,
     options: &Options,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<io::Result<Copies>, Box<dyn Error>> {
+    let data_dir = data_dir()?;
+    let mut copies = Ok(Copies::new(&data_dir));
     let packs = if options.refetch {
         fetch::new_packs(official, None)
     } else {
@@ -181,10 +186,17 @@ fn download(
         if !options.quiet {
             eprintln!("{NOTHING_NEW}");
         }
-        return Ok(());
+        return Ok(copies);
     }
+    let needs_copies = seed::is_behind(&data_dir, official);
     let mut import = None;
-    let summary = local::download(&data_dir()?, url.clone(), packs, |piece| {
+    let summary = local::download(&data_dir, url.clone(), packs, |piece| {
+        if needs_copies
+            && let Ok(so_far) = &mut copies
+            && let Err(error) = so_far.add(&piece)
+        {
+            copies = Err(error);
+        }
         let mut current = match import.take() {
             Some(import) => import,
             None => repo.import(options.progress)?,
@@ -201,7 +213,7 @@ fn download(
     if !options.quiet {
         eprintln!("{}", describe(&summary));
     }
-    Ok(())
+    Ok(copies)
 }
 
 fn describe(summary: &Summary) -> String {
@@ -232,26 +244,18 @@ fn remember_state(repo: &Repo, state: &State, records: &Records) {
     }
 }
 
-/// Lets `gittorrent status` show this repo, or its new state. Unless `is_new`,
-/// only a repo that this node already cloned is updated.
-fn remember(url: &RepoUrl, records: &Records, is_new: bool) {
-    let save = || -> Result<(), Box<dyn Error>> {
-        let data_dir = data_dir()?;
-        let clones = Clones::new(&data_dir);
-        let is_known = clones.repos()?.contains(&url.repo);
-        // This node's own repos are in the store.
-        if !(is_new || is_known) || Store::new(&data_dir).repos()?.contains(&url.repo) {
-            return Ok(());
+/// Lets others get the repo from this node too.
+fn seed(url: &RepoUrl, records: &Records, copies: io::Result<Copies>, quiet: bool) {
+    let seed = || seed::seed(&data_dir()?, url, records, copies?);
+    match seed() {
+        Ok(seeded) if seeded.is_new && !quiet => eprintln!(
+            "This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status"
+        ),
+        Ok(_) => {}
+        // The user still gets what they asked git for.
+        Err(error) => {
+            eprintln!("warning: others can't get this from this computer: {error}");
         }
-        let cloned = Cloned {
-            records: records.clone(),
-            peers: url.peers.clone(),
-        };
-        Ok(clones.save(url.repo, cloned)?)
-    };
-    // The user still gets what they asked git for.
-    if let Err(error) = save() {
-        eprintln!("warning: `gittorrent status` won't show this repo correctly: {error}");
     }
 }
 

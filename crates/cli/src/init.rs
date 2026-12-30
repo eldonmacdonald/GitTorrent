@@ -78,7 +78,7 @@ fn share(
         return Err("this repo has too many branches and tags to share".into());
     }
 
-    store.add(state.repo, &records, &mut [(manifest, pack)])?;
+    store.add(state.repo, &records, &mut [(manifest, pack)], &[])?;
     let url = match host(data_dir, &state) {
         Ok(url) => url,
         Err(error) => {

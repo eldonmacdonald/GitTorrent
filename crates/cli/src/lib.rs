@@ -6,6 +6,7 @@ pub mod fetch;
 pub mod local;
 pub mod passphrase;
 pub mod push;
+pub mod seed;
 #[cfg(feature = "test-transport")]
 mod test_network;
 mod unlocked;

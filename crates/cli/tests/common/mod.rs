@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use gittorrent_net::protocol::Answer;
 use tempfile::TempDir;
 
 const GITTORRENT: &str = env!("CARGO_BIN_EXE_gittorrent");
@@ -69,7 +70,11 @@ impl Node {
 
     /// Its key is locked at first.
     pub fn create_identity(&self) {
-        let input = format!("alice\n{PASSPHRASE}\n{PASSPHRASE}\n");
+        self.create_identity_as("alice");
+    }
+
+    pub fn create_identity_as(&self, nickname: &str) {
+        let input = format!("{nickname}\n{PASSPHRASE}\n{PASSPHRASE}\n");
         let (ok, _, error) = self.gittorrent(&["identity", "create"], &input);
         assert!(ok, "{error}");
     }
@@ -251,9 +256,9 @@ impl Node {
     pub fn stop_daemon(&self) {
         for pid in self.daemons() {
             let _ = Command::new("kill").args(["-KILL", &pid]).output();
-        }
-        while !self.daemons().is_empty() {
-            thread::sleep(Duration::from_millis(10));
+            while !has_ended(&pid) {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -264,6 +269,18 @@ impl Drop for Node {
     }
 }
 
+/// Whether nothing of a process is left but its exit status, which its parent may
+/// not have asked for yet. Until its last thread ends, it keeps its files locked
+/// and its sockets open.
+fn has_ended(pid: &str) -> bool {
+    let process = Path::new("/proc").join(pid);
+    let Ok(stat) = fs::read_to_string(process.join("stat")) else {
+        return true;
+    };
+    let threads = fs::read_dir(process.join("task")).map_or(0, Iterator::count);
+    stat.contains(") Z ") && threads <= 1
+}
+
 fn run(command: &mut Command) -> (bool, String, String) {
     let output = command.output().unwrap();
     (
@@ -271,6 +288,62 @@ fn run(command: &mut Command) -> (bool, String, String) {
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+/// Set for the commit that a repo needs before `init`, which publishes the name and
+/// time of such commits as they are. Those of later commits must be hidden.
+pub const MADE_UP: [(&str, &str); 6] = [
+    ("GIT_AUTHOR_NAME", "Made Up"),
+    ("GIT_AUTHOR_EMAIL", "made-up@example.com"),
+    ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"),
+    ("GIT_COMMITTER_NAME", "Made Up"),
+    ("GIT_COMMITTER_EMAIL", "made-up@example.com"),
+    ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
+];
+
+/// Everything in the git objects that nodes sent in these messages, which must be
+/// chunks in the order in which they arrived. Git compresses the objects, so
+/// searching the messages themselves doesn't find what is in them.
+pub fn git_objects<'a>(messages: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let node = Node::without_identity(&Network::new());
+    let dir = node.home.path();
+    node.git(dir, &["init", "--quiet"]);
+    let pack = dir.join("pack");
+    for message in messages {
+        // It follows the protocol version and the length.
+        let Ok(Answer::Chunk(chunk)) = postcard::from_bytes(&message[5..]) else {
+            panic!("this isn't a chunk: {message:?}");
+        };
+        fs::write(&pack, chunk).unwrap();
+        // This fails unless the chunk is a whole pack, so nothing can be missed.
+        let mut unpack = node.command("git", dir);
+        unpack.args(["unpack-objects", "-q", "--strict"]);
+        let (ok, _, error) = run(unpack.stdin(fs::File::open(&pack).unwrap()));
+        assert!(ok, "{error}");
+    }
+    let mut print = node.command("git", dir);
+    let print = print.args(["cat-file", "--batch-all-objects", "--batch"]);
+    let output = print.output().unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+/// Checks that every date in these git objects is midnight UTC.
+pub fn assert_times_are_hidden(objects: &str) {
+    let mut dates = 0;
+    for line in objects.lines() {
+        let headers = ["author ", "committer ", "tagger "];
+        if !headers.iter().any(|header| line.starts_with(header)) {
+            continue;
+        }
+        let (_, seconds) = line
+            .strip_suffix(" +0000")
+            .and_then(|line| line.rsplit_once(' '))
+            .expect(line);
+        assert_eq!(seconds.parse::<u64>().unwrap() % 86400, 0, "{line}");
+        dates += 1;
+    }
+    assert!(dates > 0, "{objects}");
 }
 
 /// The URL that `init` printed.

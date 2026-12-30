@@ -113,16 +113,16 @@ fn the_founder_and_a_reader_see_the_repo_and_a_url_that_works() {
 
     let id = format!("Repo {}", repo_id(url));
     let founder = alice.fingerprint();
-    for (node, is_serving) in [(&alice, true), (&bob, false)] {
+    for node in [&alice, &bob] {
         let status = node.status(&[]);
         assert_has(&status, &id);
         assert_has(&status, &format!("  Founder:         {founder}"));
         let state = format!("  Official state:  number 1, signed by {founder}");
         assert_has(&status, &state);
         assert_has(&status, "Recent problems: none");
-        assert_eq!(url_of(&status), url);
-        let warns = status.contains("Sharing it can link you to that address");
-        assert_eq!(warns, is_serving, "{status}");
+        // Each of them shares it at an address of their own.
+        assert_eq!(url_of(&status) == url, node.data_dir() == alice.data_dir());
+        assert!(status.contains("Sharing it can link you to that address"));
         let printed = carol.git(carol.home.path(), &["ls-remote", url_of(&status)]);
         assert_eq!(printed, listed);
     }
@@ -146,8 +146,18 @@ fn every_repo_is_listed() {
     clone(&bob, url(&shared[1]), "two");
     let status = bob.status(&[]);
     for shared in [&shared[0], &shared[1], &own] {
-        assert_has(&status, &format!("  URL: {}", url(shared)));
+        assert_has(&status, &format!("Repo {}", repo_id(url(shared))));
     }
+    assert_has(&status, &format!("  URL: {}", url(&own)));
+    // Nothing in the URLs shows that one node has all of these.
+    let mut addresses: Vec<_> = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("  URL: "))
+        .map(address)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    assert_eq!(addresses.len(), 3, "{status}");
     assert_eq!(bob.status(&[]), status);
 }
 
@@ -311,13 +321,21 @@ fn a_damaged_repo_is_reported_and_the_others_are_still_shown() {
     let own = bob.share(&bob.repo("own"), &[]);
     let copy = clone(&bob, url(&shared), "copy");
     let good = bob.status(&[]);
-    let file = bob.data_dir().join("clones").join(repo_id(url(&shared)));
-    fs::write(&file, "wrong").unwrap();
+    let folder = bob.data_dir().join("repos").join(repo_id(url(&shared)));
+    fs::write(folder.join("state"), "wrong").unwrap();
     let status = bob.status(&[]);
-    let problem = format!("  Problem: {} is damaged.", file.display());
-    assert!(status.contains(&problem), "{status}");
+    let damaged = format!("{} is damaged.", folder.display());
+    assert!(
+        status.contains(&format!("  Problem: {damaged}")),
+        "{status}"
+    );
     assert_has(&status, &format!("  URL: {}", url(&own)));
-    // Any contact with the repo's peers repairs it.
+    // Bob still gets the repo from others, and the advice works.
+    let (ok, _, error) = bob.try_git(&copy, &["fetch"]);
+    assert!(ok, "{error}");
+    let warning = format!("warning: others can't get this from this computer: {damaged}");
+    assert!(error.contains(&warning), "{error}");
+    fs::rename(&folder, bob.home.path().join("damaged")).unwrap();
     bob.git(&copy, &["fetch"]);
     assert_eq!(bob.status(&[]), good);
 

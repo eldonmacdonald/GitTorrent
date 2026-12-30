@@ -193,16 +193,7 @@ impl<T: Transport> Daemon<T> {
         command: &mut UnixStream,
     ) -> io::Result<Result<Summary, String>> {
         let (sender, mut pieces) = mpsc::channel(MAX_WAITING_PIECES);
-        let download = async move {
-            Ok(match self.store.state(url.repo) {
-                Ok(Some(_)) => self.read_stored(url.repo, packs, &sender).await,
-                Ok(None) => {
-                    let transport = self.transport(url.repo, Purpose::Download);
-                    swarm::download(&transport, url, packs, self.waits, &sender).await
-                }
-                Err(error) => Err(error.to_string()),
-            })
-        };
+        let download = async move { Ok(self.get_packs(url, packs, &sender).await) };
         let pass_on = async {
             while let Some(piece) = pieces.recv().await {
                 let piece = local::encode(&Ok(Answer::Piece(piece)))?;
@@ -214,13 +205,78 @@ impl<T: Transport> Daemon<T> {
         Ok(result)
     }
 
-    /// Does the same as `swarm::download` for a repo that this node has.
+    /// Does the same as `swarm::download`, but only for packs that this node doesn't
+    /// have. It sends the others first, because they are all from earlier states, so
+    /// they don't build on the new ones.
+    async fn get_packs(
+        &self,
+        url: &RepoUrl,
+        packs: &[PackId],
+        pieces: &mpsc::Sender<Piece>,
+    ) -> Result<Summary, String> {
+        if self.is_published_here(url.repo)? {
+            self.read_stored(url.repo, packs, pieces).await?;
+            return Ok(Summary::default());
+        }
+        // A damaged one can be replaced.
+        let has = |pack: &PackId| matches!(self.store.manifest(url.repo, *pack), Ok(Some(_)));
+        let (stored, missing): (Vec<_>, Vec<_>) = packs.iter().partition(|&pack| has(pack));
+        self.read_stored(url.repo, &stored, pieces).await?;
+        if missing.is_empty() {
+            return Ok(Summary::default());
+        }
+        let transport = self.transport(url.repo, Purpose::Download);
+        let url = self.without_self(url);
+        swarm::download(&transport, &url, &missing, self.waits, pieces).await
+    }
+
+    /// Whether this node has a repo that it didn't get from others, or to which its
+    /// user has pushed since.
+    fn is_published_here(&self, repo: RepoId) -> Result<bool, String> {
+        let peers = self.store.peers(repo).map_err(|e| e.to_string())?;
+        Ok(peers.is_empty() && self.store.state(repo).map_err(|e| e.to_string())?.is_some())
+    }
+
+    /// Leaves out this node's own address, which has nothing that isn't stored here.
+    fn without_self(&self, url: &RepoUrl) -> RepoUrl {
+        let mut url = url.clone();
+        if let Ok(Some(own)) = self.store.address(url.repo) {
+            url.peers.retain(|&peer| peer != own);
+        }
+        url
+    }
+
+    /// Gets the newest records of a repo from this node or the peers in the URL.
+    async fn records(&self, url: &RepoUrl) -> Result<Records, String> {
+        let error = |e: io::Error| e.to_string();
+        let url = self.without_self(url);
+        // What this node publishes is official here at once. Until nodes sync, it
+        // doesn't learn what the same user publishes on another.
+        let is_from_others = !self.store.peers(url.repo).map_err(error)?.is_empty();
+        let can_ask = is_from_others && !url.peers.is_empty();
+        let stored = match self.store.records(url.repo) {
+            // Others can make up for this, and `gittorrent status` shows it.
+            Err(_) if can_ask => None,
+            Ok(Some(stored)) if !can_ask => return Ok(stored),
+            stored => stored.map_err(error)?,
+        };
+        let transport = self.transport(url.repo, Purpose::GetState);
+        let (records, state) = swarm::fetch_records(&transport, &url, self.waits).await?;
+        // Peers can be behind this node.
+        let is_ahead = |stored: &Records| {
+            let stored = stored.verify(url.repo);
+            stored.is_ok_and(|stored| stored.number >= state.number)
+        };
+        Ok(stored.filter(is_ahead).unwrap_or(records))
+    }
+
+    /// Sends packs that this node has.
     async fn read_stored(
         &self,
         repo: RepoId,
         packs: &[PackId],
         pieces: &mpsc::Sender<Piece>,
-    ) -> Result<Summary, String> {
+    ) -> Result<(), String> {
         let stopped = |_| "the command was stopped".to_owned();
         for &pack in packs {
             let manifest = self.store.manifest(repo, pack).map_err(|e| e.to_string())?;
@@ -236,7 +292,7 @@ impl<T: Transport> Daemon<T> {
             }
             pieces.send(Piece::EndOfPack).await.map_err(stopped)?;
         }
-        Ok(Summary::default())
+        Ok(())
     }
 
     async fn handle(&self, request: Request) -> Result<Answer, String> {
@@ -255,14 +311,7 @@ impl<T: Transport> Daemon<T> {
             }
             Request::Download(..) => unreachable!("`answer` handles it"),
             Request::Records(repo, peers) => {
-                // What this node publishes is official here at once. Until nodes
-                // sync, it doesn't learn what the same user publishes on another.
-                if let Some(records) = self.store.records(repo).map_err(|e| e.to_string())? {
-                    return Ok(Answer::Records(records));
-                }
-                let url = RepoUrl { repo, peers };
-                let transport = self.transport(repo, Purpose::GetState);
-                let (records, _) = swarm::fetch_records(&transport, &url, self.waits).await?;
+                let records = self.records(&RepoUrl { repo, peers }).await?;
                 Ok(Answer::Records(records))
             }
             Request::Unlock(passphrase) => {
@@ -300,6 +349,8 @@ impl<T: Transport> Daemon<T> {
     fn host(&self, repo: RepoId) -> io::Result<OnionAddress> {
         let mut hosted = self.hosted.lock().unwrap();
         if let Some(hosted) = hosted.get(&repo) {
+            // The repo may have been deleted and cloned again since.
+            self.store.set_address(repo, hosted.address)?;
             return Ok(hosted.address);
         }
         if self.store.state(repo)?.is_none() {
@@ -470,7 +521,7 @@ mod tests {
             let store = Store::new(&dir.path().join("data"));
             let records = Records::new(&genesis, &state, &alice);
             let mut packs = [(manifest, tempfile::tempfile().unwrap())];
-            store.add(repo, &records, &mut packs).unwrap();
+            store.add(repo, &records, &mut packs, &[]).unwrap();
             let daemon = Daemon {
                 store: Arc::new(store),
                 transport: Arc::new(Silent(Loopback {
