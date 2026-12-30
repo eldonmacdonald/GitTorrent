@@ -1,0 +1,208 @@
+//! Nodes for tests, which connect to each other without Tor.
+#![allow(dead_code, reason = "each test program uses only some of this")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+const GITTORRENT: &str = env!("CARGO_BIN_EXE_gittorrent");
+
+/// Joins nodes to each other.
+#[derive(Clone)]
+pub struct Network {
+    pub dir: Arc<TempDir>,
+}
+
+impl Network {
+    pub fn new() -> Self {
+        Self {
+            dir: Arc::new(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    /// Cuts every node off from the others.
+    pub fn take_down(&self) {
+        fs::remove_dir_all(self.dir.path()).unwrap();
+    }
+
+    pub fn bring_back(&self) {
+        fs::create_dir(self.dir.path()).unwrap();
+    }
+}
+
+/// A user with their own home folder, git settings and GitTorrent data.
+pub struct Node {
+    pub home: TempDir,
+    network: Network,
+}
+
+impl Node {
+    pub fn without_identity(network: &Network) -> Self {
+        let node = Self {
+            home: tempfile::tempdir().unwrap(),
+            network: network.clone(),
+        };
+        for (setting, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("init.defaultBranch", "main"),
+        ] {
+            node.git(node.home.path(), &["config", "--global", setting, value]);
+        }
+        node
+    }
+
+    pub fn new(network: &Network) -> Self {
+        let node = Self::without_identity(network);
+        node.create_identity();
+        node
+    }
+
+    pub fn create_identity(&self) {
+        let nickname = self.home.path().join("nickname");
+        fs::write(&nickname, "alice\n").unwrap();
+        let output = self
+            .command(GITTORRENT, self.home.path())
+            .args(["identity", "create"])
+            .stdin(fs::File::open(nickname).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// None of the developer's own settings reach the program.
+    pub fn command(&self, program: &str, dir: &Path) -> Command {
+        // Git finds git-remote-gittorrent there.
+        let programs = Path::new(GITTORRENT).parent().unwrap().to_owned();
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(programs).chain(std::env::split_paths(&path));
+        let mut command = Command::new(program);
+        command
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("HOME", self.home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GITTORRENT_TEST_NETWORK", self.network.dir.path())
+            .stdin(Stdio::null());
+        command
+    }
+
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let (ok, output, error) = self.try_git(dir, args);
+        assert!(ok, "git {args:?}: {error}");
+        output
+    }
+
+    /// Returns whether it succeeded, then what it printed to stdout and stderr.
+    pub fn try_git(&self, dir: &Path, args: &[&str]) -> (bool, String, String) {
+        run(self.command("git", dir).args(args))
+    }
+
+    /// Creates a git repo with one commit on `main`, tagged `v1`, and a branch
+    /// `side` with one more commit, tagged `v2`. `main` is checked out.
+    pub fn repo(&self, name: &str) -> PathBuf {
+        self.repo_with(name, &["init"])
+    }
+
+    pub fn repo_with(&self, name: &str, init: &[&str]) -> PathBuf {
+        let dir = self.home.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        self.git(&dir, init);
+        self.git(&dir, &["commit", "--allow-empty", "--message=one"]);
+        self.git(&dir, &["tag", "v1"]);
+        self.git(&dir, &["switch", "--create", "side"]);
+        self.git(&dir, &["commit", "--allow-empty", "--message=two"]);
+        self.git(&dir, &["tag", "v2"]);
+        self.git(&dir, &["switch", "main"]);
+        dir
+    }
+
+    /// Returns whether it succeeded, then what it printed to stdout and stderr.
+    pub fn init(&self, dir: &Path, args: &[&str]) -> (bool, String, String) {
+        run(self.command(GITTORRENT, dir).arg("init").args(args))
+    }
+
+    pub fn share(&self, dir: &Path, args: &[&str]) -> String {
+        let (ok, output, error) = self.init(dir, args);
+        assert!(ok, "{error}");
+        output
+    }
+
+    /// Checks that `init` fails with this reason and leaves nothing behind.
+    pub fn assert_refuses(&self, dir: &Path, reason: &str) {
+        let (ok, output, error) = self.init(dir, &[]);
+        assert!(!ok, "{output}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(output, "");
+        assert_eq!(self.stored_repos(), 0);
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.home.path().join(".local/share/gittorrent")
+    }
+
+    pub fn stored_repos(&self) -> usize {
+        fs::read_dir(self.data_dir().join("repos")).map_or(0, Iterator::count)
+    }
+
+    /// Starts the daemon as something other than a command would.
+    pub fn start_daemon(&self) -> Child {
+        let mut command = self.command(GITTORRENT, self.home.path());
+        command.args(["daemon", "run"]).spawn().unwrap()
+    }
+
+    /// The process IDs of this node's daemons, of which there should be only one.
+    pub fn daemons(&self) -> Vec<String> {
+        let home = format!("HOME={}", self.home.path().display());
+        fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|process| {
+                let process = process.ok()?.path();
+                let read = |name| fs::read(process.join(name)).ok();
+                let is_ours = fs::read_link(process.join("exe")).ok()? == Path::new(GITTORRENT)
+                    && read("cmdline")?.ends_with(b"\0daemon\0run\0")
+                    && read("environ")?
+                        .split(|&byte| byte == 0)
+                        .any(|variable| variable == home.as_bytes());
+                is_ours.then(|| process.file_name().unwrap().to_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    /// Stops the daemon as abruptly as a crash would.
+    pub fn stop_daemon(&self) {
+        for pid in self.daemons() {
+            let _ = Command::new("kill").args(["-KILL", &pid]).output();
+        }
+        while !self.daemons().is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+fn run(command: &mut Command) -> (bool, String, String) {
+    let output = command.output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+/// The URL that `init` printed.
+pub fn url(output: &str) -> &str {
+    let url = output.lines().find_map(|line| line.strip_prefix("URL: "));
+    url.expect(output)
+}

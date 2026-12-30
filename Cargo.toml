@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/net"]
+members = ["crates/cli", "crates/core", "crates/gitio", "crates/net"]
 # What a plain `cargo build --release` builds. Never add test-only crates here.
 default-members = ["crates/cli"]
 

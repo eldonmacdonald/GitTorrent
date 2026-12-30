@@ -5,4 +5,7 @@ compile_error!("`test-transport` is for tests only and must not be in a release 
 
 #[cfg(feature = "test-transport")]
 pub mod loopback;
+pub mod protocol;
+pub mod swarm;
+pub mod tor;
 pub mod transport;

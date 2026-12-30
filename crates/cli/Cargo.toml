@@ -3,6 +3,32 @@ name = "gittorrent"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "gittorrent"
+
+[features]
+# For tests only, which run nodes that connect without Tor.
+test-transport = ["gittorrent-net/test-transport"]
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+gittorrent-core = { path = "../core" }
+gittorrent-gitio = { path = "../gitio" }
 gittorrent-net = { path = "../net" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+# These start daemons, which would connect to the real Tor network without it.
+[[test]]
+name = "clone"
+required-features = ["test-transport"]
+
+[[test]]
+name = "init"
+required-features = ["test-transport"]
+
+[[test]]
+name = "sharing"
+required-features = ["test-transport"]

@@ -8,3 +8,35 @@ publish.workspace = true
 # Features starting with `test-` are for tests only. scripts/check.sh fails if
 # the release build turns one on.
 test-transport = []
+
+[dependencies]
+# The default features would add a second TLS library.
+arti-client = { version = "0.49", default-features = false, features = [
+    "compression",
+    "onion-service-client",
+    "onion-service-service",
+    "rustls",
+    "static-sqlite",
+    "tokio",
+    "vanguards",
+] }
+futures = "0.3"
+gittorrent-core = { path = "../core" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Arti leaves the choice of rustls's cryptography library to the program.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tor-cell = "0.49"
+tor-config = "0.49"
+tor-guardmgr = "0.49"
+tor-hsservice = "0.49"
+tor-proto = "0.49"
+tor-rtcompat = "0.49"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

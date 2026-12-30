@@ -105,6 +105,7 @@ check_tools() {
     local ok=0
     need "sudo apt install git" git || ok=1
     need "sudo apt install build-essential" cc || ok=1
+    need "sudo apt install tcpdump" tcpdump || ok=1 # used by a test
     need "see https://rustup.rs" cargo || return 1
     need "rustup component add clippy" cargo clippy || ok=1
     need "cargo install cargo-audit --locked" cargo audit || ok=1
@@ -208,7 +209,8 @@ catches() { # <mistake> <check> <evidence> <plant>
 }
 
 self_test() {
-    temp=$(realpath -- "$(mktemp -d)") || return 1
+    # The build takes several GB, and /tmp is often kept in memory.
+    temp=$(realpath -- "$(mktemp -d -p "${TMPDIR:-/var/tmp}")") || return 1
     trap 'rm -rf -- "$temp"' EXIT
     original=$temp/original copy=$temp/copy
     mkdir "$original" "$copy"
