@@ -6,6 +6,7 @@ pub mod daemon;
 #[cfg(feature = "test-fast")]
 mod fast;
 pub mod fetch;
+pub mod history;
 pub mod links;
 pub mod local;
 pub mod passphrase;

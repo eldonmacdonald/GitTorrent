@@ -497,11 +497,15 @@ fn a_node_cannot_undo_what_was_done_to_it() {
     assert_eq!(net.shell("bob", &connect(RELAY)), "blocked\n");
 }
 
+/// Shell commands that share the repo in the current folder with its history as it is. They
+/// print what `init` asks only if it fails.
+const INIT: &str = "{ echo publish | gittorrent init 2>~/asked || { cat ~/asked >&2; false; }; }";
+
 /// Shell commands that create a repo in `folder` and share it.
 fn share(folder: &str) -> String {
     format!(
         "git init --quiet {folder} && cd {folder} &&
-         git commit --quiet --allow-empty --message={folder} && gittorrent init; cd ~\n"
+         git commit --quiet --allow-empty --message={folder} && {INIT}; cd ~\n"
     )
 }
 
@@ -578,8 +582,8 @@ fn a_repo_can_be_cloned_only_through_tor() {
     let net = DevNet::started();
     net.create_identity("alice");
     let files = "git init --quiet repo && cd repo && head -c 1000000 /dev/urandom > file &&
-        git add . && git commit --quiet --message=files && git tag v1 && gittorrent init";
-    let shared = net.shell("alice", files);
+        git add . && git commit --quiet --message=files && git tag v1 && ";
+    let shared = net.shell("alice", &format!("{files}{INIT}"));
     let clone = format!("git clone '{}'", urls(&shared)[0]);
 
     // Bob has no identity, and cloning has to start his daemon.
@@ -911,11 +915,19 @@ fn only_a_maintainers_push_changes_what_others_get_through_tor() {
     let (_, address) = peer.url.split_once("?peer=").unwrap();
     let set = format!("cd copy && git remote set-url origin '{url}&peer={address}'");
     net.shell("bob", &set);
-    assert_eq!(net.shell("bob", list), listed);
-    net.shell("bob", "cd copy && git fetch --quiet");
-    let status = net.shell("bob", "gittorrent status");
     let reason = format!("dropped the peer {address}: the state isn't a valid one signed");
-    assert!(status.contains(&reason), "{status}");
+    // Once alice answered, bob waits only 20 more seconds for the test peer, which can take
+    // longer through Tor. Then he has to ask again.
+    let start = Instant::now();
+    let status = loop {
+        assert_eq!(net.shell("bob", list), listed);
+        net.shell("bob", "cd copy && git fetch --quiet");
+        let status = net.shell("bob", "gittorrent status");
+        if status.contains(&reason) {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(300), "{status}");
+    };
     assert!(status.contains(&state), "{status}");
     let printed = peer.stop(&net);
     assert!(
@@ -972,8 +984,8 @@ fn an_unseeded_repo_is_gone_from_its_node_through_tor() {
     let net = DevNet::started();
     net.create_identity("alice");
     let files = "git init --quiet repo && cd repo && head -c 2000000 /dev/urandom > file &&
-        git add . && git commit --quiet --message=files && gittorrent init; cd ~\n";
-    let shared = net.shell("alice", &(files.to_owned() + &share("other")));
+        git add . && git commit --quiet --message=files && ";
+    let shared = net.shell("alice", &format!("{files}{INIT}; cd ~\n{}", share("other")));
     let [repo, other] = urls(&shared)[..] else {
         panic!("{shared}")
     };
@@ -1214,8 +1226,8 @@ fn a_fetch_downloads_only_what_is_new_through_tor() {
     let net = DevNet::started();
     net.create_identity("alice");
     let files = "git init --quiet repo && cd repo && head -c 1000000 /dev/urandom > file &&
-        git add . && git commit --quiet --message=files && gittorrent init";
-    let shared = net.shell("alice", files);
+        git add . && git commit --quiet --message=files && ";
+    let shared = net.shell("alice", &format!("{files}{INIT}"));
     let clone = format!("git clone --quiet '{}' copy", urls(&shared)[0]);
     net.shell("bob", &clone);
     // Otherwise, his node can get it from alice's before he fetches.
@@ -1279,7 +1291,7 @@ fn submodules_and_lfs_files_never_bypass_tor() {
          git config --file .gitmodules submodule.library.url '{library}' &&
          git config --file .gitmodules submodule.website.url https://example.com/website.git &&
          git add .gitmodules .gitattributes .lfsconfig large.bin &&
-         git commit --quiet --message=files && gittorrent init"
+         git commit --quiet --message=files && {INIT}"
     );
     let shared = net.shell("alice", &create);
     let note = "The LFS files themselves are not shared";
@@ -1352,6 +1364,139 @@ fn submodules_and_lfs_files_never_bypass_tor() {
     let traffic = net.traffic("bob");
     let is_direct = |line: &String| !line.starts_with("TCP yes ");
     assert!(traffic.iter().any(is_direct), "{traffic:?}");
+}
+
+#[test]
+fn a_founder_chooses_how_to_share_the_history_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    // Five people, two branches, a file that was deleted, and a signed tag in a merge.
+    let create = "ssh-keygen -q -t ed25519 -N '' -C real-key -f ~/key
+        export TZ=Asia/Kolkata USER=real-user LOGNAME=real-user
+        git init --quiet publish && cd publish &&
+        git config gpg.format ssh && git config user.signingKey ~/key &&
+        as() { git -c user.name=\"$1 Name\" -c user.email=$1@example.com \"${@:2}\"; } &&
+        echo one > file && echo real-user > secret && git add . &&
+        as First commit --quiet --message=one && as Tagger tag --annotate v1 --message=v1 &&
+        git switch --quiet --create side && echo side > side && git add side && git rm --quiet secret &&
+        as Second -c author.name='Author Name' commit --quiet --message=side &&
+        as Merged tag --sign v2 --message=v2 && git switch --quiet main &&
+        as First merge --quiet --no-ff --message='by mail@example.com' v2 && git tag --delete v2 &&
+        cd ~ && for copy in squash scrub; do cp -r publish $copy; done";
+    net.shell("alice", create);
+    let people = [
+        "Author Name <Second@example.com> (author)",
+        "First Name <First@example.com> (author, committer)",
+        "Merged Name <Merged@example.com> (tagger)",
+        "Second Name <Second@example.com> (committer)",
+        "Tagger Name <Tagger@example.com> (tagger)",
+    ];
+    let refs = "git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags";
+    let init = |folder: &str, answers: &str| {
+        let command = format!(
+            "export USER=real-user LOGNAME=real-user; cd {folder} &&
+             printf '{answers}' | gittorrent init --all"
+        );
+        net.run(&["shell", "alice"], &command)
+    };
+
+    // Pressing Enter isn't a choice.
+    let (ok, output, error) = init("squash", "\\n\\n");
+    assert!(!ok);
+    assert_eq!(output, "");
+    assert_eq!(error.matches("Type squash, scrub or publish: ").count(), 3);
+    assert!(error.contains("error: nothing was shared"), "{error}");
+    for person in people {
+        assert!(error.contains(&format!("  {person}\n")), "{error}");
+    }
+    for warning in [
+        "added line secret:1: your username real-user\n",
+        "message, line 1: the email address mail@example.com\n",
+    ] {
+        assert!(error.contains(warning), "{error}");
+    }
+    assert_eq!(net.shell("alice", "git -C squash remote"), "");
+    let status = net.shell("alice", "gittorrent status");
+    assert!(status.contains("This node has no repos yet"), "{status}");
+
+    let ours = format!("Nickname <{}@gittorrent.invalid>", fingerprint.trim());
+    let check = |choice: &str| {
+        let before = net.shell("alice", &format!("cd {choice} && {refs}"));
+        let (ok, shared, error) = init(choice, &format!("\\n{choice}\\n"));
+        assert!(ok, "{error}");
+        let url = urls(&shared)[0];
+        let clone = format!(
+            "git clone --quiet '{url}' {choice} && cd {choice} &&
+             git ls-remote origin 'refs/*' | tr '\\t' ' '"
+        );
+        let listed = net.shell("bob", &clone);
+        let after = net.shell("alice", &format!("cd {choice} && {refs}"));
+        assert_eq!(listed, after);
+        let raw = "git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' |
+            grep -E '^(commit|tag) ' | while read kind hash; do git cat-file $kind $hash; echo; done";
+        let raw = net.shell("bob", &format!("cd {choice} && {raw}"));
+        let kept = "for-each-ref --format='%(objectname) %(refname)' refs/gittorrent";
+        let kept = net.shell("alice", &format!("git -C {choice} {kept}"));
+        if choice == "publish" {
+            assert_eq!(after, before);
+            assert!(raw.contains("tagger Merged Name"), "{raw}");
+            assert_eq!(kept, "");
+            return;
+        }
+
+        for person in people {
+            let (person, _) = person.split_once(" (").unwrap();
+            let (name, email) = person.split_once(" <").unwrap();
+            assert!(!raw.contains(name), "{name}: {raw}");
+            assert!(!raw.contains(email), "{email}: {raw}");
+        }
+        assert!(raw.contains(&ours), "{raw}");
+        assert_times_are_hidden(&raw);
+        let count = "for name in main origin/side; do git rev-list --count $name; done; git tag";
+        let count = net.shell("bob", &format!("cd {choice} && {count}"));
+        let expected = if choice == "squash" {
+            "1\n1\n"
+        } else {
+            "3\n2\nv1\n"
+        };
+        assert_eq!(count, expected);
+        let files = "git rev-parse main^{tree}";
+        let files = |node| net.shell(node, &format!("cd {choice} && {files}"));
+        assert_eq!(files("bob"), files("alice"));
+
+        // The original history is still there, but only for alice.
+        let (_, name) = shared.split_once(" is now ").unwrap();
+        let (name, _) = name.split_once(". ").unwrap();
+        let folder = name.strip_suffix("/heads/main").expect(name);
+        assert_eq!(kept.replace(folder, "refs"), before);
+        let push =
+            format!("cd {choice} && git push origin {name}; echo $?; git push --mirror origin");
+        let (ok, output, error) = net.run(&["shell", "alice"], &push);
+        assert!(!ok);
+        assert_eq!(output, "1\n", "{error}");
+        assert!(error.contains("this is the original history"), "{error}");
+        net.shell("bob", &format!("git -C {choice} fetch --quiet"));
+        for line in before.lines() {
+            let (old, _) = line.split_once(' ').unwrap();
+            let look = format!("git -C {choice} cat-file -e {old}");
+            assert!(!net.run(&["shell", "bob"], &look).0, "{line}");
+        }
+        assert_eq!(
+            net.shell(
+                "bob",
+                &format!("cd {choice} && git ls-remote origin 'refs/*' | tr '\\t' ' '")
+            ),
+            after
+        );
+    };
+    std::thread::scope(|scope| {
+        for choice in ["squash", "scrub", "publish"] {
+            let check = &check;
+            scope.spawn(move || check(choice));
+        }
+    });
+    assert_used_only_tor(&net, "alice");
+    assert_used_only_tor(&net, "bob");
 }
 
 /// How many new states the test peer was offered.
@@ -1666,6 +1811,9 @@ fn nodes_find_each_other_and_a_push_reaches_one_through_tor() {
     // Bob's node is the only one that the test peer can join now.
     let peer = net.test_peer(&["--misbehave", "ip-address-peer", field(&bobs, "URL")]);
     let (_, address) = peer.url.split_once("?peer=").unwrap();
+    // Carol asks everyone whom she knows. Once bob answered, she would wait only 20 more
+    // seconds for the test peer, which can take longer through Tor.
+    net.succeed(&["stop", "bob"]);
     net.shell("carol", &format!("git ls-remote '{}'", peer.url));
     let carols = status("carol");
     let reason = format!(
@@ -1680,7 +1828,6 @@ fn nodes_find_each_other_and_a_push_reaches_one_through_tor() {
     assert!(!traffic.contains("192.0.2.1"), "{traffic}");
 
     // With nobody else online, the push still works.
-    net.succeed(&["stop", "bob"]);
     net.succeed(&["stop", "carol"]);
     net.succeed(&["start", "alice"]);
     let push = "echo secret | gittorrent identity unlock && cd repo &&
@@ -1699,8 +1846,8 @@ fn a_clone_gets_chunks_from_two_peers_at_once_through_tor() {
     let net = DevNet::started();
     net.create_identity("alice");
     let files = "git init --quiet repo && cd repo && head -c 20000000 /dev/urandom > noise &&
-        git add . && git commit --quiet --message=noise && gittorrent init";
-    let shared = net.shell("alice", files);
+        git add . && git commit --quiet --message=noise && ";
+    let shared = net.shell("alice", &format!("{files}{INIT}"));
     let url = urls(&shared)[0];
     net.shell("bob", &format!("git clone --quiet '{url}' copy"));
     let status = net.shell("bob", "gittorrent status");
@@ -1757,8 +1904,8 @@ fn a_clone_survives_bad_peers_through_tor() {
     net.create_identity("alice");
     // Large enough that the test peer is asked for a part before alice has sent all.
     let files = "git init --quiet repo && cd repo && head -c 20000000 /dev/urandom > noise &&
-        git add . && git commit --quiet --message=noise && gittorrent init";
-    let shared = net.shell("alice", files);
+        git add . && git commit --quiet --message=noise && ";
+    let shared = net.shell("alice", &format!("{files}{INIT}"));
     let url = urls(&shared)[0];
     let hash = |folder| format!("cd {folder} && sha256sum noise && git log --format=%H");
     let official = net.shell("alice", &hash("repo"));

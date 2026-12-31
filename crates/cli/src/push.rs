@@ -16,7 +16,7 @@ use gittorrent_gitio::repo::Repo;
 use gittorrent_net::protocol::{MAX_MANIFEST, MAX_RECORDS};
 
 use crate::seed::{self, Copies};
-use crate::{commits, fetch, passphrase, warnings};
+use crate::{commits, fetch, history, passphrase, warnings};
 
 /// A change to one branch or tag that the user asked git for.
 #[derive(Debug, PartialEq, Eq)]
@@ -211,6 +211,9 @@ fn change(
                 Ok(())
             };
         };
+        if source.starts_with(history::KEPT) {
+            return Err("this is the original history, which stays on this computer".to_owned());
+        }
         if !State::can_contain(name) {
             return Err("only branches and tags can be published".to_owned());
         }
@@ -382,6 +385,14 @@ mod tests {
                 "together with refs/heads/side",
             ),
             ("push new:refs/tags", "only branches and tags"),
+            (
+                "push refs/gittorrent/original-ab/heads/main:refs/heads/side",
+                "this is the original history",
+            ),
+            (
+                "push +refs/gittorrent/original-ab/tags/v1:refs/gittorrent/original-ab/tags/v1",
+                "this is the original history",
+            ),
         ] {
             let (changed, refused) = try_change(&[line, "push new:refs/tags/ok"]);
             assert_eq!(changed, ["refs/tags/ok c"], "{line}");

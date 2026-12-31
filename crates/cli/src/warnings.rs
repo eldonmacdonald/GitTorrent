@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::mem::discriminant;
 
 use gittorrent_core::identity::Profile;
@@ -32,6 +32,19 @@ const MAX_SHOWN: usize = 200;
 const QUESTION: &str = "To publish all of this anyway, type yes: ";
 
 type Clues = BTreeSet<(Clue, Place)>;
+
+/// Describes what all of these commits and tags would show, or returns nothing if there is
+/// nothing to warn about.
+pub(crate) fn find(repo: &Repo, author: &Author, objects: &[Object]) -> io::Result<String> {
+    let clues = repo.scan(objects, &local_names(author))?;
+    let mut found: Vec<_> = objects.iter().zip(clues).collect();
+    found.retain(|(_, clues)| !clues.is_empty());
+    Ok(if found.is_empty() {
+        String::new()
+    } else {
+        list(&found)
+    })
+}
 
 /// Warns about what the commits and tags in `new` would show, and asks whether to go on.
 /// What was published up to the `official` state is exempt. An error means that nothing
@@ -94,6 +107,14 @@ fn find_account(accounts: &str, id: u32) -> Option<(&str, &str)> {
 }
 
 fn describe(found: &[(&Object, Clues)], has_all: bool) -> String {
+    let mut text = list(found);
+    if !has_all {
+        text += "This computer doesn't have the whole repo, so some of this may already be published. To find out, run: git fetch\n";
+    }
+    text + "Another commit on top can't hide it, because the older ones are published too. To change the newest commit, run: git commit --amend. To change older ones, run: git rebase --interactive\n"
+}
+
+fn list(found: &[(&Object, Clues)]) -> String {
     let mut text =
         "warning: these commits and tags contain text that can show who you are:\n".to_owned();
     for (object, clues) in found {
@@ -109,10 +130,7 @@ fn describe(found: &[(&Object, Clues)], has_all: bool) -> String {
             }
         }
     }
-    if !has_all {
-        text += "This computer doesn't have the whole repo, so some of this may already be published. To find out, run: git fetch\n";
-    }
-    text + "Another commit on top can't hide it, because the older ones are published too. To change the newest commit, run: git commit --amend. To change older ones, run: git rebase --interactive\n"
+    text
 }
 
 fn describe_place(place: &Place) -> String {

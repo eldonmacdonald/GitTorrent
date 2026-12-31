@@ -96,7 +96,8 @@ fn replace(
         .filter_map(|(name, old)| Some((name.as_str(), *renamed.get(old.as_str())?, old.as_str())))
         .collect();
     let new: Vec<_> = cleaned.iter().map(|cleaned| &cleaned.new).collect();
-    repo.replace(&new, &moves)?;
+    repo.save(&new)?;
+    repo.move_refs(&moves, "gittorrent: scrub")?;
     Ok(describe(cleaned, &moves))
 }
 

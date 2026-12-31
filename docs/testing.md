@@ -23,6 +23,8 @@ export PATH="$PWD/target/release:$PATH"
 
 The steps give every made-up identity the passphrase `secret`. Type it whenever a command asks `Passphrase of your GitTorrent identity:`, which `gittorrent init` and `git push` do if nobody has entered it in the last 15 minutes. The expected output leaves this question out.
 
+`gittorrent init` also asks how to share the history that a repo already has, which US-24 tests. Everywhere else, `echo publish |` answers that the history is shared as it is. The expected output starts after that question too.
+
 The checks need an internet connection that allows Tor, because some tests start nodes that use the real Tor network. `cargo audit` also downloads the current list of known vulnerabilities.
 
 ## US-42: Check every change automatically
@@ -341,7 +343,7 @@ git switch -c side
 git commit --allow-empty -m third
 git tag v2
 git switch main
-gittorrent init; echo $?
+echo publish | gittorrent init; echo $?
 git remote -v
 ```
 
@@ -379,7 +381,7 @@ git clone one two
 cd two
 git remote set-url origin https://example.com/two
 git branch other
-gittorrent init --all; echo $?
+echo publish | gittorrent init --all; echo $?
 git remote -v
 ```
 
@@ -618,7 +620,7 @@ printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 for repo in one two; do
     git init $repo
     git -C $repo commit --allow-empty -m "first in $repo"
-    (cd $repo && gittorrent init)
+    (cd $repo && echo publish | gittorrent init)
 done
 git -C one rev-parse main
 ```
@@ -749,7 +751,7 @@ head -c 3000000 /dev/urandom > noise
 git add noise
 git commit -m second
 git tag -a v2 -m "second version"
-gittorrent init --all
+echo publish | gittorrent init --all
 git log --oneline
 ```
 
@@ -892,13 +894,13 @@ git add greeting
 export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
 git -c user.name='Made Up' -c user.email=made-up@example.com commit -m first
 unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
-gittorrent init
+echo publish | gittorrent init
 cd ~
 ```
 
 Do the same as bob in another terminal, with `Bob` as the nickname. Leave both open.
 
-The first commit gets a made-up name and time, because `gittorrent init` publishes earlier commits as they are until US-24. GitTorrent itself must hide the name and time of every later commit.
+The first commit gets a made-up name and time, because `publish` shares earlier commits as they are. GitTorrent itself must hide the name and time of every later commit.
 
 ### See everything that the test peer receives
 
@@ -1070,7 +1072,7 @@ By now, bob's node has alice's repo, so it wouldn't download a manifest or chunk
 git init ~/other
 cd ~/other
 git commit --allow-empty -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Do this once for each name in the table. The other kinds of misbehaviour are tested in US-09, US-11 and US-12. Run the test peer with the URL of that repo:
@@ -1167,7 +1169,7 @@ cd repo
 head -c 6000000 /dev/urandom > noise
 git add noise
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 gittorrent status
 ```
 
@@ -1389,7 +1391,7 @@ Expected: `Real Name <real@example.com>`, a time that ends in `+0530`, and `gpgs
 As alice, share the repo, then make a commit and a tag:
 
 ```
-gittorrent init --all
+echo publish | gittorrent init --all
 git commit --allow-empty -m new
 git tag -a v1 -m 'first version'
 git cat-file -p HEAD
@@ -1547,7 +1549,7 @@ cd repo
 echo one > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes:
@@ -1657,6 +1659,8 @@ Recent problems:
   2026-12-30 05:12:44 UTC  repo …: dropped the peer ….onion: the state isn't a valid one signed by a maintainer of the repo
 ```
 
+If the test peer has printed nothing, it was too slow: once alice answered, bob waits only 20 more seconds for it. Then run the last two commands again.
+
 Stop the test peer with Ctrl+C, and do the same with `--misbehave changed-state`. This time, the test peer's line starts with `Sending a changed state: refs/heads/main is at`.
 
 After alice answered, bob's node waits up to 20 seconds for the test peer. If Tor is so slow that the test peer printed nothing, run `git ls-remote origin` again.
@@ -1734,7 +1738,7 @@ head -c 20000000 /dev/urandom > noise
 echo one > file
 git add .
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes:
@@ -1877,7 +1881,7 @@ As alice, and type `secret` when asked:
 git init repo
 cd repo
 git commit --allow-empty -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes:
@@ -2112,7 +2116,7 @@ As alice, share a repo, and type `secret` when asked:
 git init repo
 cd repo
 git commit --allow-empty -m old
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As carol, with the URL that `init` printed in quotes:
@@ -2190,7 +2194,7 @@ cd repo
 echo hello > greeting
 git add greeting
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 git rev-parse main
 ```
 
@@ -2240,7 +2244,7 @@ cd large
 head -c 20000000 /dev/urandom > noise
 git add noise
 git commit -m large
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Expected: `init` also prints `What you shared is now on this computer twice. To free that space, run: git gc`. Do that, and compare:
@@ -2363,7 +2367,7 @@ cd repo
 echo one > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes:
@@ -2533,7 +2537,7 @@ printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 git init repo
 cd repo
 git commit --allow-empty -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes:
@@ -2608,7 +2612,7 @@ In a normal terminal, with the URL that bob's `status` shows:
 scripts/dev-net.sh testpeer --misbehave ip-address-peer '<url of bob>'
 ```
 
-Once it is ready, as carol, with the URL that the test peer printed:
+Once it is ready, stop bob's node with `scripts/dev-net.sh stop bob`. Otherwise, carol's node would ask him too, and wait only 20 more seconds for the test peer once he answered. Then, as carol, with the URL that the test peer printed:
 
 ```
 git ls-remote '<url of the test peer>'
@@ -2633,16 +2637,16 @@ Expected: nothing.
 
 ### The peers of another repo stay secret
 
-Start alice again with `scripts/dev-net.sh start alice`. As alice, in a new terminal, share a second repo:
+Start alice and bob again with `scripts/dev-net.sh start alice` and `scripts/dev-net.sh start bob`. As alice, in a new terminal, share a second repo:
 
 ```
 git init other
 cd other
 git commit --allow-empty -m other
-gittorrent init
+echo publish | gittorrent init
 ```
 
-As bob, clone that one too, with its URL in quotes:
+As bob, in a new terminal, clone that one too, with its URL in quotes:
 
 ```
 git clone '<url of other>' other
@@ -2718,7 +2722,7 @@ cd repo
 head -c 20000000 /dev/urandom > noise
 git add .
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes. This can take several minutes:
@@ -2832,7 +2836,7 @@ cd repo
 head -c 20000000 /dev/urandom > noise
 git add .
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 git log --format=%H
 ```
 
@@ -2972,7 +2976,7 @@ cd repo
 echo one > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the URL that `init` printed in quotes, run `git clone '<url>' copy`. Then, in a normal terminal, with the same URL:
@@ -3117,7 +3121,7 @@ cd repo
 echo one > file
 git add file
 git commit -m one
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Do the same as carol, with `Carol` as the nickname and `two` instead of `one`. The content must differ, because the same files and commits in both repos would link them to each other.
@@ -3200,7 +3204,7 @@ cd ~/other
 echo three > file
 git add file
 git commit -m three
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Compare the URLs of alice's two repos in the same way. Expected: she founded both, so her fingerprint is found, and the last line is `1`:
@@ -3269,11 +3273,11 @@ cd repo
 head -c 20000000 /dev/urandom > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 git init ~/other
 cd ~/other
 git commit --allow-empty -m other
-gittorrent init
+echo publish | gittorrent init
 ```
 
 As bob, with the two URLs that `init` printed in quotes:
@@ -3459,11 +3463,11 @@ printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 git init one
 cd one
 git commit --allow-empty -m first
-gittorrent init
+echo publish | gittorrent init
 git init ~/two
 cd ~/two
 git commit --allow-empty -m second
-gittorrent init
+echo publish | gittorrent init
 gittorrent status
 gittorrent daemon stop
 gittorrent status
@@ -3690,7 +3694,7 @@ cd library
 echo library > file
 git add file
 git commit -m library
-gittorrent init
+echo publish | gittorrent init
 cd ~
 ```
 
@@ -3709,7 +3713,7 @@ git config -f .lfsconfig lfs.url https://lfs.example.com/repo
 head -c 100000 /dev/urandom > large.bin
 git add .gitattributes .gitmodules .lfsconfig large.bin
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Expected: the output of `init` contains this line:
@@ -3783,7 +3787,7 @@ git config -f .gitmodules submodule.library.path library
 git update-index --add --cacheinfo 160000,$(git -C ../library rev-parse main),library
 git add .gitmodules
 git commit -m only
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Clone it as bob with `cd ~; git clone '<url>' only`. Expected: no line starts with `warning:`. The command to fetch the submodule ends with `submodule update --init`, and works in the folder `only`.
@@ -3903,7 +3907,7 @@ cd repo
 echo one > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 This publishes the first commit as it is, with the name `Real Name` and an exact time.
@@ -4044,7 +4048,7 @@ cd repo
 echo one > file
 git add file
 git commit -m first
-gittorrent init
+echo publish | gittorrent init
 gittorrent scrub
 ```
 
@@ -4170,7 +4174,7 @@ printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
 git init repo
 cd repo
 git commit --allow-empty -m first
-gittorrent init
+echo publish | gittorrent init
 ```
 
 Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
@@ -4246,6 +4250,189 @@ git push origin main; echo $?
 ```
 
 Expected: `0`, without a warning or a question.
+
+### Clean up
+
+Close the terminals. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-24: Handle existing history
+
+These steps use alice and bob from US-43. All of this is also tested automatically, by `a_founder_chooses_how_to_share_the_history_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/history.rs`. Start with:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+### Make repos with a history
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. Make a repo with two branches and a tag, by four people. One file, which was deleted later, has an email address in it. Then copy the repo, to try each choice:
+
+```
+export TZ=Asia/Kolkata
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init squash
+cd squash
+echo one > file
+echo 'call real@example.com' > notes
+git add .
+git -c user.name='Real Name' -c user.email=real@example.com commit -m first
+git rm notes
+git -c user.name='Other Name' -c user.email=other@example.com commit -m second
+git -c user.name='Tag Name' -c user.email=tag@example.com tag -a v1 -m 'version 1'
+git switch -c side
+echo side > side
+git add side
+git -c user.name='Side Name' -c user.email=side@example.com commit -m third
+git switch main
+cd ~
+cp -r squash scrub
+cp -r squash publish
+```
+
+### Nothing is published without a choice
+
+As alice:
+
+```
+cd ~/squash
+gittorrent init --all; echo $?
+```
+
+Press Enter, then type `yes`. Each time, it asks again. Then press Ctrl+D. Expected, with another hash:
+
+```
+Reading the history. This takes a while if it is long...
+The history that you are about to share names these authors, committers and taggers:
+  Other Name <other@example.com> (author, committer)
+  Real Name <real@example.com> (author, committer)
+  Side Name <side@example.com> (author, committer)
+  Tag Name <tag@example.com> (tagger)
+warning: these commits and tags contain text that can show who you are:
+  commit 52411249d236 (first):
+    added line notes:1: the email address real@example.com
+Choose how to share this history:
+  squash   One new commit for each branch, with its newest files. Leaves out all older commits, and all tags.
+  scrub    The same commits and tags, but all under your GitTorrent name, without exact times and signatures. Their messages and files stay the same, their hashes don't.
+  publish  Everything as it is, with all of the above. You can't take that back.
+Type squash, scrub or publish: 
+Nothing is shared until you type one of these words.
+Type squash, scrub or publish: yes
+Nothing is shared until you type one of these words.
+Type squash, scrub or publish: 
+error: nothing was shared, because you chose neither squash, scrub nor publish
+1
+```
+
+Check that nothing has happened:
+
+```
+git remote
+gittorrent status
+```
+
+Expected: `git remote` prints nothing, and the status says `This node has no repos yet.`
+
+Without `--all`, only `main` and its tag would be shared. Run `gittorrent init` and press Ctrl+D. Expected: the same list without `Side Name`.
+
+### Squash
+
+As alice, run this and type `squash`:
+
+```
+gittorrent init --all; echo $?
+```
+
+Expected: `branch main` and `branch side` are shared, but no tag. With another ID, the output also contains this line, and ends with `0`:
+
+```
+The original history is not shared, and stays only in this repo. What was refs/heads/main is now refs/gittorrent/original-88d9eddb/heads/main. To list everything that was kept, run: git for-each-ref refs/gittorrent/original-88d9eddb
+```
+
+Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
+
+```
+git clone '<url>' squash
+cd squash
+git log --all --format='%an <%ae>, %cn <%ce>, %ad: %s'
+git rev-list --count origin/main
+git rev-list --count origin/side
+git tag
+ls
+```
+
+Expected: `git log` shows two commits, both `Initial commit` by alice's GitTorrent name, at midnight UTC. Each branch has `1` commit. There are no tags, and the only file on `main` is `file`.
+
+### The original history stays with alice
+
+As alice, use the name that `init` printed after `is now`:
+
+```
+git log --format='%H %an: %s' <name>
+git push origin <name>; echo $?
+git push origin <name>:refs/heads/old; echo $?
+git push --mirror origin; echo $?
+git ls-remote origin
+```
+
+Expected: `git log` shows the commits `second` and `first` with their real names. Every push prints a line that ends with `(this is the original history, which stays on this computer)`, then `1`. `git ls-remote` shows only `HEAD`, `main` and `side`.
+
+As bob, in `squash`, look for the original commit `second`, with the hash that alice's `git log` printed first:
+
+```
+git fetch
+git cat-file -e <hash>; echo $?
+```
+
+Expected: an error, then a number other than `0`.
+
+### Scrub
+
+As alice, run this and type `scrub`:
+
+```
+cd ~/scrub
+git log --all --topo-order --format='%T %s' > ~/before
+gittorrent init --all; echo $?
+git log --branches --tags --topo-order --format='%T %s' | cmp ~/before - && echo unchanged
+```
+
+Expected: both branches and the tag `v1` are shared, and `init` again prints where the original history is. The last line is `unchanged`, so the files and messages of all commits are the same.
+
+As bob:
+
+```
+cd ~
+git clone '<url>' scrub
+cd scrub
+git log --all --format='%an <%ae>, %cn <%ce>, %ad: %s'
+git cat-file tag v1
+```
+
+Expected: the commits `first`, `second` and `third`, and the tag, all by alice's GitTorrent name, at midnight UTC. As alice, `git push` with the new name under `refs/gittorrent/` is refused as before.
+
+A scrub doesn't change files or messages: `git show HEAD~:notes` still prints `call real@example.com`, which is why `init` warned about it.
+
+### Publish as it is
+
+As alice, run this and type `publish`:
+
+```
+cd ~/publish
+git for-each-ref > ~/before
+gittorrent init --all; echo $?
+git for-each-ref | cmp ~/before - && echo unchanged
+git ls-remote origin
+```
+
+Expected: `unchanged`, and nothing about an original history. `git ls-remote` prints the same hashes as `cat ~/before`. For the tag, it also prints the commit that the tag is on, in a line that ends with `^{}`.
+
+As bob, `cd ~; git clone '<url>' publish; git -C publish log --all --format='%H %an'` shows the real names, with the same hashes as `git log --all --format='%H %an'` as alice.
 
 ### Clean up
 

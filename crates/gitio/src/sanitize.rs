@@ -2,7 +2,7 @@
 //! This works on git's own format, because everything else has to stay as it is, byte
 //! for byte, and because `git log` doesn't show every header.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{io, iter};
 
 use crate::count::hash_object;
@@ -115,6 +115,47 @@ pub fn find_details(object: &[u8], author: &Author) -> BTreeSet<Detail> {
         details.insert(Detail::Signature);
     }
     details
+}
+
+/// Adds everyone whom a commit or tag names as its author, committer or tagger to `people`,
+/// with these roles. That includes the tagger of a signed tag that was merged.
+pub fn find_people(object: &[u8], people: &mut BTreeMap<String, BTreeSet<&'static str>>) {
+    let mut rest = object;
+    while let Some((header, after)) = split_header(rest) {
+        rest = after;
+        if let Some(tag) = header.strip_prefix(b"mergetag ") {
+            // Each line of the tag but the first has a space before it.
+            let lines = tag.split_inclusive(|&byte| byte == b'\n');
+            let lines = lines.map(|line| line.strip_prefix(b" ").unwrap_or(line));
+            find_people(&lines.collect::<Vec<_>>().concat(), people);
+        }
+        let Some(role) = role(header) else {
+            continue;
+        };
+        // Without a date that can be read, any of it could be a name.
+        let person = Stamp::read(header).map_or(header, |stamp| stamp.person);
+        let person = String::from_utf8_lossy(person[role.len()..].trim_ascii());
+        let role = std::str::from_utf8(role).unwrap_or_default().trim_end();
+        people.entry(person.into_owned()).or_default().insert(role);
+    }
+}
+
+/// Makes a commit with the same files as another one, but with nothing else of it. It has
+/// no parents. `now` is in seconds since 1970, and only the day is used.
+pub fn squash(commit: &Object, author: &Author, now: u64) -> io::Result<Object> {
+    let tree = split_header(&commit.content).map(|(header, _)| header);
+    let tree = tree.filter(|header| header.starts_with(b"tree ") && !commit.is_tag);
+    let tree = tree.ok_or_else(|| {
+        io::Error::other(format!("the commit {} has an unknown format", commit.hash))
+    })?;
+    let stamp = format!("{author} {} +0000", now - now % DAY);
+    let rest = format!("author {stamp}\ncommitter {stamp}\n\nInitial commit\n");
+    let content = [tree, rest.as_bytes()].concat();
+    Ok(Object {
+        hash: hash_object(false, &content, commit.hash.len() == 64),
+        is_tag: false,
+        content,
+    })
 }
 
 /// A commit or tag that was cleaned.
@@ -495,6 +536,101 @@ mod tests {
         let clean = format!("{ALICE} 0 +0000");
         let message = "\nsubject\n\nauthor d <d@x> 1700000000 +0100\ngpgsig no\nmergetag no\n";
         assert_eq!(find(&commit(&clean, &clean, message)), []);
+    }
+
+    /// Whom a commit or tag names, each with the roles.
+    fn people(object: &[u8]) -> Vec<(String, Vec<&'static str>)> {
+        let mut people = BTreeMap::new();
+        find_people(object, &mut people);
+        let people = people.into_iter();
+        people
+            .map(|(person, roles)| (person, roles.into_iter().collect()))
+            .collect()
+    }
+
+    fn named(name: &str, roles: &[&'static str]) -> (String, Vec<&'static str>) {
+        (name.to_owned(), roles.to_vec())
+    }
+
+    #[test]
+    fn lists_everyone_whom_a_header_names() {
+        let two = commit(
+            "a <a@x> 0 +0000",
+            "b <b@x> 5 +0530",
+            "\nauthor c <c@x> 0 +0000\n",
+        );
+        let expected = [
+            named("a <a@x>", &["author"]),
+            named("b <b@x>", &["committer"]),
+        ];
+        assert_eq!(people(two.as_bytes()), expected);
+        let same = commit("a <a@x> 0 +0000", "a <a@x> 5 +0530", "\n");
+        assert_eq!(
+            people(same.as_bytes()),
+            [named("a <a@x>", &["author", "committer"])]
+        );
+        let by = tag("t <t@x> 0 +0000", "tagger no <no@x> 0 +0000\n");
+        assert_eq!(people(by.as_bytes()), [named("t <t@x>", &["tagger"])]);
+        assert_eq!(people(b"object 1\ntype commit\ntag v1\n\nmessage\n"), []);
+
+        // Nobody is left out because of a date or name that git can't read.
+        for (stamp, shown) in [
+            ("a <a@x>", "a <a@x>"),
+            ("a <a@x> today", "a <a@x> today"),
+            ("no email", "no email"),
+            ("<> 0 +0000", "<>"),
+        ] {
+            let bad = commit(stamp, stamp, "\n");
+            assert_eq!(
+                people(bad.as_bytes()),
+                [named(shown, &["author", "committer"])]
+            );
+        }
+        let latin = b"tree 1\nauthor \xe9 <a@x> 0 +0000\n\n";
+        assert_eq!(people(latin), [named("\u{fffd} <a@x>", &["author"])]);
+    }
+
+    #[test]
+    fn lists_the_tagger_of_a_tag_that_was_merged() {
+        // `git log` doesn't show this one.
+        let merged = "mergetag object 4\n type commit\n tag v1\n tagger t <t@x> 1700000000 +0100\n \n \
+            tagger no <no@x> 0 +0000\n -----BEGIN PGP SIGNATURE-----\n\nMerged\n";
+        let merge = commit("a <a@x> 0 +0000", "a <a@x> 0 +0000", merged);
+        let expected = [
+            named("a <a@x>", &["author", "committer"]),
+            named("t <t@x>", &["tagger"]),
+        ];
+        assert_eq!(people(merge.as_bytes()), expected);
+    }
+
+    #[test]
+    fn a_squashed_commit_keeps_only_the_files() {
+        let old = commit(
+            "Real <real@x> 5 +0530",
+            "Real <real@x> 5 +0530",
+            "gpgsig a\n b\n\nsecret\n",
+        );
+        for (length, is_sha256) in [(40, false), (64, true)] {
+            let hash = "1".repeat(length);
+            let is_tag = false;
+            let content = old.clone().into_bytes();
+            let old = Object {
+                hash,
+                is_tag,
+                content,
+            };
+            let new = squash(&old, &alice(), 1_700_000_000).unwrap();
+            let expected = format!(
+                "tree 1\nauthor {ALICE} 1699920000 +0000\ncommitter {ALICE} 1699920000 +0000\n\nInitial commit\n"
+            );
+            assert_eq!(new.content, expected.as_bytes());
+            assert_eq!(new.hash, hash_object(false, expected.as_bytes(), is_sha256));
+            assert_eq!(new.hash.len(), length);
+            assert_eq!(find(&expected), []);
+        }
+        for bad in ["", "\n", "parent 1\n\n", "object 1\ntype commit\n\n"] {
+            assert!(squash(&object("1", bad), &alice(), 0).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

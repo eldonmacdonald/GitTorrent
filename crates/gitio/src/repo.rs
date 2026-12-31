@@ -70,6 +70,14 @@ impl Repo {
         Ok(true)
     }
 
+    /// Undoes `add_remote`.
+    pub fn remove_new_remote(&self, name: &str) -> io::Result<()> {
+        let section = format!("remote.{name}");
+        let args = ["config", "--local", "--remove-section", &section];
+        succeeded(self.run(&args, "")?)?;
+        Ok(())
+    }
+
     /// Lists the current branch and the tags in its history, or every local
     /// branch and tag. Fails if any of their history is missing.
     pub fn snapshot(&self, all: bool) -> io::Result<Snapshot> {
@@ -232,10 +240,8 @@ impl Repo {
         Ok(folders.any(|folder| folder.exists()))
     }
 
-    /// Saves these commits and tags, then moves branches and tags. Each move has a full
-    /// name, the new hash and the old one. If anything else has changed one of them
-    /// since, none is moved. The index and the files aren't touched.
-    pub fn replace(&self, new: &[&Object], moves: &[(&str, &str, &str)]) -> io::Result<()> {
+    /// Saves these commits and tags, without any name for them yet.
+    pub fn save(&self, new: &[&Object]) -> io::Result<()> {
         // One process for each of them would take minutes in a repo with a long history.
         let folder = tempfile::tempdir()?;
         for (kind, is_tag) in [("commit", false), ("tag", true)] {
@@ -255,12 +261,18 @@ impl Repo {
                 return Err(io::Error::other("git saved something else than expected"));
             }
         }
+        Ok(())
+    }
 
+    /// Moves branches, tags and other names, and notes the `reason`. Each move has a full
+    /// name, the new hash and the old one. A hash of only zeros means that the name doesn't
+    /// exist then. If anything else has changed one of them since, none is moved. The index
+    /// and the files aren't touched.
+    pub fn move_refs(&self, moves: &[(&str, &str, &str)], reason: &str) -> io::Result<()> {
         let mut updates = String::new();
         for (name, new, old) in moves {
             updates += &format!("update {name}\0{new}\0{old}\0");
         }
-        let reason = "gittorrent: scrub";
         let update = ["update-ref", "-m", reason, "--no-deref", "-z", "--stdin"];
         succeeded(self.run(&update, &updates)?)?;
         Ok(())
@@ -792,7 +804,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn replacing_moves_all_branches_and_tags_or_none() {
+    fn all_branches_and_tags_move_or_none() {
         let dir = repo_with_history();
         let dir = dir.path();
         let repo = Repo::open(dir).unwrap();
@@ -812,14 +824,15 @@ pub(crate) mod tests {
             ("refs/heads/side", new_side, side),
             ("refs/tags/new", new_tag, side),
         ];
-        assert_fails(repo.replace(&new, &moves), "git says: ");
+        repo.save(&new).unwrap();
+        assert_fails(repo.move_refs(&moves, "why"), "git says: ");
         assert_eq!(repo.local_refs().unwrap(), refs);
 
         let moves: [(&str, &str, &str); 2] = [
             ("refs/heads/side", new_side, side),
             ("refs/tags/new", new_tag, tag),
         ];
-        repo.replace(&new, &moves).unwrap();
+        repo.move_refs(&moves, "why").unwrap();
         let mut expected = refs.clone();
         expected.insert("refs/heads/side".to_owned(), new_side.clone());
         expected.insert("refs/tags/new".to_owned(), new_tag.clone());
@@ -827,11 +840,13 @@ pub(crate) mod tests {
         assert_eq!(git(dir, &["log", "-1", "--format=%s"]), "three changed");
         assert_eq!(git(dir, &["status", "--porcelain"]), status);
         assert_eq!(git(dir, &["rev-parse", "side@{1}"]), *side);
+        let reason = git(dir, &["reflog", "-1", "--format=%gs", "side"]);
+        assert_eq!(reason, "why");
         git(dir, &["fsck", "--strict"]);
     }
 
     #[test]
-    fn replacing_works_without_a_branch() {
+    fn moving_works_without_a_branch() {
         let dir = repo_with_history();
         let dir = dir.path();
         git(dir, &["switch", "--detach", "side"]);
@@ -839,9 +854,44 @@ pub(crate) mod tests {
         let old = git(dir, &["rev-parse", "side"]);
         let objects = changed(dir);
         let new = &objects[0];
-        repo.replace(&[new], &[("HEAD", &new.hash, &old)]).unwrap();
+        repo.save(&[new]).unwrap();
+        repo.move_refs(&[("HEAD", &new.hash, &old)], "why").unwrap();
         assert_eq!(git(dir, &["rev-parse", "HEAD"]), new.hash);
         assert_eq!(git(dir, &["rev-parse", "side"]), old);
+    }
+
+    #[test]
+    fn moving_can_create_and_delete_names_but_never_replaces_one() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        let repo = Repo::open(dir).unwrap();
+        let refs = repo.local_refs().unwrap();
+        let tag = &refs["refs/tags/new"];
+        let nothing = "0".repeat(40);
+        let moves: [(&str, &str, &str); 2] = [
+            ("refs/x/new", tag, &nothing),
+            ("refs/tags/new", &nothing, tag),
+        ];
+        git(dir, &["update-ref", "refs/x/new", "main"]);
+        assert_fails(repo.move_refs(&moves, "why"), "git says: ");
+        assert_eq!(repo.local_refs().unwrap(), refs);
+
+        git(dir, &["update-ref", "-d", "refs/x/new"]);
+        repo.move_refs(&moves, "why").unwrap();
+        assert_eq!(git(dir, &["rev-parse", "refs/x/new"]), *tag);
+        assert!(!repo.local_refs().unwrap().contains_key("refs/tags/new"));
+    }
+
+    #[test]
+    fn a_new_remote_can_be_removed_again() {
+        let dir = empty_repo();
+        let repo = Repo::open(dir.path()).unwrap();
+        git(dir.path(), &["remote", "add", "other", "https://a.example"]);
+        let config = || std::fs::read_to_string(dir.path().join(".git/config")).unwrap();
+        let before = config();
+        assert!(repo.add_remote("origin", "https://b.example").unwrap());
+        repo.remove_new_remote("origin").unwrap();
+        assert_eq!(config(), before);
     }
 
     #[test]
@@ -853,6 +903,6 @@ pub(crate) mod tests {
             is_tag: false,
             content: b"no commit".to_vec(),
         };
-        assert_fails(repo.replace(&[&bad], &[]), "git says: ");
+        assert_fails(repo.save(&[&bad]), "git says: ");
     }
 }

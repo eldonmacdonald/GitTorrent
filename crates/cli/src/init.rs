@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Seek};
 use std::path::Path;
 
-use gittorrent::{commits, links, local, passphrase, seed};
+use gittorrent::{commits, history, links, local, passphrase, seed};
 use gittorrent_core::chunks::Manifest;
 use gittorrent_core::files::describe;
 use gittorrent_core::records::{Genesis, State};
@@ -21,13 +21,21 @@ pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
         print_shared(&state, &url);
         state
     } else {
-        let (state, url, remote) = share(data_dir, &repo, &store, all)?;
+        let Shared {
+            state,
+            url,
+            remote,
+            note,
+        } = share(data_dir, &repo, &store, all)?;
         println!("Shared this repo:");
         print_shared(&state, &url);
         if remote != "origin" {
             println!("This repo already has a remote named 'origin', which wasn't changed.");
         }
         println!("Added the URL as the remote '{remote}'.");
+        if let Some(note) = note {
+            println!("{note}");
+        }
         // If this fails, such as on another drive, it only takes up more space.
         if let Ok(true) = seed::share_new_pack(data_dir, &repo, state.repo, state.packs[0]) {
             println!(
@@ -49,16 +57,22 @@ pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Shares a repo for the first time, or changes nothing. Returns what it shares,
-/// its URL, and the name of the remote with that URL.
-fn share(
-    data_dir: &Path,
-    repo: &Repo,
-    store: &Store,
-    all: bool,
-) -> Result<(State, RepoUrl, &'static str), Box<dyn Error>> {
+/// A repo that was shared for the first time.
+struct Shared {
+    state: State,
+    url: RepoUrl,
+    /// The name of the remote with that URL.
+    remote: &'static str,
+    /// What became of the original history, if that isn't what is shared.
+    note: Option<String>,
+}
+
+/// Shares a repo for the first time in the way that the user chooses, or changes nothing.
+fn share(data_dir: &Path, repo: &Repo, store: &Store, all: bool) -> Result<Shared, Box<dyn Error>> {
     let identity = crate::load_identity(data_dir)?;
     let snapshot = repo.snapshot(all)?;
+    let history::Prepared { snapshot, original } =
+        history::prepare(repo, identity.profile(), snapshot)?;
     // Preparing a large repo takes a while, so this comes first.
     passphrase::ensure_unlocked(data_dir)?;
     if io::stderr().is_terminal() {
@@ -95,12 +109,26 @@ fn share(
             return Err(error);
         }
     };
-    match add_remote(repo, &url) {
-        Ok(remote) => Ok((state, url, remote)),
+    let remote = match add_remote(repo, &url) {
+        Ok(remote) => remote,
         Err(error) => {
             // Without a remote, the user couldn't tell that the repo is shared.
             local::remove(data_dir, state.repo)?;
-            Err(error)
+            return Err(error);
+        }
+    };
+    // This comes last, so that nothing else can fail after the branches have moved.
+    match original.set_aside(repo, state.repo) {
+        Ok(note) => Ok(Shared {
+            state,
+            url,
+            remote,
+            note,
+        }),
+        Err(error) => {
+            local::remove(data_dir, state.repo)?;
+            repo.remove_new_remote(remote)?;
+            Err(format!("nothing was shared, because this repo's branches and tags couldn't be changed: {error}").into())
         }
     }
 }

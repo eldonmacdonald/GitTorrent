@@ -86,12 +86,13 @@ fn init_asks_for_the_passphrase_and_shares_nothing_without_it() {
     let repo = node.repo("repo");
     node.assert_refuses(&repo, LOCKED);
     let init = "gittorrent init";
-    let (ok, shown) = node.in_terminal(&repo, init, &[(PROMPT, "wrong")]);
+    let choice = ("Type squash, scrub or publish: ", "publish");
+    let (ok, shown) = node.in_terminal(&repo, init, &[choice, (PROMPT, "wrong")]);
     assert!(!ok);
     assert!(shown.contains("error: the passphrase is wrong"), "{shown}");
     assert_eq!(node.stored_repos(), 0);
 
-    let (ok, shown) = node.in_terminal(&repo, init, &[(PROMPT, PASSPHRASE)]);
+    let (ok, shown) = node.in_terminal(&repo, init, &[choice, (PROMPT, PASSPHRASE)]);
     assert!(ok, "{shown}");
     assert_eq!(node.stored_repos(), 1);
     // Printing the URL again needs no key.

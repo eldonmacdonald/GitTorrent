@@ -56,6 +56,10 @@ name = "fetch"
 required-features = ["test-transport"]
 
 [[test]]
+name = "history"
+required-features = ["test-transport"]
+
+[[test]]
 name = "init"
 required-features = ["test-transport"]
 

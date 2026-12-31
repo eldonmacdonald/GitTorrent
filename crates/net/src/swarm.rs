@@ -1316,6 +1316,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_peer_that_is_too_slow_is_noticed_only_without_a_faster_one() {
+        let network = network();
+        let repo = new_repo();
+        let id = repo.state.repo;
+        let good = node(network.path(), "good").host(id).unwrap();
+        let bad = node(network.path(), "bad").host(id).unwrap();
+        let peers = [good.address, bad.address];
+        serve(good, id, Naming::new(&repo, &[]));
+        let source = Naming::new(&repo, &["192.0.2.1:9418"]);
+        tokio::spawn(async move {
+            // The others get only `slow` after the first answer.
+            sleep(2 * WAITS.slow).await;
+            serve(bad, id, source);
+        });
+        // Nothing is lost by that, because the good one has everything.
+        let problems = watch(network.path(), id, &peers).await.problems;
+        assert_eq!(problems, []);
+        let problems = watch(network.path(), id, &peers[1..]).await.problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].peer, Some(peers[1]));
+    }
+
+    #[tokio::test]
     async fn a_node_can_announce_itself_when_it_looks_for_peers() {
         let network = network();
         let repo = new_repo();

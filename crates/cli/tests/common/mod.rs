@@ -2,7 +2,7 @@
 #![allow(dead_code, reason = "each test program uses only some of this")]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::Arc;
@@ -208,9 +208,20 @@ impl Node {
         dir
     }
 
-    /// Returns whether it succeeded, then what it printed to stdout and stderr.
+    /// Shares a repo with its history as it is. Returns whether it succeeded, then what it
+    /// printed to stdout and stderr.
     pub fn init(&self, dir: &Path, args: &[&str]) -> (bool, String, String) {
-        run(self.command(GITTORRENT, dir).arg("init").args(args))
+        self.init_with(dir, args, "publish\n")
+    }
+
+    /// Does the same with these answers to how to share the history.
+    pub fn init_with(&self, dir: &Path, args: &[&str], answers: &str) -> (bool, String, String) {
+        let (input, mut answer) = io::pipe().unwrap();
+        answer.write_all(answers.as_bytes()).unwrap();
+        // Otherwise it would wait for more.
+        drop(answer);
+        let mut command = self.command(GITTORRENT, dir);
+        run(command.arg("init").args(args).stdin(input))
     }
 
     /// Runs `gittorrent status`, which must succeed.
