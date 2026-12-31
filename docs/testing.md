@@ -89,6 +89,8 @@ caught      a hostname lookup
 caught      the test transport in a release build
 caught      a test-only feature in a release build
 caught      the test peer in a release build
+caught      a direct connection in the DHT experiment
+caught      the DHT experiment in a release build
 caught      shortened waiting times in a release build
 Every planted mistake was caught.
 0
@@ -3437,3 +3439,232 @@ Close the terminals, then:
 scripts/dev-net.sh stop
 rm -r /tmp/gittorrent-dev-net
 ```
+
+## US-40: Control the background process
+
+These steps use the nodes from US-43, and at the end also your own computer. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. All of this except the restart of the computer is also tested automatically. Without Tor: `cargo test -p gittorrent --all-features --test daemon`. With the test nodes and Tor: `cargo test --test dev_net stop`.
+
+### Stop the daemon
+
+As alice, share two repos, then stop the daemon:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init one
+cd one
+git commit --allow-empty -m first
+gittorrent init
+git init ~/two
+cd ~/two
+git commit --allow-empty -m second
+gittorrent init
+gittorrent status
+gittorrent daemon stop
+gittorrent status
+pgrep gittorrent; echo $?
+```
+
+Expected: the first `status` starts with `Daemon: running` and lists both repos. `daemon stop` prints:
+
+```
+Stopped the daemon. Nobody can get your repos from this node now.
+Commands that need it start it, such as: git fetch
+```
+
+The second `status` lists the same repos with the same URLs, and starts with the line below. `pgrep` prints nothing but the `1` from `echo`, so `status` didn't start the daemon.
+
+```
+Daemon: not running. Commands that need it start it, such as: git fetch
+```
+
+Run `gittorrent daemon stop` again. Expected: its first line is now `The daemon isn't running.`
+
+As carol, with the URL of `one`:
+
+```
+git clone '<url of one>' failed; echo $?
+```
+
+Expected: within 3 minutes, `error: couldn't reach anyone who shares this repo.` and `128`.
+
+### A command that needs it starts it
+
+As alice:
+
+```
+cd ~/two
+git fetch
+gittorrent status
+```
+
+Expected: `status` starts with `Daemon: running` and lists both repos with the same URLs as before. As carol, clone `one` again:
+
+```
+git clone '<url of one>' copy; echo $?
+```
+
+Expected: it works and prints `0`.
+
+### The test nodes and your own daemon are separate
+
+In a normal terminal where the setup at the top was done, start a daemon of your own by listing alice's repo:
+
+```
+git ls-remote '<url of one>'
+gittorrent status
+scripts/dev-net.sh stop
+gittorrent status
+pgrep gittorrent
+```
+
+Expected: both `status` commands start with `Daemon: running`. Stopping the test nodes closes alice's and carol's terminals. `pgrep` prints one number, which is your own daemon. Then:
+
+```
+gittorrent daemon stop
+pgrep gittorrent; echo $?
+```
+
+Expected: `pgrep` prints nothing but the `1` from `echo`. If it prints a number, a node with another data folder is running, such as one from US-02.
+
+### Start it at login
+
+This needs a computer that uses systemd, as Ubuntu does. It adds a file to your own `~/.config/systemd/user`, which the last step deletes. By default, the daemon doesn't start at login. To check that, restart the computer and log in. Then, in a terminal:
+
+```
+pgrep gittorrent; echo $?
+```
+
+Expected: only `1`. Now turn it on. From the project folder:
+
+```
+export PATH="$PWD/target/release:$PATH"
+gittorrent daemon autostart on
+pgrep gittorrent; echo $?
+```
+
+Expected: the daemon doesn't start yet, so `pgrep` still prints nothing.
+
+```
+From your next login on, the daemon starts whenever you log in.
+If you move the program gittorrent, run this command again.
+1
+```
+
+Restart the computer and log in. *(Logging out isn't enough, because some systems keep background programs running.)* Before any other `git` or `gittorrent` command, run this from the project folder:
+
+```
+pgrep gittorrent
+export PATH="$PWD/target/release:$PATH"
+gittorrent status
+gittorrent daemon stop
+```
+
+Expected: `pgrep` prints a number, and `status` starts with `Daemon: running`. `daemon stop` also says:
+
+```
+It also starts when you next log in. To change that, run: gittorrent daemon autostart off
+```
+
+Turn it off:
+
+```
+gittorrent daemon autostart off
+```
+
+Expected:
+
+```
+The daemon doesn't start when you log in.
+If it is running now, it keeps running. To stop it, run: gittorrent daemon stop
+```
+
+Restart the computer once more and log in. Expected: `pgrep gittorrent; echo $?` prints only `1`.
+
+### Clean up
+
+If you haven't restarted the computer, which empties `/tmp`:
+
+```
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-45: Try the DHT early
+
+These steps need no test nodes and no identity. They leave your own GitTorrent data alone. All of this except real Tor is also tested automatically: `cargo test --all-features --manifest-path experiments/dht/Cargo.toml --target-dir target`.
+
+### Try it with a few nodes
+
+```
+scripts/dht-experiment.sh --nodes 8 --lookups 8; echo $?
+```
+
+Expected: after a few minutes, the same kind of output as below, with smaller numbers, then `0`. With so few lookups, a single slow one can miss the goal.
+
+### Measure lookups over real Tor
+
+```
+scripts/dht-experiment.sh; echo $?
+```
+
+Expected: 10 to 30 minutes later, output like this. The numbers differ each time.
+
+```
+Started 30 nodes. Waiting until all can be reached...
+All can be reached after 44 s
+All joined the DHT. Each remembers 3 to 11 of the 29 others
+Announced 30 repos, each to the 4 nodes that are closest to it
+Lookup 4: found in 7.6 s, steps: 2, nodes that answered: 4, that failed: 0
+Lookup 2: found in 9.3 s, steps: 2, nodes that answered: 4, that failed: 0
+...
+Lookup 50: found in 30.2 s, steps: 2, nodes that answered: 14, that failed: 0
+Stopped 10 of the 30 nodes
+Lookup 53: found in 7.2 s, steps: 2, nodes that answered: 3, that failed: 0
+...
+Lookup 100: found in 26.1 s, steps: 2, nodes that answered: 6, that failed: 0
+
+                           Before stop  After stop         All
+Lookups                             50          50         100
+Succeeded                           50          50         100
+Succeeded within 1 minute           50          50         100
+Typical time                    10.9 s      11.8 s      11.4 s
+9 of 10 took at most            22.1 s      24.2 s      23.5 s
+Slowest time                    37.3 s      33.4 s      37.3 s
+Took 2 steps                        42          47          89
+Took 3 steps                         7           3          10
+Took 4 steps                         1           0           1
+Typical answer of a node         5.1 s       5.6 s       5.3 s
+Nodes that didn't answer             3           7          10
+
+Goal: at least 90 of 100 lookups succeed within 1 minute. It was met, with 100 of 100.
+0
+```
+
+Check that:
+
+- 30 nodes were started, and 10 of them stopped halfway.
+- Each node remembers only some of the 29 others.
+- There are 100 lines that start with `Lookup`, 50 on each side of the line `Stopped 10 of the 30 nodes`. They say how long each lookup took, and how many steps.
+- The table shows how many lookups succeeded, how many steps they took, and the typical and slowest times.
+- The last line but one says whether the goal was met. The `0` only means that the experiment could be carried out, because missing the goal is a result too.
+
+### Without Tor
+
+Disconnect the computer from the internet, then run `scripts/dht-experiment.sh; echo $?` again. Expected: after 3 minutes, this error and `1`. If the program was never built before, it has to be built while the computer is still connected.
+
+```
+error: can't connect to the Tor network. Check the internet connection, and whether something blocks Tor
+```
+
+### The results are recorded
+
+Open [dht-experiment.md](dht-experiment.md). Expected: it has the results of a full run, says whether they meet the goal of at least 90 of 100 lookups within 1 minute, and what the design of the DHT takes from them. PLAN.md says the same under "Finding peers".
+
+### No release contains it
+
+`scripts/check.sh --self-test` from US-42 adds the experiment to a release build of a temporary copy of the project. Expected: it prints `caught      the DHT experiment in a release build`.

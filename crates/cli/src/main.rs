@@ -9,9 +9,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gittorrent::sync::Times;
-use gittorrent::{commits, daemon, data_dir, local, passphrase};
+use gittorrent::{autostart, commits, daemon, data_dir, local, passphrase, stop};
 use gittorrent_core::config::Config;
 use gittorrent_core::identity::{Identity, LockedIdentity, Nickname, Profile};
 
@@ -51,7 +51,7 @@ enum Command {
         value: Option<String>,
     },
     /// Control the background process that shares your repos
-    #[command(subcommand, hide = true)]
+    #[command(subcommand)]
     Daemon(DaemonCommand),
     /// Git runs this after it makes a commit
     #[command(hide = true)]
@@ -76,8 +76,18 @@ enum IdentityCommand {
 enum DaemonCommand {
     /// Run the daemon in this terminal. Other commands start it by themselves
     Run,
+    /// Stop the daemon until a command next needs it
+    Stop,
+    /// Choose whether the daemon starts when you log in. By default, it doesn't
+    Autostart { switch: Switch },
     /// Show how often the daemon syncs each repo
     Times,
+}
+
+#[derive(Clone, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -104,6 +114,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Unseed { repo_id } => unseed::unseed(&data_dir, &repo_id),
         Command::Config { setting, value } => configure(&data_dir, setting.zip(value)),
         Command::Daemon(DaemonCommand::Run) => daemon::run(&data_dir),
+        Command::Daemon(DaemonCommand::Stop) => stop_daemon(&data_dir),
+        Command::Daemon(DaemonCommand::Autostart { switch }) => set_autostart(&data_dir, &switch),
         Command::Daemon(DaemonCommand::Times) => {
             println!("{}", Times::current());
             Ok(())
@@ -153,6 +165,39 @@ fn unlock_identity(data_dir: &Path) -> Result<(), Box<dyn Error>> {
     local::unlock(data_dir, passphrase::read("Passphrase: ")?)?;
     let minutes = Config::load(data_dir)?.unlock_minutes;
     println!("Unlocked your key for {minutes} min, or until the daemon stops.");
+    Ok(())
+}
+
+fn stop_daemon(data_dir: &Path) -> Result<(), Box<dyn Error>> {
+    if stop::stop(data_dir)? {
+        println!("Stopped the daemon. Nobody can get your repos from this node now.");
+    } else {
+        println!("The daemon isn't running.");
+    }
+    println!("Commands that need it start it, such as: git fetch");
+    if autostart::is_on(data_dir)? {
+        println!(
+            "It also starts when you next log in. To change that, run: gittorrent daemon autostart off"
+        );
+    }
+    Ok(())
+}
+
+fn set_autostart(data_dir: &Path, switch: &Switch) -> Result<(), Box<dyn Error>> {
+    match switch {
+        Switch::On => {
+            autostart::turn_on(data_dir)?;
+            println!("From your next login on, the daemon starts whenever you log in.");
+            println!("If you move the program gittorrent, run this command again.");
+        }
+        Switch::Off => {
+            autostart::turn_off(data_dir)?;
+            println!("The daemon doesn't start when you log in.");
+            println!(
+                "If it is running now, it keeps running. To stop it, run: gittorrent daemon stop"
+            );
+        }
+    }
     Ok(())
 }
 

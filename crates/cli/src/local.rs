@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync::{Doubt, Syncs};
 
-const START_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -104,6 +104,9 @@ pub(crate) fn encode(answer: &Result<Answer, String>) -> io::Result<Vec<u8>> {
     let length = u32::try_from(content.len()).map_err(io::Error::other)?;
     Ok([&length.to_be_bytes()[..], &content].concat())
 }
+
+/// What the daemon prints when it is told to stop.
+pub(crate) const STOPPED: &str = "The daemon was stopped.";
 
 /// The files with which the daemon and the commands find each other.
 pub(crate) struct Files {
@@ -308,14 +311,14 @@ impl Answers {
 }
 
 /// Whether connecting failed because no daemon is running.
-fn is_stopped(error: &io::Error) -> bool {
+pub(crate) fn is_stopped(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::NotFound | ErrorKind::ConnectionRefused
     )
 }
 
-fn describe_socket(error: io::Error, files: &Files) -> io::Error {
+pub(crate) fn describe_socket(error: io::Error, files: &Files) -> io::Error {
     describe(error, "can't connect to the daemon through", &files.socket)
 }
 
@@ -347,6 +350,11 @@ fn connect(files: &Files) -> Result<UnixStream, Box<dyn Error>> {
     }
 }
 
+/// The program that runs the daemon. Both programs are in the same folder.
+pub(crate) fn program() -> io::Result<PathBuf> {
+    Ok(env::current_exe()?.with_file_name("gittorrent"))
+}
+
 /// Starts a daemon that keeps running after this command and its terminal.
 fn start(files: &Files) -> io::Result<Child> {
     let open_log = || {
@@ -357,8 +365,7 @@ fn start(files: &Files) -> io::Result<Child> {
         Ok((log.try_clone()?, log))
     };
     let (stdout, stderr) = open_log().map_err(|e| describe(e, "can't write", &files.log))?;
-    // Both programs are in the same folder.
-    let program = env::current_exe()?.with_file_name("gittorrent");
+    let program = program()?;
     Command::new(&program)
         .args(["daemon", "run"])
         .current_dir("/")
@@ -380,6 +387,9 @@ fn explain(log: &str, path: &Path) -> String {
     // Arti ends the program when the Tor network stops supporting its version.
     if log.contains("unsupported software version") {
         return "this version of GitTorrent is too old for the Tor network. Update GitTorrent, then try again".to_owned();
+    }
+    if log.lines().any(|line| line == STOPPED) {
+        return "the daemon was stopped before this was finished. To start it again, run the same command again".to_owned();
     }
     match log
         .lines()
@@ -405,6 +415,10 @@ mod tests {
             ("", "/node/daemon/log"),
             ("thread 'main' panicked\n", "/node/daemon/log"),
             ("note\nerror: can't write /x\n", "can't write /x"),
+            (
+                "error: an older one\nThe daemon was stopped.\n",
+                "run the same command again",
+            ),
             // What Arti 0.49 prints.
             (
                 "Shutting down because of unsupported software version.\nError was:\n…\n",

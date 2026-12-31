@@ -7,6 +7,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use gittorrent_net::tor::Tor;
 use gittorrent_net::transport::{Host, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
@@ -44,8 +46,8 @@ const MAX_WAITING_PIECES: usize = 4;
 /// Tests shorten the time that the key stays unlocked.
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// Runs the daemon until something stops the process. If one is already running
-/// for this data folder, it says so and returns.
+/// Runs the daemon until it is told to stop, which ends the process. If one is
+/// already running for this data folder, it says so and returns.
 pub fn run(data_dir: &Path) -> Result<(), Box<dyn Error>> {
     let files = Files::new(data_dir);
     create_private_dir(&files.dir).map_err(|e| describe(e, "can't create", &files.dir))?;
@@ -54,16 +56,30 @@ pub fn run(data_dir: &Path) -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     tokio::runtime::Runtime::new()?.block_on(async {
-        #[cfg(feature = "test-transport")]
-        if let Some((network, waits)) = crate::test_network::from_env(data_dir) {
-            let minute = crate::test_network::minute().unwrap_or(MINUTE);
-            let times = crate::test_network::times();
-            return Ok(serve(data_dir, &files, network, waits, times, minute).await?);
+        let mut stop = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = connect_and_serve(data_dir, &files) => result,
+            _ = stop.recv() => {
+                // A command that still waits for an answer finds this in the log.
+                eprintln!("{}", local::STOPPED);
+                // Everything on the disk can cope with a crash, so nothing has to be
+                // finished first. Returning would wait for work in the background.
+                process::exit(0)
+            }
         }
-        let tor = Tor::new(&data_dir.join("tor")).await?;
-        let (waits, times) = (Waits::default(), Times::current());
-        Ok(serve(data_dir, &files, tor, waits, times, MINUTE).await?)
     })
+}
+
+async fn connect_and_serve(data_dir: &Path, files: &Files) -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "test-transport")]
+    if let Some((network, waits)) = crate::test_network::from_env(data_dir) {
+        let minute = crate::test_network::minute().unwrap_or(MINUTE);
+        let times = crate::test_network::times();
+        return Ok(serve(data_dir, files, network, waits, times, minute).await?);
+    }
+    let tor = Tor::new(&data_dir.join("tor")).await?;
+    let (waits, times) = (Waits::default(), Times::current());
+    Ok(serve(data_dir, files, tor, waits, times, MINUTE).await?)
 }
 
 /// Writes this process's ID to the file and locks it, or returns `None` if

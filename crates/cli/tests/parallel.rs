@@ -111,3 +111,19 @@ fn a_clone_fails_cleanly_when_all_peers_stop_partway() {
     assert!(!setup.reader.home.path().join("copy").exists());
     assert_eq!(setup.reader.stored_repos(), 0);
 }
+
+#[test]
+fn a_clone_fails_cleanly_when_its_own_daemon_is_stopped_partway() {
+    let setup = Setup::new();
+    let mut clone = setup.clone();
+    clone.wait_until_partway();
+    let (ok, _, error) = setup.reader.gittorrent(&["daemon", "stop"], "");
+    assert!(ok, "{error}");
+    let (ok, _, shown) = clone.finish();
+    assert!(!ok, "{shown}");
+    let error = "\nerror: the daemon was stopped before this was finished.";
+    assert!(shown.contains(error), "{shown}");
+    assert!(!setup.reader.home.path().join("copy").exists());
+    assert_eq!(setup.reader.stored_repos(), 0);
+    assert!(setup.reader.daemons().is_empty());
+}

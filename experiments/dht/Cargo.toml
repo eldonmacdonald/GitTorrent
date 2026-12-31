@@ -1,0 +1,32 @@
+# A throwaway experiment, outside the project's workspace so that no release can
+# contain it. Run it with scripts/dht-experiment.sh.
+[workspace]
+
+[package]
+name = "dht-experiment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# For tests only, which run nodes that connect without Tor.
+test-transport = ["gittorrent-net/test-transport"]
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+gittorrent-core = { path = "../../crates/core" }
+gittorrent-net = { path = "../../crates/net" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[[test]]
+name = "experiment"
+required-features = ["test-transport"]

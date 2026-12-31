@@ -1,5 +1,6 @@
 //! What the programs `gittorrent` and `git-remote-gittorrent` have in common.
 
+pub mod autostart;
 pub mod commits;
 pub mod daemon;
 #[cfg(feature = "test-fast")]
@@ -10,6 +11,7 @@ pub mod passphrase;
 pub mod progress;
 pub mod push;
 pub mod seed;
+pub mod stop;
 pub mod sync;
 #[cfg(feature = "test-transport")]
 mod test_network;
@@ -33,7 +35,7 @@ fn choose_data_dir(
         Some(dir) => ("GITTORRENT_HOME", PathBuf::from(dir)),
         None => {
             let home = home.ok_or("HOME is not set. Set GITTORRENT_HOME to a folder to use")?;
-            ("HOME", Path::new(&home).join(".local/share/gittorrent"))
+            ("HOME", default_data_dir(Path::new(&home)))
         }
     };
     // A relative path would mean a different node in every folder.
@@ -41,6 +43,10 @@ fn choose_data_dir(
         return Err(format!("{name} must be a full path, starting with /"));
     }
     Ok(dir)
+}
+
+fn default_data_dir(home: &Path) -> PathBuf {
+    home.join(".local/share/gittorrent")
 }
 
 #[cfg(test)]

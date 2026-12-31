@@ -11,25 +11,33 @@
 #   - it is behind a Cargo feature whose name starts with "test-".
 set -uo pipefail
 
+# The DHT experiment isn't in the workspace, so it is checked separately.
+experiment=(--manifest-path experiments/dht/Cargo.toml --locked)
+
 # --- The checks. Each runs in the project folder and fails if it finds a problem.
 
 check_tests() {
-    cargo test --workspace --all-features --no-fail-fast
+    local status=0
+    cargo test "${experiment[@]}" --all-features --no-fail-fast || status=1
+    cargo test --workspace --all-features --no-fail-fast || status=1
+    return "$status"
 }
 
 check_lint() {
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings &&
+        cargo clippy "${experiment[@]}" --all-targets --all-features -- -D warnings
 }
 
 # clippy.toml lists what is banned. --force-warn reports it even inside #[allow],
 # but only as a warning, so this looks for the warnings. The first run sees the
-# code exactly as a release has it, the second sees everything else.
+# code exactly as a release has it, the others see everything else.
 check_network() {
     local flags=(--force-warn clippy::disallowed_types --force-warn clippy::disallowed_methods)
     local output
     output=$(
         cargo clippy --release -- "${flags[@]}" 2>&1 &&
-            cargo clippy --workspace --all-targets --all-features -- "${flags[@]}" 2>&1
+            cargo clippy --workspace --all-targets --all-features -- "${flags[@]}" 2>&1 &&
+            cargo clippy "${experiment[@]}" --all-targets --all-features -- "${flags[@]}" 2>&1
     )
     local status=$?
     printf '%s\n' "$output"
@@ -52,7 +60,7 @@ check_audit() {
         { print ".cargo/audit.toml line " NR ": not allowed here: " $0; bad = 1 }
         END { exit bad }
     ' .cargo/audit.toml || return 1
-    cargo audit
+    cargo audit && cargo audit --file experiments/dht/Cargo.lock
 }
 
 check_release() {
@@ -189,6 +197,15 @@ plant_test_feature() {
 plant_test_peer() {
     sed -i 's|^default-members = \["crates/cli"|&, "crates/testpeer"|' Cargo.toml
 }
+plant_experiment() {
+    sed -i 's|^\[dependencies\]$|&\ndht-experiment = { path = "../../experiments/dht" }|' crates/cli/Cargo.toml
+    # A crate can't be used from two workspaces.
+    sed -i '/^\[workspace\]$/d' experiments/dht/Cargo.toml
+    echo 'pub use dht_experiment::table;' >>crates/cli/src/lib.rs
+}
+plant_experiment_connection() {
+    echo 'pub fn planted() { let _ = std::net::TcpStream::connect("192.0.2.1:9"); }' >>experiments/dht/src/lib.rs
+}
 plant_short_waits() {
     printf '//! TEST ONLY: planted\npub const SYNC_SECONDS: u64 = 1;\n' >crates/net/src/planted_waits.rs
     echo 'pub mod planted_waits;' >>crates/net/src/lib.rs
@@ -240,6 +257,10 @@ self_test() {
     catches "a test-only feature in a release build" check_release 'test-only features' plant_test_feature
     catches "the test peer in a release build" check_release \
         'test-only code: crates/testpeer/src/main.rs' plant_test_peer
+    catches "a direct connection in the DHT experiment" check_network \
+        'disallowed type `std::net::TcpStream`' plant_experiment_connection
+    catches "the DHT experiment in a release build" check_release \
+        'test-only code: experiments/dht/src/table.rs' plant_experiment
     catches "shortened waiting times in a release build" check_release \
         'test-only code: crates/net/src/planted_waits.rs' plant_short_waits
     if [[ $failed -ne 0 ]]; then

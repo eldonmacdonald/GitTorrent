@@ -21,10 +21,10 @@ gittorrent-net = { path = "../net" }
 # Arti uses it too.
 humantime = "2"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-rustix = { version = "1.1.7", features = ["process", "termios", "time"] }
+rustix = { version = "1.1.7", features = ["event", "process", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
@@ -41,6 +41,10 @@ required-features = ["test-transport"]
 
 [[test]]
 name = "commits"
+required-features = ["test-transport"]
+
+[[test]]
+name = "daemon"
 required-features = ["test-transport"]
 
 [[test]]

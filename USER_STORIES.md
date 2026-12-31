@@ -470,6 +470,7 @@ As a reader, I want to find peers' onion addresses through a DHT using only the 
 **AC:**
 - `scripts/dev-net.sh start --dht 20` starts 20 extra DHT nodes besides alice, bob and carol. `gittorrent status` on each of the three shows that it has joined the DHT and how many DHT nodes it knows.
 - `git clone gittorrent://<repo-id>` works after every peer in the original URL is offline, as long as another peer is seeding. The progress shows more than one lookup step.
+- With the full URL, `git clone 'gittorrent://<repo-id>?peer=<onion>'` does the same when every peer in it is offline: it says that it couldn't reach them, then looks up the repo by its ID alone. The clone works as long as another peer is seeding. `git fetch` in a repo whose `origin` is such a URL does the same.
 - It also works on a brand-new node. `gittorrent config` lists the starting addresses and can change them. Before release, this passes once on another internet connection with the addresses that ship with the program.
 - With every starting node stopped, a node that joined earlier can still clone by repo ID. A brand-new node gets a clear error that says how to change the starting addresses.
 - After a node unseeds a repo or stops for good, its entry expires, and the test peer no longer gets it from a lookup. `scripts/dev-net.sh start --fast --dht 20` shortens the wait.

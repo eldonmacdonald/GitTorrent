@@ -70,7 +70,8 @@ start_node() { # <node> [--fast]
             "$1" "$1" >"$dir/home/.gitconfig"
         echo "PS1='$1:\w$ '" >"$dir/home/.bashrc"
     fi
-    rm -f "$dir/traffic.pcap" "$dir/fast"
+    # The old log would say below that the node's traffic is being recorded already.
+    rm -f "$dir/traffic.pcap" "$dir/fast" "$dir/log"
     # Everything that runs as this node looks for this file.
     [[ ${2:-} != --fast ]] || touch "$dir/fast" || exit 1
 

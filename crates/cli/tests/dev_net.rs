@@ -1068,6 +1068,108 @@ fn an_unseeded_repo_is_gone_from_its_node_through_tor() {
 }
 
 #[test]
+fn a_stopped_daemon_stays_off_until_a_command_needs_it_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &(share("one") + &share("two")));
+    let url = urls(&shared)[0];
+    let hash = net.shell("alice", "git -C one rev-parse main");
+    let repos = |status: &str| -> Vec<String> {
+        let lines = status.lines();
+        let lines = lines.filter(|line| line.starts_with("Repo ") || line.starts_with("  URL: "));
+        lines.map(str::to_owned).collect()
+    };
+    let status = "gittorrent status";
+    let before = repos(&net.shell("alice", status));
+    assert_eq!(before.len(), 4);
+    // Ends with the process IDs, if there are any.
+    let and_list = |command: &str| format!("{command}; echo Processes:; pgrep gittorrent; true");
+    let assert_off = |output: &str| assert!(output.ends_with("Processes:\n"), "{output}");
+
+    let stopped = net.shell("alice", &and_list("gittorrent daemon stop"));
+    assert!(stopped.starts_with("Stopped the daemon."), "{stopped}");
+    assert_off(&stopped);
+    let again = net.shell("alice", &and_list("gittorrent daemon stop"));
+    assert!(again.starts_with("The daemon isn't running."), "{again}");
+    assert_off(&again);
+
+    let clone =
+        |folder| format!("git clone --quiet '{url}' {folder} && git -C {folder} rev-parse HEAD");
+    let start = Instant::now();
+    let (ok, output, error) = net.run(&["shell", "carol"], &clone("failed"));
+    assert!(!ok, "{output}");
+    assert!(error.contains("error: couldn't reach anyone"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(180));
+
+    let off = net.shell("alice", &and_list(status));
+    assert!(off.starts_with("Daemon: not running."), "{off}");
+    assert_eq!(repos(&off), before);
+    assert_off(&off);
+
+    let (ok, _, error) = net.run(&["shell", "alice"], "git -C two fetch");
+    assert!(ok, "{error}");
+    let on = net.shell("alice", status);
+    assert!(on.starts_with("Daemon: running\n"), "{on}");
+    assert_eq!(repos(&on), before);
+    assert_eq!(net.shell("carol", &clone("copy")), hash);
+    for node in ["alice", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn stopping_the_nodes_leaves_other_daemons_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let gittorrent = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gittorrent"));
+        command
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("GITTORRENT_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let is_running = || {
+        let (ok, output, error) = run(gittorrent(&["status"]), "");
+        assert!(ok, "{error}");
+        output.starts_with("Daemon: running\n")
+    };
+    let net = DevNet::started();
+    // It has no repos, so it doesn't connect to Tor.
+    let mut daemon = gittorrent(&["daemon", "run"]).spawn().unwrap();
+    while !is_running() {
+        assert!(daemon.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Each node stops only its own.
+    let stopped = net.shell("alice", "gittorrent daemon stop; pgrep gittorrent; true");
+    assert!(stopped.starts_with("Stopped the daemon."), "{stopped}");
+    assert!(stopped.ends_with("such as: git fetch\n"), "{stopped}");
+    let status = net.shell("bob", "gittorrent status");
+    assert!(status.starts_with("Daemon: running\n"), "{status}");
+    assert!(is_running());
+
+    // From outside, the process IDs in the nodes' files mean other processes.
+    let mut stop = gittorrent(&["daemon", "stop"]);
+    stop.env("HOME", net.dir.path().join("bob/home"));
+    let (ok, output, error) = run(stop, "");
+    assert!(ok, "{error}");
+    assert!(output.starts_with("Stopped the daemon."), "{output}");
+    let status = net.shell("bob", "gittorrent status");
+    assert!(status.starts_with("Daemon: not running."), "{status}");
+
+    net.succeed(&["stop"]);
+    assert!(is_running());
+    let (ok, _, error) = run(gittorrent(&["daemon", "stop"]), "");
+    assert!(ok, "{error}");
+    assert!(daemon.wait().unwrap().success());
+    assert!(!is_running());
+}
+
+#[test]
 fn an_imported_identity_can_push_from_another_node_through_tor() {
     let net = DevNet::started();
     let fingerprint = net.create_identity("alice");
