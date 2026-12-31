@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Seek};
 use std::path::Path;
 
-use gittorrent::{commits, local, passphrase};
+use gittorrent::{commits, local, passphrase, seed};
 use gittorrent_core::chunks::Manifest;
 use gittorrent_core::files::describe;
 use gittorrent_core::records::{Genesis, State};
@@ -28,6 +28,12 @@ pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
             println!("This repo already has a remote named 'origin', which wasn't changed.");
         }
         println!("Added the URL as the remote '{remote}'.");
+        // If this fails, such as on another drive, it only takes up more space.
+        if let Ok(true) = seed::share_new_pack(data_dir, &repo, state.repo, state.packs[0]) {
+            println!(
+                "What you shared is now on this computer twice. To free that space, run: git gc"
+            );
+        }
         state.repo
     };
     println!("{}", commits::protect(data_dir, &repo)?);

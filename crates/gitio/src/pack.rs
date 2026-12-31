@@ -3,10 +3,10 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Seek, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 use crate::repo::{Repo, Snapshot, command, output_of, succeeded};
@@ -136,19 +136,80 @@ impl Repo {
     /// Starts to add a pack to this repo. Git prints any problem to stderr, and
     /// its progress too if `show_progress` is set.
     pub fn import(&self, show_progress: bool) -> io::Result<Import> {
-        Import::start(self.dir(), show_progress)
+        let folder = self.ask(&["--path-format=absolute", "--git-path", "objects/pack"])?;
+        let folder = PathBuf::from(OsStr::from_bytes(&folder));
+        Import::start(self.dir(), folder, show_progress)
     }
+}
+
+impl Repo {
+    /// Adds a hard link to the pack in the file `stored`, and returns where it is. If
+    /// this repo already has a file with that pack, it returns that one instead. Fails
+    /// and adds nothing if the pack builds on objects that aren't in it, or if the
+    /// file is on another drive.
+    pub fn link_pack(&self, stored: &Path) -> io::Result<PathBuf> {
+        let objects = self.ask(&["--path-format=absolute", "--git-path", "objects"])?;
+        let objects = Path::new(OsStr::from_bytes(&objects));
+        // Git ignores such a folder, and deletes it later if a crash leaves it behind.
+        let temp = tempfile::Builder::new()
+            .prefix("tmp_objdir-gittorrent-")
+            .tempdir_in(objects)?;
+        let file = |ending: &str| temp.path().join("new").with_extension(ending);
+        fs::hard_link(stored, file("pack"))?;
+        let mut index = command(self.dir(), &["index-pack", "-o"]);
+        index.args([file("idx"), file("pack")]);
+        let hash = succeeded(output_of(index, b"")?)?;
+        let hash = String::from_utf8_lossy(&hash);
+        let pack = objects.join(format!("pack/pack-{}.pack", hash.trim_end()));
+        if pack.try_exists()? {
+            return Ok(pack);
+        }
+        // Git has given the index the permissions that all of its files need.
+        fs::set_permissions(file("pack"), fs::metadata(file("idx"))?.permissions())?;
+        // Git looks for the index, so that comes last.
+        for ending in ["pack", "rev", "idx"] {
+            // Only newer versions of git write a reverse index.
+            if ending != "rev" || file(ending).try_exists()? {
+                fs::rename(file(ending), pack.with_extension(ending))?;
+            }
+        }
+        Ok(pack)
+    }
+}
+
+/// Runs `replace`, which replaces a repo's pack with a file that others use too and
+/// returns whether it did. If so, git won't write what is in that pack to a new one,
+/// which it otherwise does when it cleans up.
+pub fn keep_pack(pack: &Path, replace: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    let note = pack.with_extension("keep");
+    // The user can have such a file for their own reasons.
+    let is_ours = match File::create_new(&note) {
+        Ok(mut note) => {
+            // Only its name matters to git.
+            let _ = note.write_all(b"GitTorrent shares this pack with others\n");
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    let replaced = replace();
+    if is_ours && !matches!(replaced, Ok(true)) {
+        fs::remove_file(note)?;
+    }
+    replaced
 }
 
 /// A pack that is being added to a repo. Dropping it before the end cancels it.
 pub struct Import {
     git: Child,
+    /// Where git saves packs.
+    folder: PathBuf,
     /// `None` once everything was written.
     input: Option<ChildStdin>,
 }
 
 impl Import {
-    fn start(dir: &Path, show_progress: bool) -> io::Result<Self> {
+    fn start(dir: &Path, folder: PathBuf, show_progress: bool) -> io::Result<Self> {
         let args = ["index-pack", "--stdin", "--strict", "--fix-thin"];
         let mut git: Command = command(dir, &args);
         if show_progress {
@@ -156,12 +217,12 @@ impl Import {
         }
         let mut git = git
             .stdin(Stdio::piped())
-            // It prints the pack's name, which nobody needs.
-            .stdout(Stdio::null())
+            // It prints the pack's name.
+            .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("can't run git: {e}")))?;
         let input = git.stdin.take();
-        Ok(Self { git, input })
+        Ok(Self { git, folder, input })
     }
 
     /// Adds the next part of the pack.
@@ -171,14 +232,20 @@ impl Import {
         input.write_all(part).map_err(|_| refused())
     }
 
-    /// Waits until git has checked and saved everything.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// Waits until git has checked and saved everything. Returns the file that has
+    /// the pack now. If it built on objects that aren't in it, git has added those.
+    pub fn finish(mut self) -> io::Result<PathBuf> {
         drop(self.input.take());
-        if self.git.wait()?.success() {
-            Ok(())
-        } else {
-            Err(refused())
+        let mut output = String::new();
+        if let Some(mut stdout) = self.git.stdout.take() {
+            stdout.read_to_string(&mut output)?;
         }
+        if !self.git.wait()?.success() {
+            return Err(refused());
+        }
+        // Such as "pack", a tab and the hash.
+        let hash = output.trim_end().rsplit('\t').next().unwrap_or_default();
+        Ok(self.folder.join(format!("pack-{hash}.pack")))
     }
 }
 
@@ -197,7 +264,7 @@ fn refused() -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Seek};
+    use std::os::unix::fs::MetadataExt;
 
     use tempfile::TempDir;
 
@@ -216,7 +283,7 @@ mod tests {
     }
 
     /// Imports a pack in small parts.
-    fn import(dir: &Path, pack: &[u8]) -> io::Result<()> {
+    fn import(dir: &Path, pack: &[u8]) -> io::Result<PathBuf> {
         let mut import = Repo::open(dir)?.import(false)?;
         for part in pack.chunks(100) {
             import.write(part)?;
@@ -475,6 +542,127 @@ mod tests {
             let error = import(copy.path(), bad).unwrap_err().to_string();
             assert!(error.contains("git refused"), "{error}");
             assert_eq!(objects(copy.path()), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn an_import_says_where_the_pack_is() {
+        for format in ["sha1", "sha256"] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("source");
+            let copy = temp.path().join("copy");
+            for dir in [&source, &copy] {
+                let init = ["init", "--object-format", format, dir.to_str().unwrap()];
+                git(temp.path(), &init);
+                commit(dir, "one");
+            }
+            commit(&source, "two");
+            git(&copy, &["worktree", "add", "../tree"]);
+            let (_, pack) = pack(&source, false).unwrap();
+            let packs = copy.join(".git/objects/pack").canonicalize().unwrap();
+            for dir in [copy, temp.path().join("tree")] {
+                let path = import(&dir, &pack).unwrap();
+                assert_eq!(path.parent().unwrap(), packs);
+                assert!(fs::read(path).unwrap() == pack, "{format}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_pack_can_be_linked_and_git_then_drops_its_own_objects() {
+        for format in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let init = ["init", "--object-format", format, source.to_str().unwrap()];
+            git(dir.path(), &init);
+            commit(&source, "one");
+            git(&source, &["switch", "--create", "private"]);
+            commit(&source, "secret");
+            git(&source, &["switch", "main"]);
+            let (_, pack) = pack(&source, false).unwrap();
+            let stored = dir.path().join("stored");
+            fs::write(&stored, &pack).unwrap();
+
+            let before = objects(&source);
+            let repo = Repo::open(&source).unwrap();
+            let linked = repo.link_pack(&stored).unwrap();
+            let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(&linked), inode(&stored));
+            assert_eq!(repo.link_pack(&stored).unwrap(), linked);
+            assert_eq!(objects(&source), before);
+            keep_pack(&linked, || Ok(true)).unwrap();
+
+            git(&source, &["gc", "--quiet", "--prune=now"]);
+            assert_eq!(inode(&linked), inode(&stored));
+            assert_eq!(objects(&source), before);
+            git(&source, &["fsck", "--full", "--strict"]);
+            // Only what isn't in the linked pack is in another one.
+            let private = git(&source, &["rev-parse", "private"]);
+            let folder = linked.parent().unwrap();
+            let indexes = fs::read_dir(folder)
+                .unwrap()
+                .map(|file| file.unwrap().path());
+            let indexes = indexes.filter(|file| {
+                file.extension().unwrap() == "idx" && *file != linked.with_extension("idx")
+            });
+            let [other] = &indexes.collect::<Vec<_>>()[..] else {
+                panic!("{format}")
+            };
+            let listed = git(&source, &["verify-pack", "-v", other.to_str().unwrap()]);
+            assert!(listed.contains(&private), "{listed}");
+            let main = git(&source, &["rev-parse", "main"]);
+            assert!(!listed.contains(&format!("{main} commit")), "{listed}");
+        }
+    }
+
+    #[test]
+    fn a_pack_that_cant_be_linked_leaves_nothing_behind() {
+        let source = repo_with_similar_files();
+        let short = ["commit", "--amend", "--message=short"];
+        git(source.path(), &short);
+        let thin = new_pack(source.path(), &["main"], &["main~1"]).unwrap();
+        let stored = source.path().join("stored");
+        let repo = Repo::open(source.path()).unwrap();
+        let folder = source.path().join(".git/objects");
+        let list = || {
+            let files = [&folder, &folder.join("pack")].map(|folder| {
+                fs::read_dir(folder)
+                    .unwrap()
+                    .map(|file| file.unwrap().path())
+            });
+            let mut files: Vec<_> = files.into_iter().flatten().collect();
+            files.sort();
+            files
+        };
+        let before = list();
+        for contents in [&thin.unwrap()[..], b"not a pack"] {
+            fs::write(&stored, contents).unwrap();
+            assert!(repo.link_pack(&stored).is_err());
+            assert_eq!(list(), before);
+            assert!(fs::read(&stored).unwrap() == contents);
+        }
+        assert!(repo.link_pack(&source.path().join("missing")).is_err());
+        assert_eq!(list(), before);
+    }
+
+    #[test]
+    fn only_a_pack_that_was_replaced_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack-1.pack");
+        let note = dir.path().join("pack-1.keep");
+        assert!(!keep_pack(&pack, || Ok(false)).unwrap());
+        assert!(!note.exists());
+        assert!(keep_pack(&pack, || Err(refused())).is_err());
+        assert!(!note.exists());
+        let has_note = || Ok(note.exists());
+        assert!(keep_pack(&pack, has_note).unwrap());
+        assert!(note.exists());
+
+        // The user's own one stays as it is.
+        fs::write(&note, "mine").unwrap();
+        for replaced in [false, true] {
+            assert_eq!(keep_pack(&pack, || Ok(replaced)).unwrap(), replaced);
+            assert_eq!(fs::read(&note).unwrap(), b"mine");
         }
     }
 

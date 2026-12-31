@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
@@ -20,6 +20,9 @@ const ADDRESS_FILE: &str = "address";
 /// Lists those that this node got the repo from. It is empty or missing if this
 /// node publishes the repo.
 const PEERS_FILE: &str = "peers";
+/// Has the last state that git got from this node, while the stored one is newer.
+/// It is missing if git got that one too.
+const FETCHED_FILE: &str = "fetched";
 /// Has two files for each pack, named after its ID.
 const PACKS_DIR: &str = "packs";
 
@@ -96,6 +99,28 @@ impl Store {
         state: Vec<u8>,
         packs: &mut [(Manifest, File)],
     ) -> io::Result<bool> {
+        self.replace_state(id, old, state, packs, false)
+    }
+
+    /// Does the same as `update`, for a state that git hasn't got yet.
+    pub fn update_before_git(
+        &self,
+        id: RepoId,
+        old: &Records,
+        state: Vec<u8>,
+        packs: &mut [(Manifest, File)],
+    ) -> io::Result<bool> {
+        self.replace_state(id, old, state, packs, true)
+    }
+
+    fn replace_state(
+        &self,
+        id: RepoId,
+        old: &Records,
+        state: Vec<u8>,
+        packs: &mut [(Manifest, File)],
+        is_before_git: bool,
+    ) -> io::Result<bool> {
         let new = Records {
             state,
             ..old.clone()
@@ -114,10 +139,48 @@ impl Store {
             for (manifest, pack) in packs {
                 save_pack(&dir.join(PACKS_DIR), manifest, pack)?;
             }
+            // If a crash follows, both are the same state, so nothing is new.
+            let fetched = dir.join(FETCHED_FILE);
+            if is_before_git && !fetched.try_exists()? {
+                write_private(&fetched, &old.state)?;
+            }
             write_private(&dir.join(STATE_FILE), &new.state)?;
             Ok(true)
         };
         update().map_err(|e| describe(e, "can't save the changes in", &dir))
+    }
+
+    /// Remembers that git got everything in the state of these records.
+    pub fn set_fetched(&self, id: RepoId, records: &Records) -> io::Result<()> {
+        let path = self.dir(id).join(FETCHED_FILE);
+        let describe = |e| describe(e, "can't write", &path);
+        let state = records.verify(id).map_err(io::Error::other)?;
+        // A sync could otherwise store a newer state at the same time.
+        let _lock = self.lock(id).map_err(describe)?;
+        let Some(last) = self.fetched(id)? else {
+            return Ok(());
+        };
+        if self.state(id)?.is_some_and(|new| new.number > state.number) {
+            if last.number < state.number {
+                write_private(&path, &records.state).map_err(describe)?;
+            }
+            return Ok(());
+        }
+        fs::remove_file(&path).map_err(describe)
+    }
+
+    /// Returns the last state that git got from this node, or `None` if that is the
+    /// stored one.
+    pub fn fetched(&self, id: RepoId) -> io::Result<Option<State>> {
+        let path = self.dir(id).join(FETCHED_FILE);
+        let Some(state) = if_found(fs::read(&path), &path)? else {
+            return Ok(None);
+        };
+        let Some(records) = self.records(id)? else {
+            return Ok(None);
+        };
+        let fetched = Records { state, ..records };
+        fetched.verify(id).map(Some).map_err(|_| self.damaged(id))
     }
 
     /// Keeps others from changing a repo until the returned folder is closed.
@@ -273,6 +336,50 @@ impl Store {
         Ok(Some(chunk).filter(|chunk| !chunk.is_empty()))
     }
 
+    /// Opens one of a repo's packs. What is in it isn't checked.
+    pub fn pack(&self, repo: RepoId, pack: PackId) -> io::Result<File> {
+        let path = self.pack_path(repo, pack);
+        File::open(&path).map_err(|e| describe(e, "can't read", &path))
+    }
+
+    /// Where one of a repo's packs is, if this node has it.
+    pub fn pack_path(&self, repo: RepoId, pack: PackId) -> PathBuf {
+        pack_path(&self.dir(repo).join(PACKS_DIR), pack)
+    }
+
+    /// Replaces a git repo's pack at `path` with a hard link to the same pack here,
+    /// so that it takes up space only once. Deleting either one leaves the other.
+    /// Returns false if this node doesn't have a pack with exactly the same bytes.
+    pub fn share_pack(&self, repo: RepoId, path: &Path) -> io::Result<bool> {
+        let git_pack = File::open(path)?;
+        let id = Manifest::of(&git_pack)?.id();
+        let stored = self.pack_path(repo, id);
+        let Some(stored_pack) = if_found(File::open(&stored), &stored)? else {
+            return Ok(false);
+        };
+        let (ours, gits) = (stored_pack.metadata()?, git_pack.metadata()?);
+        if (ours.dev(), ours.ino()) == (gits.dev(), gits.ino()) {
+            return Ok(true);
+        }
+        if ours.dev() != gits.dev() {
+            return Ok(false);
+        }
+        // A damaged one must not replace a good one.
+        if Manifest::of(&stored_pack)?.id() != id {
+            return Ok(false);
+        }
+        // Nobody else can open the folder here, but the git repo's can be shared.
+        stored_pack.set_permissions(gits.permissions())?;
+        let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        // A crash can leave this name behind. Git deletes such files when it cleans
+        // up.
+        let link = tempfile::Builder::new()
+            .prefix("tmp_pack_")
+            .make_in(folder, |link| fs::hard_link(&stored, link))?;
+        link.into_temp_path().persist(path)?;
+        Ok(true)
+    }
+
     /// The error for a repo whose files don't match its ID.
     pub fn damaged(&self, id: RepoId) -> io::Error {
         let dir = self.dir(id);
@@ -358,8 +465,16 @@ mod tests {
     }
 
     fn add_repo_of(store: &Store, alice: &Identity) -> State {
+        add_repo_of_with(store, alice, &PACK)
+    }
+
+    fn add_repo_with(store: &Store, pack: &[u8]) -> State {
+        add_repo_of_with(store, &identity(), pack)
+    }
+
+    fn add_repo_of_with(store: &Store, alice: &Identity, pack: &[u8]) -> State {
         let genesis = Genesis::generate(alice.public_key()).unwrap();
-        let manifest = Manifest::of(&PACK[..]).unwrap();
+        let manifest = Manifest::of(pack).unwrap();
         let state = State {
             repo: genesis.id(),
             number: 1,
@@ -368,7 +483,7 @@ mod tests {
             packs: vec![manifest.id()],
         };
         let records = Records::new(&genesis, &state, alice);
-        let mut packs = [(manifest, file(&PACK))];
+        let mut packs = [(manifest, file(pack))];
         store.add(state.repo, &records, &mut packs, &[]).unwrap();
         state
     }
@@ -505,6 +620,117 @@ mod tests {
     }
 
     #[test]
+    fn remembers_what_git_got_last_while_there_is_something_newer() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let mut state = add_repo_of(&store, &alice);
+        let id = state.repo;
+        let records = || store.records(id).unwrap().unwrap();
+        let mut next = |update: fn(&Store, RepoId, &Records, Vec<u8>) -> io::Result<bool>| {
+            state.number += 1;
+            let old = records();
+            assert!(update(&store, id, &old, state.sign(&alice)).unwrap());
+            records()
+        };
+        let sync: fn(&Store, RepoId, &Records, Vec<u8>) -> _ =
+            |store, id, old, state| store.update_before_git(id, old, state, &mut []);
+        let fetched = || store.fetched(id).unwrap().map(|state| state.number);
+
+        let first = records();
+        let second = next(|store, id, old, state| store.update(id, old, state, &mut []));
+        assert_eq!(fetched(), None);
+        let third = next(sync);
+        assert_eq!(fetched(), Some(2));
+        let fourth = next(sync);
+        assert_eq!(fetched(), Some(2));
+
+        // Git can get an older state while a sync stores a newer one.
+        for (records, expected) in [
+            (&first, Some(2)),
+            (&second, Some(2)),
+            (&third, Some(3)),
+            (&second, Some(3)),
+            (&fourth, None),
+            (&first, None),
+        ] {
+            store.set_fetched(id, records).unwrap();
+            assert_eq!(fetched(), expected);
+        }
+
+        next(sync);
+        assert_eq!(fetched(), Some(4));
+        fs::write(store.dir(id).join(FETCHED_FILE), "wrong").unwrap();
+        let error = store.fetched(id).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_git_repo_can_share_a_pack_and_each_can_be_deleted() {
+        let (data_dir, store, state) = store_with_repo();
+        let (repo, folder) = (state.repo, data_dir.path().join("git"));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("pack-1.pack");
+        let stored = pack_path(&store.dir(repo).join(PACKS_DIR), state.packs[0]);
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        // The second one is another clone, and the third one is already shared.
+        let other = folder.join("pack-2.pack");
+        for path in [&path, &other, &path] {
+            if !path.exists() {
+                fs::write(path, PACK).unwrap();
+                fs::set_permissions(path, Permissions::from_mode(0o444)).unwrap();
+            }
+            assert!(store.share_pack(repo, path).unwrap());
+            assert_eq!(inode(path), inode(&stored));
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o444);
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+
+        fs::remove_file(&path).unwrap();
+        assert!(store.chunk(repo, state.packs[0], 1).unwrap().is_some());
+        store.remove(repo).unwrap();
+        assert!(fs::read(&other).unwrap() == PACK);
+    }
+
+    #[test]
+    fn only_a_pack_with_the_same_good_bytes_is_shared() {
+        let (data_dir, store, state) = store_with_repo();
+        let path = data_dir.path().join("pack-1.pack");
+        let refuses = |repo, contents: &[u8]| {
+            fs::write(&path, contents).unwrap();
+            let before = fs::metadata(&path).unwrap().ino();
+            assert!(!store.share_pack(repo, &path).unwrap());
+            assert_eq!(fs::metadata(&path).unwrap().ino(), before);
+            assert!(fs::read(&path).unwrap() == contents);
+        };
+        refuses(state.repo, b"other");
+        refuses(add_repo_with(&store, b"another").repo, &PACK);
+        let stored = pack_path(&store.dir(state.repo).join(PACKS_DIR), state.packs[0]);
+        let mut damaged = PACK;
+        damaged[0] ^= 1;
+        fs::write(stored, damaged).unwrap();
+        refuses(state.repo, &PACK);
+        assert!(store.share_pack(state.repo, &path.join("missing")).is_err());
+    }
+
+    /// Needs a second file system.
+    #[test]
+    fn a_git_repo_on_another_drive_keeps_its_own_pack() {
+        let (data_dir, store, state) = store_with_repo();
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let device = |dir: &TempDir| fs::metadata(dir.path()).unwrap().dev();
+        if device(&other) == device(&data_dir) {
+            return;
+        }
+        let path = other.path().join("pack-1.pack");
+        fs::write(&path, PACK).unwrap();
+        assert!(!store.share_pack(state.repo, &path).unwrap());
+        assert!(fs::read(&path).unwrap() == PACK);
+    }
+
+    #[test]
     fn has_no_pack_that_the_repo_doesnt_have() {
         let (_data_dir, store, state) = store_with_repo();
         let unknown_pack = Manifest::of(&b"other"[..]).unwrap().id();
@@ -515,6 +741,8 @@ mod tests {
         ] {
             assert_eq!(store.manifest(repo, pack).unwrap(), None);
             assert_eq!(store.chunk(repo, pack, 0).unwrap(), None);
+            let error = store.pack(repo, pack).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
         }
     }
 

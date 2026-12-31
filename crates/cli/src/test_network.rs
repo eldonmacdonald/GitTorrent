@@ -1,5 +1,5 @@
-//! TEST ONLY: replaces Tor with sockets in a folder, and shortens the waits and
-//! the time that the key stays unlocked.
+//! TEST ONLY: replaces Tor with sockets in a folder, and shortens the waits, the
+//! time between syncs and the time that the key stays unlocked.
 
 use std::env;
 use std::path::Path;
@@ -8,10 +8,29 @@ use std::time::Duration;
 use gittorrent_net::loopback::Loopback;
 use gittorrent_net::swarm::Waits;
 
+use crate::sync::Times;
+
 /// How long each minute of `unlock-minutes` lasts: as many milliseconds as
 /// `GITTORRENT_TEST_MINUTE` says, if that is set.
 pub fn minute() -> Option<Duration> {
-    let milliseconds = env::var("GITTORRENT_TEST_MINUTE").ok()?;
+    milliseconds("GITTORRENT_TEST_MINUTE")
+}
+
+/// Syncs take place after one to two times as many milliseconds as
+/// `GITTORRENT_TEST_SYNC` says. If that isn't set, there are none, since they could
+/// otherwise change what a test sees at any moment.
+pub fn times() -> Times {
+    let min = milliseconds("GITTORRENT_TEST_SYNC");
+    let never = Duration::from_secs(1_000_000);
+    Times {
+        first: min.unwrap_or(never),
+        min: min.unwrap_or(never),
+        max: min.unwrap_or(never) * 2,
+    }
+}
+
+fn milliseconds(name: &str) -> Option<Duration> {
+    let milliseconds = env::var(name).ok()?;
     Some(Duration::from_millis(milliseconds.parse().unwrap()))
 }
 

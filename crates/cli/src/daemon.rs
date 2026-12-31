@@ -31,6 +31,7 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::local::{self, Answer, Files, Request, Status};
+use crate::sync::{Syncer, Times};
 use crate::unlocked::Key;
 
 /// How many connections from peers each repo has at once. Others wait.
@@ -55,10 +56,12 @@ pub fn run(data_dir: &Path) -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "test-transport")]
         if let Some((network, waits)) = crate::test_network::from_env(data_dir) {
             let minute = crate::test_network::minute().unwrap_or(MINUTE);
-            return Ok(serve(data_dir, &files, network, waits, minute).await?);
+            let times = crate::test_network::times();
+            return Ok(serve(data_dir, &files, network, waits, times, minute).await?);
         }
         let tor = Tor::new(&data_dir.join("tor")).await?;
-        Ok(serve(data_dir, &files, tor, Waits::default(), MINUTE).await?)
+        let (waits, times) = (Waits::default(), Times::current());
+        Ok(serve(data_dir, &files, tor, waits, times, MINUTE).await?)
     })
 }
 
@@ -85,6 +88,7 @@ async fn serve(
     files: &Files,
     transport: impl Transport,
     waits: Waits,
+    times: Times,
     minute: Duration,
 ) -> io::Result<()> {
     // Left over from a daemon that is gone, since this one has the lock.
@@ -100,14 +104,7 @@ async fn serve(
     fs::set_permissions(&files.socket, fs::Permissions::from_mode(0o600))
         .map_err(|e| describe(e, "can't protect", &files.socket))?;
 
-    let daemon = Arc::new(Daemon {
-        store: Arc::new(Store::new(data_dir)),
-        transport: Arc::new(transport),
-        waits,
-        hosted: Mutex::default(),
-        monitor: Arc::default(),
-        key: Arc::new(Key::new(data_dir, minute)),
-    });
+    let daemon = Arc::new(Daemon::new(data_dir, transport, waits, times, minute));
     let key = daemon.key.clone();
     tokio::spawn(async move {
         loop {
@@ -116,7 +113,7 @@ async fn serve(
         }
     });
     for repo in daemon.store.repos()? {
-        if let Err(error) = daemon.host(repo) {
+        if let Err(error) = daemon.host(repo, times.after_start()) {
             eprintln!("can't serve the repo {repo}: {error}");
             let reason = format!("this node can't serve the repo: {error}");
             daemon.monitor.report(repo, None, &reason);
@@ -146,17 +143,42 @@ struct Daemon<T> {
     hosted: Mutex<HashMap<RepoId, Hosted>>,
     monitor: Arc<Monitor>,
     key: Arc<Key>,
+    syncer: Arc<Syncer<T>>,
 }
 
 /// A repo that other nodes can get from this one.
 struct Hosted {
     address: OnionAddress,
     reachable: watch::Receiver<bool>,
-    /// The task that serves it.
-    task: JoinHandle<()>,
+    /// Those that serve it and keep it up to date.
+    tasks: [JoinHandle<()>; 2],
 }
 
 impl<T: Transport> Daemon<T> {
+    fn new(data_dir: &Path, transport: T, waits: Waits, times: Times, minute: Duration) -> Self {
+        let store = Arc::new(Store::new(data_dir));
+        let transport = Arc::new(transport);
+        let monitor = Arc::<Monitor>::default();
+        let syncer = Arc::new(Syncer {
+            store: store.clone(),
+            data_dir: data_dir.to_owned(),
+            transport: transport.clone(),
+            monitor: monitor.clone(),
+            waits,
+            times,
+            syncs: Mutex::default(),
+        });
+        Self {
+            store,
+            transport,
+            waits,
+            hosted: Mutex::default(),
+            monitor,
+            key: Arc::new(Key::new(data_dir, minute)),
+            syncer,
+        }
+    }
+
     /// The only way to make connections, so that `gittorrent status` shows them.
     fn transport(&self, repo: RepoId, purpose: Purpose) -> Monitored<T> {
         Monitored {
@@ -226,7 +248,7 @@ impl<T: Transport> Daemon<T> {
             return Ok(Summary::default());
         }
         let transport = self.transport(url.repo, Purpose::Download);
-        let url = self.without_self(url);
+        let url = without_self(&self.store, url);
         swarm::download(&transport, &url, &missing, self.waits, pieces).await
     }
 
@@ -237,19 +259,10 @@ impl<T: Transport> Daemon<T> {
         Ok(peers.is_empty() && self.store.state(repo).map_err(|e| e.to_string())?.is_some())
     }
 
-    /// Leaves out this node's own address, which has nothing that isn't stored here.
-    fn without_self(&self, url: &RepoUrl) -> RepoUrl {
-        let mut url = url.clone();
-        if let Ok(Some(own)) = self.store.address(url.repo) {
-            url.peers.retain(|&peer| peer != own);
-        }
-        url
-    }
-
     /// Gets the newest records of a repo from this node or the peers in the URL.
-    async fn records(&self, url: &RepoUrl) -> Result<Records, String> {
+    async fn records(&self, url: &RepoUrl) -> Result<Answer, String> {
         let error = |e: io::Error| e.to_string();
-        let url = self.without_self(url);
+        let url = without_self(&self.store, url);
         // What this node publishes is official here at once. Until nodes sync, it
         // doesn't learn what the same user publishes on another.
         let is_from_others = !self.store.peers(url.repo).map_err(error)?.is_empty();
@@ -257,17 +270,25 @@ impl<T: Transport> Daemon<T> {
         let stored = match self.store.records(url.repo) {
             // Others can make up for this, and `gittorrent status` shows it.
             Err(_) if can_ask => None,
-            Ok(Some(stored)) if !can_ask => return Ok(stored),
+            Ok(Some(stored)) if !can_ask => return Ok(Answer::Records(stored)),
             stored => stored.map_err(error)?,
         };
         let transport = self.transport(url.repo, Purpose::GetState);
-        let (records, state) = swarm::fetch_records(&transport, &url, self.waits).await?;
+        let newest = swarm::fetch_records(&transport, &url, self.waits).await;
+        let (records, state) = match (newest, stored.as_ref()) {
+            (Ok(newest), _) => newest,
+            (Err(reason), Some(stored)) => {
+                return Ok(Answer::OnlyStored(stored.clone(), reason));
+            }
+            (Err(reason), None) => return Err(reason),
+        };
         // Peers can be behind this node.
         let is_ahead = |stored: &Records| {
             let stored = stored.verify(url.repo);
             stored.is_ok_and(|stored| stored.number >= state.number)
         };
-        Ok(stored.filter(is_ahead).unwrap_or(records))
+        let newest = stored.filter(is_ahead).unwrap_or(records);
+        Ok(Answer::Records(newest))
     }
 
     /// Sends packs that this node has.
@@ -298,7 +319,9 @@ impl<T: Transport> Daemon<T> {
     async fn handle(&self, request: Request) -> Result<Answer, String> {
         match request {
             Request::Host(repo) => {
-                let address = self.host(repo).map_err(|e| e.to_string())?;
+                // Its state is new, unless it is already being served.
+                let first_sync = self.syncer.times.after_sync();
+                let address = self.host(repo, first_sync).map_err(|e| e.to_string())?;
                 Ok(Answer::Address(address))
             }
             Request::WaitUntilReachable(repo) => {
@@ -310,10 +333,7 @@ impl<T: Transport> Daemon<T> {
                 Ok(Answer::Done)
             }
             Request::Download(..) => unreachable!("`answer` handles it"),
-            Request::Records(repo, peers) => {
-                let records = self.records(&RepoUrl { repo, peers }).await?;
-                Ok(Answer::Records(records))
-            }
+            Request::Records(repo, peers) => self.records(&RepoUrl { repo, peers }).await,
             Request::Unlock(passphrase) => {
                 let key = self.key.clone();
                 // It is slow on purpose, and other nodes shouldn't have to wait.
@@ -329,12 +349,14 @@ impl<T: Transport> Daemon<T> {
             Request::Sign(state) => self.with_key(|key| Answer::Signed(state.sign(key))),
             Request::Status => {
                 let network = self.transport.network().await;
+                let syncs = self.syncer.syncs.lock().unwrap().clone();
                 let hosted = self.hosted.lock().unwrap();
                 let served = hosted.iter().map(|(&repo, hosted)| (repo, hosted.address));
                 Ok(Answer::Status(Status {
                     network,
                     served: served.collect(),
                     activity: self.monitor.activity(),
+                    syncs: syncs.into_iter().collect(),
                 }))
             }
         }
@@ -345,8 +367,9 @@ impl<T: Transport> Daemon<T> {
         Ok(answer.unwrap_or(Answer::Locked))
     }
 
-    /// Serves a stored repo, unless that is already happening.
-    fn host(&self, repo: RepoId) -> io::Result<OnionAddress> {
+    /// Serves a stored repo and keeps it up to date, unless that is already
+    /// happening. The first sync takes place after the time `first_sync`.
+    fn host(&self, repo: RepoId, first_sync: Duration) -> io::Result<OnionAddress> {
         let mut hosted = self.hosted.lock().unwrap();
         if let Some(hosted) = hosted.get(&repo) {
             // The repo may have been deleted and cloned again since.
@@ -360,16 +383,18 @@ impl<T: Transport> Daemon<T> {
         let (address, reachable) = (host.address, host.reachable.clone());
         self.store.set_address(repo, address)?;
         let (store, monitor) = (self.store.clone(), self.monitor.clone());
-        let task = tokio::spawn(async move {
+        let serve = tokio::spawn(async move {
             serve_peers(store, repo, host).await;
             let reason = "stopped serving the repo, because its address was closed";
             eprintln!("{reason}: {repo}");
             monitor.report(repo, None, reason);
         });
+        let syncer = self.syncer.clone();
+        let sync = tokio::spawn(async move { syncer.run(repo, first_sync).await });
         let new = Hosted {
             address,
             reachable,
-            task,
+            tasks: [serve, sync],
         };
         hosted.insert(repo, new);
         Ok(address)
@@ -390,12 +415,24 @@ impl<T: Transport> Daemon<T> {
     async fn remove(&self, repo: RepoId) -> io::Result<()> {
         let hosted = self.hosted.lock().unwrap().remove(&repo);
         if let Some(hosted) = hosted {
-            hosted.task.abort();
-            // The address is open until the task has really ended.
-            let _ = hosted.task.await;
+            for task in hosted.tasks {
+                task.abort();
+                // The address is open until the task has really ended.
+                let _ = task.await;
+            }
         }
+        self.syncer.syncs.lock().unwrap().remove(&repo);
         self.store.remove(repo)
     }
+}
+
+/// Leaves out this node's own address, which has nothing that isn't stored here.
+pub(crate) fn without_self(store: &Store, url: &RepoUrl) -> RepoUrl {
+    let mut url = url.clone();
+    if let Ok(Some(own)) = store.address(url.repo) {
+        url.peers.retain(|&peer| peer != own);
+    }
+    url
 }
 
 /// A repo in the store.
@@ -522,24 +559,20 @@ mod tests {
             let records = Records::new(&genesis, &state, &alice);
             let mut packs = [(manifest, tempfile::tempfile().unwrap())];
             store.add(repo, &records, &mut packs, &[]).unwrap();
-            let daemon = Daemon {
-                store: Arc::new(store),
-                transport: Arc::new(Silent(Loopback {
-                    network: network.clone(),
-                    node: "alice".into(),
-                })),
-                waits: Waits {
-                    slow: Duration::from_millis(10),
-                    give_up: Duration::from_millis(500),
-                    ..Waits::default()
-                },
-                hosted: Mutex::default(),
-                monitor: Arc::default(),
-                key: Arc::new(Key::new(dir.path(), MINUTE)),
+            let transport = Silent(Loopback {
+                network: network.clone(),
+                node: "alice".into(),
+            });
+            let waits = Waits {
+                slow: Duration::from_millis(10),
+                give_up: Duration::from_millis(500),
+                ..Waits::default()
             };
+            let data_dir = dir.path().join("data");
+            let daemon = Daemon::new(&data_dir, transport, waits, Times::NORMAL, MINUTE);
 
             assert!(daemon.wait_until_reachable(repo).await.is_err());
-            daemon.host(repo).unwrap();
+            daemon.host(repo, MINUTE).unwrap();
             assert_eq!(daemon.wait_until_reachable(repo).await, Ok(()));
 
             fs::remove_dir_all(network).unwrap();

@@ -14,6 +14,7 @@ use gittorrent_core::identity::LockedIdentity;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::loopback::Loopback;
 use gittorrent_net::swarm::Waits;
+use gittorrent_testpeer::compare::{self, compare};
 use gittorrent_testpeer::misbehaviour::Misbehaviour;
 use gittorrent_testpeer::{Options, run};
 use tempfile::TempDir;
@@ -309,6 +310,169 @@ fn a_node_that_seeds_a_repo_doesnt_say_whose_it_is() {
     assert!(!has(bob.fingerprint().as_bytes()) && !has(&key(&bob)));
 }
 
+/// Shares a repo that no other test repo has anything in common with.
+fn share_unique(node: &Node, name: &str) -> String {
+    let repo = node.home.path().join(name);
+    fs::create_dir(&repo).unwrap();
+    node.git(&repo, &["init", "--quiet"]);
+    let content = format!("{name} {}", node.home.path().display());
+    fs::write(repo.join("file"), content).unwrap();
+    node.git(&repo, &["add", "."]);
+    node.git(&repo, &["commit", "--quiet", "--message=first"]);
+    url(&node.share(&repo, &[])).to_owned()
+}
+
+/// The URL that `gittorrent status` shows for the repo that is also at `url`.
+fn url_on(node: &Node, url: &str) -> String {
+    let (id, _) = url.split_once('?').unwrap();
+    let status = node.status(&[]);
+    let mut urls = status.lines().filter_map(|l| l.strip_prefix("  URL: "));
+    let found = urls.find(|found| found.starts_with(id));
+    found.expect(&status).to_owned()
+}
+
+/// Returns the result, and what was printed. The messages are saved in `dir`.
+fn compare_repos(
+    network: &Network,
+    nodes: &[&Node],
+    urls: [&str; 2],
+    dir: &Path,
+) -> (Result<(), String>, String) {
+    let output = Output::default();
+    let transport = Loopback {
+        network: network.dir.path().to_owned(),
+        node: dir.to_owned(),
+    };
+    let options = compare::Options {
+        urls: urls.map(|url| RepoUrl::parse(url).unwrap()),
+        nodes: nodes.iter().map(|node| node.data_dir()).collect(),
+        messages: dir.to_owned(),
+    };
+    let outputs = [output.clone(), output.clone()];
+    let comparing = compare(transport, WAITS, options, outputs);
+    let result = Runtime::new().unwrap().block_on(comparing);
+    let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    (result, output)
+}
+
+#[test]
+fn repos_that_one_node_seeds_cant_be_linked() {
+    let network = Network::new();
+    let (alice, bob, carol) = (
+        Node::new(&network),
+        Node::new(&network),
+        Node::new(&network),
+    );
+    let nodes = [&alice, &bob, &carol];
+    let from_alice = share_unique(&alice, "one");
+    let from_carol = share_unique(&carol, "two");
+    clone(&bob, &from_alice, "one");
+    clone(&bob, &from_carol, "two");
+    let seeded = [&from_alice, &from_carol].map(|url| url_on(&bob, url));
+    let seeded = seeded.each_ref().map(String::as_str);
+    let dir = tempfile::tempdir().unwrap();
+    // The founders aren't needed for it, and don't have to run.
+    alice.stop_daemon();
+    let (result, output) = compare_repos(&network, &nodes, seeded, dir.path());
+    assert_eq!(result, Ok(()), "{output}");
+    assert!(output.ends_with("\nNone of them is in both.\n"), "{output}");
+    let refused = output.matches("It says that it doesn't have that one.");
+    assert_eq!(refused.count(), 2, "{output}");
+
+    // This finds something if it is there: one founder signs both of these.
+    let more = share_unique(&carol, "three");
+    let (result, output) = compare_repos(&network, &nodes, [&from_carol, &more], dir.path());
+    assert!(result.unwrap_err().contains("can link these repos"));
+    let found = format!("Found in both: {}\n", carol.fingerprint());
+    assert!(output.contains(&found), "{output}");
+    assert_eq!(output.matches("Found in both: ").count(), 1, "{output}");
+
+    // These would show nothing, so they aren't compared.
+    for (urls, reason) in [
+        ([seeded[0], &from_carol], "from different nodes"),
+        ([seeded[0], seeded[0]], "for the same repo"),
+        ([&from_alice, &from_carol], "refusing to contact"),
+    ] {
+        let (result, output) = compare_repos(&network, &nodes, urls, dir.path());
+        let error = result.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(output, "");
+    }
+}
+
+#[test]
+fn no_message_contains_both_an_address_and_an_identity() {
+    let network = Network::new();
+    let (alice, bob, mut carol) = (
+        Node::new(&network),
+        Node::new(&network),
+        Node::without_identity(&network),
+    );
+    carol.sync = Some(300);
+    let shared = share_and_push(&alice);
+    clone(&bob, &shared, "copy");
+    let own = url(&bob.share(&large_repo(&bob, "own"), &[])).to_owned();
+    let seeded = url_on(&bob, &shared);
+
+    let mut messages = Vec::new();
+    let mut urls = vec![shared, own.clone(), seeded.clone()];
+    for url in [&own, &seeded] {
+        let peer = TestPeer::join(&network, &[&bob], url, None).unwrap();
+        // Bob's node answers the test peer. Carol's asks it, first for a clone and
+        // then for new states.
+        let folder = format!("copy{}", urls.len());
+        clone(&carol, common::url(&peer.output()), &folder);
+        let requests = |peer: &TestPeer| {
+            let messages = peer.messages();
+            let requests = messages.iter().filter(|(n, _)| n == "request-for-records");
+            requests.count()
+        };
+        let start = Instant::now();
+        while requests(&peer) < 3 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(20));
+        }
+        urls.push(common::url(&peer.output()).to_owned());
+        for file in peer.files() {
+            messages.push((file.display().to_string(), fs::read(file).unwrap()));
+        }
+        let saved = peer.messages();
+        let chunks = saved.iter().filter(|(name, _)| name == "chunk");
+        // A large pack has several chunks, which can't be unpacked one by one.
+        if url == &seeded {
+            let objects = git_objects(chunks.map(|(_, message)| &message[..]));
+            messages.push(("git objects".to_owned(), objects));
+        }
+    }
+
+    // As text, and as the bytes that messages contain.
+    let mut addresses = Vec::new();
+    for url in &urls {
+        let address = RepoUrl::parse(url).unwrap().peers[0];
+        addresses.push(address.to_string().into_bytes());
+        addresses.push(postcard::to_allocvec(&address).unwrap());
+    }
+    let mut identities = Vec::new();
+    for node in [&alice, &bob] {
+        let identity = LockedIdentity::load(&node.data_dir()).unwrap().unwrap();
+        identities.push(node.fingerprint().into_bytes());
+        identities.push(postcard::to_allocvec(&identity.profile().key).unwrap());
+    }
+    let has = |message: &[u8], secrets: &[Vec<u8>]| {
+        let is_in = |secret: &Vec<u8>| message.windows(secret.len()).any(|part| part == secret);
+        secrets.iter().any(is_in)
+    };
+    let mut with_identity = 0;
+    for (name, message) in &messages {
+        if has(message, &identities) {
+            assert!(!has(message, &addresses), "{name}");
+            with_identity += 1;
+        }
+    }
+    // Both forms of the records of both repos, and the commits.
+    assert_eq!(with_identity, 5);
+}
+
 #[test]
 fn a_clone_is_refused_whatever_it_changes() {
     let network = Network::new();
@@ -445,6 +609,78 @@ fn a_forged_or_changed_state_doesnt_change_what_others_list() {
         assert!(error.contains("the state isn't a valid one"), "{error}");
         assert_eq!(official(&bob.status(&[])), state);
     }
+}
+
+/// What follows this in the only repo that `gittorrent status` shows.
+fn field<'a>(status: &'a str, name: &str) -> &'a str {
+    let mut lines = status.lines().map(str::trim);
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value.expect(status).trim()
+}
+
+/// Waits until a node has finished a sync that started after this was called.
+fn wait_for_sync(node: &Node) -> String {
+    let start = Instant::now();
+    // Whole seconds are shown, and the first of these syncs could have begun before.
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(20), "{seen:?}");
+        thread::sleep(Duration::from_millis(20));
+        let status = node.status(&[]);
+        let last = field(&status, "Last sync").to_owned();
+        if last.starts_with("20") && !seen.contains(&last) {
+            seen.push(last);
+        }
+    }
+    node.status(&[])
+}
+
+#[test]
+fn a_sync_refuses_a_bad_state_and_the_node_keeps_passing_on_the_good_one() {
+    let network = Network::new();
+    let (alice, mut bob) = (Node::new(&network), Node::without_identity(&network));
+    bob.sync = Some(300);
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let url = url(&shared);
+    let push = || {
+        alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
+        alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    };
+    push();
+    let misbehaviour = Some(Misbehaviour::ForgedState);
+    let peer = TestPeer::join(&network, &[&alice], url, misbehaviour).unwrap();
+    let output = peer.output();
+    let (_, address) = common::url(&output).split_once("?peer=").unwrap();
+    // Bob gets the repo from alice, and then asks both of them.
+    clone(&bob, &format!("{url}&peer={address}"), "copy");
+    let reason = "the state isn't a valid one signed by a maintainer of the repo";
+    let dropped = format!("dropped the peer {address}: {reason}");
+
+    let status = wait_for_sync(&bob);
+    assert!(!field(&status, "Last sync").contains("failed"), "{status}");
+    assert!(status.contains(&dropped), "{status}");
+    let state = field(&status, "Official state").to_owned();
+    assert!(state.starts_with("number 2, "), "{state}");
+
+    // The forged state isn't newer than this one, but still wrong.
+    push();
+    let start = Instant::now();
+    while !field(&bob.status(&[]), "Official state").starts_with("number 3, ") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Now nobody else answers.
+    alice.stop_daemon();
+    let status = wait_for_sync(&bob);
+    let failed = format!("failed: couldn't get this repo from a peer: {reason}");
+    assert!(field(&status, "Last sync").ends_with(&failed), "{status}");
+    assert!(field(&status, "Official state").starts_with("number 3, "));
+    let carol = Node::without_identity(&network);
+    let copy = clone(&carol, field(&status, "URL"), "copy");
+    let head = |node: &Node, dir: &Path| node.git(dir, &["rev-parse", "HEAD"]);
+    assert_eq!(head(&carol, &copy), head(&alice, &repo));
 }
 
 #[test]

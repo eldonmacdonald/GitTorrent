@@ -90,14 +90,14 @@ impl State {
 }
 
 pub struct Observed<T> {
-    transport: T,
+    transport: Arc<T>,
     /// The only addresses that it connects to.
     known: HashSet<OnionAddress>,
     log: Arc<Log>,
 }
 
 impl<T> Observed<T> {
-    pub fn new(transport: T, known: HashSet<OnionAddress>, log: Arc<Log>) -> Self {
+    pub fn new(transport: Arc<T>, known: HashSet<OnionAddress>, log: Arc<Log>) -> Self {
         Self {
             transport,
             known,
@@ -345,7 +345,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(Log::new(dir.path(), io::sink()).unwrap());
         let known = HashSet::from([OnionAddress::from_public_key([1; 32])]);
-        let observed = Observed::new(Unused, known, log);
+        let observed = Observed::new(Arc::new(Unused), known, log);
         let stranger = OnionAddress::from_public_key([2; 32]);
         let refused = observed.connect(stranger).await.err().unwrap();
         assert_eq!(refused.kind(), ErrorKind::PermissionDenied);

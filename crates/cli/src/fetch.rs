@@ -29,6 +29,14 @@ pub fn packs_to_get(repo: &Repo, official: &State) -> io::Result<Vec<PackId>> {
     Ok(new_packs(official, last.as_ref()))
 }
 
+/// Whether this state is newer than the last one that a git repo got.
+pub fn is_new(repo: &Repo, state: &State) -> io::Result<bool> {
+    match load(repo, state.repo)? {
+        Some(last) => Ok(last.number < state.number),
+        None => Ok(!repo.has_history(&hashes(state))?),
+    }
+}
+
 /// Lists the packs that whoever has everything in the state `last` needs for the
 /// `official` one. Without `last`, those are all packs.
 pub fn new_packs(official: &State, last: Option<&State>) -> Vec<PackId> {
@@ -76,7 +84,8 @@ fn path(repo: &Repo, id: RepoId) -> io::Result<PathBuf> {
     Ok(repo.data_dir()?.join(id.to_string()))
 }
 
-fn hashes(state: &State) -> Vec<&str> {
+/// The git objects at which its branches and tags are.
+pub fn hashes(state: &State) -> Vec<&str> {
     state.refs.values().map(String::as_str).collect()
 }
 
@@ -226,12 +235,21 @@ mod tests {
         assert_eq!(packs_to_get(&repo, &next).unwrap(), all);
         // It has all of this, even though nobody told it before.
         assert_eq!(packs_to_get(&repo, &first).unwrap(), []);
+        for (state, expected) in [(&first, false), (&next, true)] {
+            assert_eq!(is_new(&repo, state).unwrap(), expected);
+        }
 
         remember(&repo, &first, &records).unwrap();
         assert_eq!(packs_to_get(&repo, &next).unwrap(), all[2..]);
         // It doesn't have this one yet.
         remember(&repo, &next, &next_records).unwrap();
         assert_eq!(packs_to_get(&repo, &next).unwrap(), all[2..]);
+        for (state, expected) in [(&first, false), (&next, true)] {
+            assert_eq!(is_new(&repo, state).unwrap(), expected);
+        }
+        // Here, only a branch was deleted, which needs no new commits.
+        let (without, _) = founder.state(3, &main, &["a", "b", "c"]);
+        assert!(is_new(&repo, &without).unwrap());
         // Another repo has nothing to do with that.
         let (other, _) = Founder::new().state(2, &"1".repeat(40), &["a", "b", "c"]);
         assert_eq!(packs_to_get(&repo, &other).unwrap(), all);

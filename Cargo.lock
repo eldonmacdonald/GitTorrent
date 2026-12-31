@@ -1675,6 +1675,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "futures",
+ "getrandom 0.4.4",
  "gittorrent-core",
  "gittorrent-gitio",
  "gittorrent-net",
@@ -1709,7 +1710,11 @@ dependencies = [
 name = "gittorrent-gitio"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
+ "flate2",
  "gittorrent-core",
+ "sha1",
+ "sha2 0.11.3",
  "tempfile",
 ]
 

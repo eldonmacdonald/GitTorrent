@@ -6,11 +6,14 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
+use gittorrent::fetch;
 use gittorrent::local::{self, Status};
+use gittorrent::sync::Syncs;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::{Proven, Records, RepoId};
 use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
+use gittorrent_gitio::count::count_commits;
 use gittorrent_net::monitor::{Activity, Circuit, Problem, Purpose};
 use gittorrent_net::transport::Network;
 
@@ -34,13 +37,19 @@ struct Details {
     address: Option<OnionAddress>,
     /// Whom this node got it from. There are none if it publishes the repo itself.
     peers: Vec<OnionAddress>,
+    /// How many commits it has that git didn't get yet, or why it can't count them.
+    new_commits: io::Result<usize>,
 }
 
 /// Reads what is stored, which works without the daemon.
 fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
     let store = Store::new(data_dir);
     let load = |id| match store.records(id)? {
-        Some(records) => details(&records, id, store.address(id)?, store.peers(id)?).map(Some),
+        Some(records) => {
+            let (address, peers) = (store.address(id)?, store.peers(id)?);
+            let new_commits = new_commits(&store, &records, id);
+            details(&records, id, address, peers, new_commits).map(Some)
+        }
         // It was removed in the meantime.
         None => Ok(None),
     };
@@ -53,17 +62,30 @@ fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
     Ok(repos.collect())
 }
 
+/// Counts the commits that were synced since git got something from this node last.
+fn new_commits(store: &Store, records: &Records, id: RepoId) -> io::Result<usize> {
+    let state = records.verify(id).map_err(io::Error::other)?;
+    let Some(fetched) = store.fetched(id)?.filter(|old| old.number < state.number) else {
+        return Ok(0);
+    };
+    let packs = fetch::new_packs(&state, Some(&fetched));
+    let packs = packs.into_iter().map(|pack| store.pack(id, pack));
+    count_commits(packs, &fetch::hashes(&state), &fetch::hashes(&fetched))
+}
+
 fn details(
     records: &Records,
     id: RepoId,
     address: Option<OnionAddress>,
     peers: Vec<OnionAddress>,
+    new_commits: io::Result<usize>,
 ) -> io::Result<Details> {
     let proven = records.prove(id).map_err(io::Error::other)?;
     Ok(Details {
         proven,
         address,
         peers,
+        new_commits,
     })
 }
 
@@ -165,13 +187,58 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
     let connected = activity.peers.iter().filter(|peer| peer.repo == id).count();
     let url = RepoUrl { repo: id, peers };
     let mut text = format!(
-        "  Founder:         {}\n  Official state:  number {}, signed by {}\n  Connected peers: {connected}\n",
+        "  Founder:         {}\n  Official state:  number {}, signed by {}\n",
         proven.founder, proven.state.number, proven.signer
     );
+    let syncs = daemon.map(|daemon| {
+        let syncs = daemon.syncs.iter().find(|(repo, _)| *repo == id);
+        syncs.map(|(_, syncs)| syncs)
+    });
+    text += &describe_syncs(syncs, details);
+    text += &format!("  Connected peers: {connected}\n");
     if verbose {
         text += &describe_peers(activity, id, &details.peers);
     }
     text + &format!("  URL: {url}\n  Note: {note}\n")
+}
+
+/// Without the daemon, `syncs` is `None`. If the daemon doesn't serve the repo, it
+/// has none for it.
+fn describe_syncs(syncs: Option<Option<&Syncs>>, details: &Details) -> String {
+    if details.peers.is_empty() {
+        return "  Last sync:       not needed, because this node publishes the repo\n".to_owned();
+    }
+    let (last, next) = match syncs {
+        None => (
+            "unknown, because the daemon forgets it when it stops".to_owned(),
+            "none, because the daemon isn't running".to_owned(),
+        ),
+        Some(None) => (
+            "none since the daemon started".to_owned(),
+            "none, because this node isn't serving the repo".to_owned(),
+        ),
+        Some(Some(syncs)) => (
+            match &syncs.last {
+                None => "none since the daemon started".to_owned(),
+                Some(last) => {
+                    let time = describe_time(last.ended);
+                    match &last.result {
+                        Ok(()) => time,
+                        Err(reason) => format!("{time}, failed: {reason}"),
+                    }
+                }
+            },
+            syncs
+                .next
+                .map_or_else(|| "going on now".to_owned(), describe_time),
+        ),
+    };
+    let new = match &details.new_commits {
+        Ok(0) => "none".to_owned(),
+        Ok(count) => format!("{count}. To get them, run git fetch in your copy of the repo"),
+        Err(error) => format!("unknown: {error}"),
+    };
+    format!("  Last sync:       {last}\n  Next sync:       {next}\n  New commits:     {new}\n")
 }
 
 /// Lists those who are connected, then the others that this node knows.
@@ -240,6 +307,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
+    use gittorrent::sync::Sync;
     use gittorrent_core::identity::{Identity, Nickname};
     use gittorrent_core::records::{Genesis, Membership, State};
     use gittorrent_net::monitor::Peer;
@@ -277,7 +345,7 @@ mod tests {
             membership: membership.sign(&founder),
             state: state.sign(&maintainer),
         };
-        let details = details(&records, id, address, peers.to_vec());
+        let details = details(&records, id, address, peers.to_vec(), Ok(0));
         let repo = Repo { id, details };
         (
             repo,
@@ -291,6 +359,7 @@ mod tests {
             network: Network::Connected,
             served: served.to_vec(),
             activity,
+            syncs: Vec::new(),
         }
     }
 
@@ -368,6 +437,59 @@ mod tests {
             assert!(text.contains(note), "{text}");
             assert_eq!(text.contains("can link you"), own.is_some(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_cloned_repo_is_shown_with_its_syncs_and_new_commits() {
+        let at = |minutes: u64| time() + Duration::from_secs(minutes * 60);
+        let sync = |result| {
+            let ended = at(0);
+            Some(Sync { ended, result })
+        };
+        let text = |syncs: Option<Syncs>, new_commits| {
+            let (mut repo, ..) = repo(Some(address(1)), &[address(2)]);
+            repo.details.as_mut().unwrap().new_commits = new_commits;
+            let mut daemon = daemon(&[], Activity::default());
+            daemon.syncs.extend(syncs.map(|syncs| (repo.id, syncs)));
+            describe(Some(&daemon), &[repo], false)
+        };
+
+        let next = Some(at(30));
+        let first = text(Some(Syncs { last: None, next }), Ok(0));
+        assert_has(&first, "  Last sync:       none since the daemon started");
+        assert_has(&first, "  Next sync:       2026-12-29 22:00:05 UTC");
+        assert_has(&first, "  New commits:     none");
+
+        let last = sync(Ok(()));
+        let synced = text(Some(Syncs { last, next }), Ok(12));
+        assert_has(&synced, "  Last sync:       2026-12-29 21:30:05 UTC");
+        assert!(synced.contains("  New commits:     12. To get them, run git fetch"));
+
+        let last = sync(Err("no luck".to_owned()));
+        let error = io::Error::other("a pack is damaged");
+        let failed = text(Some(Syncs { last, next: None }), Err(error));
+        let line = "  Last sync:       2026-12-29 21:30:05 UTC, failed: no luck";
+        assert_has(&failed, line);
+        assert_has(&failed, "  Next sync:       going on now");
+        assert_has(&failed, "  New commits:     unknown: a pack is damaged");
+
+        // Such as when its files were damaged when the daemon started.
+        let none = text(None, Ok(0));
+        assert!(none.contains("  Next sync:       none, because this node isn't serving"));
+        let (cloned, ..) = repo(Some(address(1)), &[address(2)]);
+        let stopped = describe(None, &[cloned], false);
+        assert!(stopped.contains("  Last sync:       unknown, because the daemon"));
+        assert!(stopped.contains("  Next sync:       none, because the daemon isn't running"));
+        assert_has(&stopped, "  New commits:     none");
+
+        // Nobody else has anything newer.
+        let (published, ..) = repo(Some(address(1)), &[]);
+        let text = describe(None, &[published], false);
+        assert!(
+            text.contains("  Last sync:       not needed, because"),
+            "{text}"
+        );
+        assert!(!text.contains("Next sync") && !text.contains("New commits"));
     }
 
     #[test]

@@ -88,7 +88,7 @@ impl Key {
 
 /// The time since the computer started. Unlike `Instant`, it also counts the time
 /// in which the computer slept.
-fn now() -> Duration {
+pub(crate) fn now() -> Duration {
     let time = clock_gettime(ClockId::Boottime);
     time.try_into().expect("it is never negative")
 }

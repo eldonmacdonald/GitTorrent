@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 use gittorrent_core::chunks::{Manifest, PackId};
 use gittorrent_core::files::describe;
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{Records, State};
+use gittorrent_core::records::{Records, RepoId, State};
 use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
+use gittorrent_gitio::pack::keep_pack;
+use gittorrent_gitio::repo::Repo;
 use gittorrent_net::swarm::Piece;
 
 use crate::{fetch, local};
+
+/// How large a pack has to be to share it with a git repo. Git never combines such
+/// packs into one, and many small ones would slow it down.
+const MIN_SHARED: u64 = 1_000_000;
 
 /// Packs that were just downloaded. Others have to get them unchanged, but git
 /// doesn't keep them that way. The files have no names, so nothing is left behind
@@ -23,7 +29,7 @@ pub struct Copies {
     data_dir: PathBuf,
     /// The pack that is still arriving.
     current: Option<File>,
-    packs: Vec<(Manifest, File)>,
+    pub(crate) packs: Vec<(Manifest, File)>,
 }
 
 impl Copies {
@@ -76,7 +82,7 @@ pub fn is_behind(data_dir: &Path, official: &State) -> bool {
 }
 
 /// Makes this node have the repo at `url` in its `official` state or a newer one,
-/// and serve it. What isn't in `copies` or stored yet is downloaded.
+/// which git has just got, and serve it. What isn't in `copies` or stored yet is downloaded.
 pub fn seed(
     data_dir: &Path,
     url: &RepoUrl,
@@ -112,6 +118,7 @@ pub fn seed(
         // Another command changed the repo at the same time, so look again.
     }
 
+    store.set_fetched(id, official)?;
     let address = local::host(data_dir, id)?;
     let mut others = url.peers.clone();
     others.retain(|&peer| peer != address);
@@ -147,6 +154,26 @@ fn complete(
         Ok(copies.add(&piece)?)
     })?;
     Ok(())
+}
+
+/// Lets a git repo use this node's file instead of its own pack at `path`, if both are
+/// the same and large. If this fails, such as on another drive, it only takes up more
+/// space.
+pub fn share_pack(data_dir: &Path, id: RepoId, path: &Path) -> io::Result<bool> {
+    if path.metadata()?.len() < MIN_SHARED {
+        return Ok(false);
+    }
+    keep_pack(path, || Store::new(data_dir).share_pack(id, path))
+}
+
+/// Does the same for a pack that was made from what is in the git repo, which has that
+/// in files of its own. Git deletes those when it cleans up.
+pub fn share_new_pack(data_dir: &Path, repo: &Repo, id: RepoId, pack: PackId) -> io::Result<bool> {
+    let stored = Store::new(data_dir).pack_path(id, pack);
+    if stored.metadata()?.len() < MIN_SHARED {
+        return Ok(false);
+    }
+    share_pack(data_dir, id, &repo.link_pack(&stored)?)
 }
 
 #[cfg(test)]

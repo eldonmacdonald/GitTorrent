@@ -177,6 +177,8 @@ As a reader, I want my node to seed the repos I clone automatically, so that the
 - A creates a repo and B clones it. After A shuts down, C can still clone it, using the URL that `gittorrent status` shows on B.
 - A clone from B still works after B's own `git clone` has finished and its terminal is closed.
 - When the test peer downloads the whole repo from B, its saved messages contain neither B's nickname nor B's fingerprint.
+- After B clones a repo of about 20 MB, `du -shc` on the clone's `.git` and the data folder shows a total of about 20 MB, not 40. Deleting either one leaves the other working.
+- After A shares a repo of about 20 MB and runs `git gc` in it, `du -shc` on its `.git` and the data folder also shows about 20 MB. The same holds for a push of 20 MB of new files.
 
 ### US-08: Keep seeded repos fresh
 

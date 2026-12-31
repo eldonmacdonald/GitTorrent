@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use gittorrent::push::{self, Pushed, Update};
@@ -55,7 +55,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if options.cloning {
                     notice = Some(commits::protect(&data_dir()?, &repo)?);
                 }
-                let copies = download(&url, &repo, state, &options)?;
+                let (copies, imported) = download(&url, &repo, state, &options)?;
                 remember_state(&repo, state, records);
                 if let Some(notice) = notice.filter(|_| !options.quiet) {
                     eprintln!("{notice}");
@@ -65,7 +65,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 // Git can go on, whatever else this node still has to get. It waits
                 // for this program at the end.
                 stdout.flush()?;
-                seed(&url, records, copies, options.quiet);
+                if seed(&url, records, copies, options.quiet) {
+                    for pack in imported {
+                        // The user still gets what they asked git for.
+                        let _ = seed::share_pack(&data_dir()?, url.repo, &pack);
+                    }
+                }
             }
             // The same for each branch and tag to change.
             "" if !updates.is_empty() => {
@@ -84,6 +89,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 write!(stdout, "{}", report(&updates, &pushed))?;
                 updates.clear();
+                // The push is done, whatever becomes of this.
+                stdout.flush()?;
+                if let Some(pack) = pushed.new_pack {
+                    let _ = seed::share_new_pack(&data_dir, &repo, url.repo, pack);
+                }
             }
             "" => {
                 // Git doesn't ask for anything if the repo has it all. If something
@@ -110,8 +120,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if io::stderr().is_terminal() {
                     eprintln!("Connecting through Tor. This can take a minute...");
                 }
-                let records = local::records(&data_dir()?, url.clone())?;
+                let (records, problem) = local::records(&data_dir()?, url.clone())?;
                 let state = records.verify(url.repo)?;
+                if let Some(problem) = problem {
+                    // A sync may have got something that this repo doesn't have yet.
+                    let is_useful = line == "list"
+                        && fetch::is_fetch()
+                        && fetch::is_new(&Repo::open(Path::new("."))?, &state)?;
+                    if !is_useful {
+                        return Err(problem.into());
+                    }
+                    if !options.quiet {
+                        eprintln!(
+                            "warning: this gets only what this computer already has, because there was a problem: {problem}"
+                        );
+                    }
+                }
                 write!(stdout, "{}", list(&state, line == "list for-push"))?;
                 official = Some((records, state));
             }
@@ -168,13 +192,14 @@ impl Options {
 }
 
 /// Adds everything that is official to a git repo. Returns copies of what it
-/// downloaded, if this node needs them, or why they couldn't be made.
+/// downloaded, if this node needs them, or why they couldn't be made. Also returns
+/// where git saved each pack.
 fn download(
     url: &RepoUrl,
     repo: &Repo,
     official: &State,
     options: &Options,
-) -> Result<io::Result<Copies>, Box<dyn Error>> {
+) -> Result<(io::Result<Copies>, Vec<PathBuf>), Box<dyn Error>> {
     let data_dir = data_dir()?;
     let mut copies = Ok(Copies::new(&data_dir));
     let packs = if options.refetch {
@@ -186,10 +211,11 @@ fn download(
         if !options.quiet {
             eprintln!("{NOTHING_NEW}");
         }
-        return Ok(copies);
+        return Ok((copies, Vec::new()));
     }
     let needs_copies = seed::is_behind(&data_dir, official);
     let mut import = None;
+    let mut imported = Vec::new();
     let summary = local::download(&data_dir, url.clone(), packs, |piece| {
         if needs_copies
             && let Ok(so_far) = &mut copies
@@ -206,14 +232,14 @@ fn download(
                 current.write(&chunk)?;
                 import = Some(current);
             }
-            Piece::EndOfPack => current.finish()?,
+            Piece::EndOfPack => imported.push(current.finish()?),
         }
         Ok(())
     })?;
     if !options.quiet {
         eprintln!("{}", describe(&summary));
     }
-    Ok(copies)
+    Ok((copies, imported))
 }
 
 fn describe(summary: &Summary) -> String {
@@ -244,17 +270,22 @@ fn remember_state(repo: &Repo, state: &State, records: &Records) {
     }
 }
 
-/// Lets others get the repo from this node too.
-fn seed(url: &RepoUrl, records: &Records, copies: io::Result<Copies>, quiet: bool) {
+/// Lets others get the repo from this node too. Returns whether that worked.
+fn seed(url: &RepoUrl, records: &Records, copies: io::Result<Copies>, quiet: bool) -> bool {
     let seed = || seed::seed(&data_dir()?, url, records, copies?);
     match seed() {
-        Ok(seeded) if seeded.is_new && !quiet => eprintln!(
-            "This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status"
-        ),
-        Ok(_) => {}
+        Ok(seeded) => {
+            if seeded.is_new && !quiet {
+                eprintln!(
+                    "This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status"
+                );
+            }
+            true
+        }
         // The user still gets what they asked git for.
         Err(error) => {
             eprintln!("warning: others can't get this from this computer: {error}");
+            false
         }
     }
 }
@@ -339,6 +370,7 @@ mod tests {
         let pushed = Pushed {
             number: Some(2),
             new_url: None,
+            new_pack: None,
             refused: vec![None, Some("not\nthis".to_owned())],
         };
         let expected = "ok refs/heads/a\nerror refs/heads/b not this\n\n";

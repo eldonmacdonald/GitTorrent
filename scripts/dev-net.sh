@@ -2,6 +2,7 @@
 # Runs three separate nodes on this computer, for trying things by hand.
 #
 #   scripts/dev-net.sh start [<node>]      build GitTorrent, start alice, bob and carol, or one of them
+#   scripts/dev-net.sh start --fast [<node>]  the same, but with less time between syncs
 #   scripts/dev-net.sh stop [<node>]       stop all of them or one, but keep their files
 #   scripts/dev-net.sh shell <node>        open a terminal as that node
 #   scripts/dev-net.sh offline <node>      cut its internet connection
@@ -11,6 +12,7 @@
 #   scripts/dev-net.sh traffic <node>      list what it contacted since it started
 #   scripts/dev-net.sh testpeer <url>      join a repo as a peer that shows all it receives
 #   scripts/dev-net.sh testpeer --misbehave <name> <url>  the same, but misbehave
+#   scripts/dev-net.sh testpeer --compare <url-1> <url-2>  look for anything that links two repos on one node
 #   scripts/dev-net.sh testpeer --list     list the ways in which it can misbehave
 #
 # Their files are in /tmp/gittorrent-dev-net, or the folder set with
@@ -51,9 +53,14 @@ node_pid() { # <node>
     return 1
 }
 
-start_node() { # <node>
+start_node() { # <node> [--fast]
     local dir=$state/$1
     if node_pid "$1" >/dev/null; then
+        if [[ -e $dir/fast && ${2:-} != --fast ]]; then
+            fail "$1 is already running with --fast. To change that, first run: scripts/dev-net.sh stop $1"
+        elif [[ ! -e $dir/fast && ${2:-} == --fast ]]; then
+            fail "$1 is already running without --fast. To change that, first run: scripts/dev-net.sh stop $1"
+        fi
         echo "$1 is already running, with the IP address ${addresses[$1]}"
         return
     fi
@@ -63,7 +70,9 @@ start_node() { # <node>
             "$1" "$1" >"$dir/home/.gitconfig"
         echo "PS1='$1:\w$ '" >"$dir/home/.bashrc"
     fi
-    rm -f "$dir/traffic.pcap"
+    rm -f "$dir/traffic.pcap" "$dir/fast"
+    # Everything that runs as this node looks for this file.
+    [[ ${2:-} != --fast ]] || touch "$dir/fast" || exit 1
 
     # The options after the addresses keep the node away from services that listen
     # only on this computer, and keep the node's own services off this computer.
@@ -112,13 +121,22 @@ prepare() { # <cargo option>...
     # Other users can create folders in /tmp too, so make sure that this is ours.
     [[ -d $state ]] || mkdir -m 700 "$state" || exit 1
     [[ -O $state && ! -L $state ]] || fail "$state belongs to someone else"
-    env -u CARGO_BUILD_TARGET cargo build --release --target-dir target "$@" || exit 1
+    env -u CARGO_BUILD_TARGET CARGO_TARGET_DIR=target cargo build --release "$@" || exit 1
 }
 
 start() { # <node>...
     prepare
     local node
     for node in "$@"; do start_node "$node"; done
+}
+
+# These programs have a folder of their own, so that nobody takes them for a
+# release.
+start_fast() { # <node>...
+    prepare --target-dir target/fast --features test-fast
+    local node
+    for node in "$@"; do start_node "$node" --fast; done
+    target/fast/release/gittorrent daemon times
 }
 
 stop() { # <node>...
@@ -203,10 +221,12 @@ as_user() { # <node>
     # Otherwise it could unblock itself. ping needs net_raw. The last setting is
     # for Tor, which would refuse to use the node's folder, because the folders
     # above it seem to belong to a stranger.
+    local programs=$PWD/target/release
+    [[ ! -e $state/$1/fast ]] || programs=$PWD/target/fast/release
     as_user=(
         setpriv --bounding-set=-all,+net_raw --inh-caps=-all
         env -i HOME="$state/$1/home" USER="$1" LOGNAME="$1" SHELL=/bin/bash
-        PATH="$PWD/target/release:$PATH" TERM="${TERM:-dumb}" LANG="${LANG:-C.UTF-8}"
+        PATH="$programs:$PATH" TERM="${TERM:-dumb}" LANG="${LANG:-C.UTF-8}"
         GIT_CONFIG_NOSYSTEM=1 ARTI_FS_DISABLE_PERMISSION_CHECKS=true
     )
 }
@@ -361,8 +381,14 @@ cd "$(pwd -P)" || exit 1
 state=${GITTORRENT_DEV_NET:-/tmp/gittorrent-dev-net}
 [[ $state == /* ]] || fail "GITTORRENT_DEV_NET must be a full path, starting with /"
 
+start=start
+if [[ ${1:-} == start && ${2:-} == --fast ]]; then
+    start=start_fast
+    set -- start "${@:3}"
+fi
+
 case "$#:${1:-}" in
-1:start) start "${nodes[@]}" ;;
+1:start) "$start" "${nodes[@]}" ;;
 1:stop)
     ! node_pid testpeer >/dev/null || stop testpeer
     stop "${nodes[@]}"
@@ -377,7 +403,7 @@ case "$#:${1:-}" in
     case $1 in
     start)
         [[ $2 != testpeer ]] || fail "the test peer needs the URL of a repo. Run: scripts/dev-net.sh testpeer '<url>'"
-        start "$2"
+        "$start" "$2"
         ;;
     stop) stop "$2" ;;
     shell) shell "$2" ;;

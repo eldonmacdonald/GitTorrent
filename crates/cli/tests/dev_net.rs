@@ -32,8 +32,13 @@ impl DevNet {
     }
 
     fn started() -> Self {
+        Self::started_with(&["start"]).0
+    }
+
+    /// Also returns what the command printed.
+    fn started_with(args: &[&str]) -> (Self, String) {
         let net = Self::new();
-        let (ok, output, error) = net.run(&["start"], "");
+        let (ok, output, error) = net.run(args, "");
         assert!(ok, "{error}");
         for (node, address) in [
             ("alice", "10.77.0.11"),
@@ -43,7 +48,7 @@ impl DevNet {
             let started = format!("{node} started, with the IP address {address}");
             assert!(output.contains(&started), "{output}");
         }
-        net
+        (net, output)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -616,6 +621,21 @@ fn at_once<const N: usize>(
     })
 }
 
+/// What `gittorrent status` shows about the repo at `url`.
+fn section<'a>(status: &'a str, url: &str) -> &'a str {
+    let id = &url["gittorrent://".len()..][..64];
+    let start = status.find(&format!("Repo {id}\n")).expect(status);
+    status[start..].split("\n\n").next().unwrap()
+}
+
+/// The circuits that `gittorrent status --verbose` lists for a repo and purpose.
+fn circuits(status: &str, url: &str, purpose: &str) -> Vec<String> {
+    let lines = section(status, url).lines();
+    let lines = lines.filter(|line| line.contains(purpose));
+    let ids = lines.map(|line| line.split_whitespace().next().unwrap().to_owned());
+    ids.collect()
+}
+
 #[test]
 fn status_shows_the_connection_to_tor_and_the_circuits_used() {
     let net = DevNet::started();
@@ -657,14 +677,6 @@ fn status_shows_the_connection_to_tor_and_the_circuits_used() {
         .expect(status_of_carol);
     assert!(problems.contains(reason), "{status_of_carol}");
 
-    let circuits = |status: &str, url: &str, purpose: &str| {
-        let id = &url["gittorrent://".len()..][..64];
-        let start = status.find(&format!("Repo {id}\n")).expect(status);
-        let section = status[start..].split("\n\n").next().unwrap();
-        let lines = section.lines().filter(|line| line.contains(purpose));
-        let ids = lines.map(|line| line.split_whitespace().next().unwrap().to_owned());
-        ids.collect::<Vec<_>>()
-    };
     let signed = format!("number 1, signed by {}\n", fingerprint.trim());
     for (node, purposes) in [
         ("alice", &["  answering a peer, "][..]),
@@ -996,6 +1008,145 @@ fn a_fetch_downloads_only_what_is_new_through_tor() {
     assert!(start.elapsed() < Duration::from_secs(180));
     assert_eq!(run(list).1, before);
     for node in ["alice", "bob"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+/// What follows this in the only repo that `gittorrent status` shows.
+#[track_caller]
+fn field<'a>(status: &'a str, name: &str) -> &'a str {
+    let mut lines = status.lines().map(str::trim);
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+    value.expect(status).trim()
+}
+
+#[test]
+fn a_node_gets_new_commits_by_itself_through_tor() {
+    let (net, output) = DevNet::started_with(&["start", "--fast"]);
+    let times =
+        "Each repo syncs up to 30s after the daemon starts, then 30s to 1m after each sync.\n";
+    assert!(output.ends_with(times), "{output}");
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    net.shell(
+        "bob",
+        &format!("git clone --quiet '{}' copy", urls(&shared)[0]),
+    );
+
+    // Bob misses a push, and then nobody runs a git command there.
+    net.succeed(&["stop", "bob"]);
+    let push = "cd repo && git commit --quiet --allow-empty --message=new &&
+        git push --quiet origin main && git rev-parse main";
+    let pushed = net.shell("alice", push);
+    net.succeed(&["start", "--fast", "bob"]);
+    net.assert_fails(&["start", "bob"], "bob is already running with --fast");
+    let list = "cd copy && git for-each-ref && git status --porcelain";
+    let before = net.shell("bob", list);
+    let wait_until = |is_expected: &dyn Fn(&str) -> bool| {
+        let start = Instant::now();
+        loop {
+            let status = net.shell("bob", "gittorrent status");
+            if is_expected(&status) {
+                return status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(300), "{status}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    let status = wait_until(&|status| {
+        field(status, "Official state").starts_with("number 2,")
+            && field(status, "Next sync").starts_with("20")
+    });
+    assert!(field(&status, "New commits").starts_with("1. "), "{status}");
+    assert_eq!(net.shell("bob", list), before);
+    let time = |name| {
+        let text = field(&status, name).replace(' ', "T").replace("TUTC", "Z");
+        humantime::parse_rfc3339(&text).expect(&status)
+    };
+    let gap = time("Next sync").duration_since(time("Last sync")).unwrap();
+    assert!((29..=61).contains(&gap.as_secs()), "{status}");
+
+    // Now others get it from bob, and he needs nobody else for it either.
+    net.succeed(&["stop", "alice"]);
+    let clone = format!(
+        "git clone --quiet '{}' copy && git -C copy rev-parse HEAD",
+        field(&status, "URL")
+    );
+    assert_eq!(net.shell("carol", &clone), pushed);
+    let fetch = "cd copy && git fetch && git rev-parse origin/main";
+    let (ok, fetched, error) = net.run(&["shell", "bob"], fetch);
+    assert!(ok, "{error}");
+    assert_eq!(fetched, pushed);
+    assert!(
+        error.contains("warning: this gets only what this computer"),
+        "{error}"
+    );
+    let status = wait_until(&|status| field(status, "Last sync").contains("failed"));
+    assert!(status.contains("couldn't reach anyone"), "{status}");
+    for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn repos_on_one_node_cant_be_linked_through_tor() {
+    let (net, _) = DevNet::started_with(&["start", "--fast"]);
+    let founders = ["alice", "carol"];
+    for founder in founders {
+        net.create_identity(founder);
+    }
+    let shared = at_once(founders.map(|founder| (founder, share(founder))), &net);
+    let shared: Vec<_> = shared
+        .iter()
+        .map(|(_, output, _)| urls(output)[0])
+        .collect();
+    let clone = |index: usize| {
+        let folder = founders[index];
+        (
+            "bob",
+            format!("git clone --quiet '{}' {folder}", shared[index]),
+        )
+    };
+    for (ok, _, error) in at_once([clone(0), clone(1)], &net) {
+        assert!(ok, "{error}");
+    }
+
+    let wait_until = |is_expected: &dyn Fn(&str) -> bool| {
+        let start = Instant::now();
+        loop {
+            let status = net.shell("bob", "gittorrent status --verbose");
+            if is_expected(&status) {
+                return status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(400), "{status}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    // One is for the clone, and the others are for syncs.
+    let getting = "  getting the official state, ";
+    let status = wait_until(&|status| {
+        let has_synced = |url: &&str| circuits(status, url, getting).len() >= 3;
+        shared.iter().all(has_synced)
+    });
+    // Every line about a circuit says when it was opened.
+    let [first, second] = [0, 1].map(|index| circuits(&status, shared[index], ", opened 20"));
+    assert!(first.len() > 3 && second.len() > 3, "{status}");
+    assert!(!first.iter().any(|id| second.contains(id)), "{status}");
+
+    // After a restart, both wait again before they sync.
+    net.succeed(&["stop", "bob"]);
+    net.succeed(&["start", "--fast", "bob"]);
+    let status = wait_until(&|status| status.starts_with("Daemon: running"));
+    for url in &shared {
+        let next = field(section(&status, url), "Next sync");
+        assert!(next.starts_with("20"), "{status}");
+    }
+
+    let seeded = [0, 1].map(|index| field(section(&status, shared[index]), "URL"));
+    let (ok, output, error) = net.run(&["testpeer", "--compare", seeded[0], seeded[1]], "");
+    assert!(ok, "{output}{error}");
+    assert!(output.ends_with("\nNone of them is in both.\n"), "{output}");
+    for node in ["alice", "bob", "carol", "testpeer"] {
         assert_used_only_tor(&net, node);
     }
 }

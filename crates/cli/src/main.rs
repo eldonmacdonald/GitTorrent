@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use gittorrent::sync::Times;
 use gittorrent::{commits, daemon, data_dir, local, passphrase};
 use gittorrent_core::config::Config;
 use gittorrent_core::identity::{Identity, LockedIdentity, Nickname, Profile};
@@ -69,6 +70,8 @@ enum IdentityCommand {
 enum DaemonCommand {
     /// Run the daemon in this terminal. Other commands start it by themselves
     Run,
+    /// Show how often the daemon syncs each repo
+    Times,
 }
 
 fn main() -> ExitCode {
@@ -94,6 +97,10 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Status { verbose } => status::show(&data_dir, verbose),
         Command::Config { setting, value } => configure(&data_dir, setting.zip(value)),
         Command::Daemon(DaemonCommand::Run) => daemon::run(&data_dir),
+        Command::Daemon(DaemonCommand::Times) => {
+            println!("{}", Times::current());
+            Ok(())
+        }
     }
 }
 

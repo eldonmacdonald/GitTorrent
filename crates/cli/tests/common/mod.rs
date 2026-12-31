@@ -43,6 +43,9 @@ impl Network {
 pub struct Node {
     pub home: TempDir,
     network: Network,
+    /// The shortest time between two syncs, in milliseconds. Without it, there are
+    /// none.
+    pub sync: Option<u32>,
 }
 
 impl Node {
@@ -50,6 +53,7 @@ impl Node {
         let node = Self {
             home: tempfile::tempdir().unwrap(),
             network: network.clone(),
+            sync: None,
         };
         for (setting, value) in [
             ("user.name", "Test"),
@@ -150,6 +154,9 @@ impl Node {
             // Otherwise it could ask in the terminal that runs the tests.
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
+        if let Some(sync) = self.sync {
+            command.env("GITTORRENT_TEST_SYNC", sync.to_string());
+        }
         command
     }
 

@@ -2,11 +2,14 @@
 
 pub mod commits;
 pub mod daemon;
+#[cfg(feature = "test-fast")]
+mod fast;
 pub mod fetch;
 pub mod local;
 pub mod passphrase;
 pub mod push;
 pub mod seed;
+pub mod sync;
 #[cfg(feature = "test-transport")]
 mod test_network;
 mod unlocked;

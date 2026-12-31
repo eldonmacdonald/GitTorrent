@@ -24,6 +24,8 @@ use gittorrent_net::swarm::{Piece, Summary};
 use gittorrent_net::transport::Network;
 use serde::{Deserialize, Serialize};
 
+use crate::sync::Syncs;
+
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +56,9 @@ pub enum Request {
 pub enum Answer {
     Address(OnionAddress),
     Records(Records),
+    /// Those that this node has, and why no peer could tell whether there are newer
+    /// ones.
+    OnlyStored(Records, String),
     Piece(Piece),
     Downloaded(Summary),
     Done,
@@ -70,6 +75,8 @@ pub struct Status {
     /// The repos that it serves, and where.
     pub served: Vec<(RepoId, OnionAddress)>,
     pub activity: Activity,
+    /// The syncs of each repo that it serves.
+    pub syncs: Vec<(RepoId, Syncs)>,
 }
 
 /// What the daemon sends: the length of the answer or error, then itself.
@@ -117,10 +124,12 @@ pub fn remove(data_dir: &Path, repo: RepoId) -> Result<(), Box<dyn Error>> {
     ask_to_do(data_dir, &Request::Remove(repo))
 }
 
-/// Gets the current records of the repo at a URL.
-pub fn records(data_dir: &Path, url: RepoUrl) -> Result<Records, Box<dyn Error>> {
+/// Gets the current records of the repo at a URL. If only this node could be asked,
+/// it also returns the reason, since there can be newer ones.
+pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<String>), Box<dyn Error>> {
     match ask(data_dir, &Request::Records(url.repo, url.peers))? {
-        Answer::Records(records) => Ok(records),
+        Answer::Records(records) => Ok((records, None)),
+        Answer::OnlyStored(records, reason) => Ok((records, Some(reason))),
         answer => Err(unexpected(&answer)),
     }
 }

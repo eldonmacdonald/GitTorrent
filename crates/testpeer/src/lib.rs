@@ -1,6 +1,7 @@
 //! TEST ONLY: a peer that shows everything it receives, and misbehaves on
 //! request. `scripts/dev-net.sh testpeer` runs it.
 
+pub mod compare;
 pub mod misbehaviour;
 mod observe;
 mod readable;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use gittorrent::local;
 use gittorrent_core::chunks::{CHUNK_SIZE, Manifest, PackId};
+use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::Records;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::protocol::{self, Source};
@@ -42,16 +44,7 @@ pub async fn run(
     output: impl Write + Send + 'static,
 ) -> Result<Infallible, String> {
     let url = options.url;
-    let known: HashSet<_> = options
-        .nodes
-        .iter()
-        .filter_map(|node| local::host_if_running(node, url.repo).ok())
-        .collect();
-    if let Some(stranger) = url.peers.iter().find(|&peer| !known.contains(peer)) {
-        return Err(format!(
-            "refusing to contact {stranger}, because no node that scripts/dev-net.sh is running shares this repo there"
-        ));
-    }
+    let known = known_addresses(&options.nodes, &url)?;
 
     let log = Log::new(&options.messages, output)
         .map_err(|e| format!("can't write to {}: {e}", options.messages.display()))?;
@@ -61,7 +54,7 @@ pub async fn run(
         log.dir().display()
     ));
     log.say("Joining the repo through Tor. This can take a minute...");
-    let observed = Observed::new(transport, known, log.clone());
+    let observed = Observed::new(Arc::new(transport), known, log.clone());
     let mut repo = download(&observed, &url, waits).await?;
     let change = match options.misbehaviour {
         Some(misbehaviour) => Some(misbehaviour.apply(&mut repo)?),
@@ -103,6 +96,21 @@ pub async fn run(
     log.say(&format!("URL: {url}"));
     log.say(&format!("To clone from it, run: git clone '{url}' copy"));
     std::future::pending().await
+}
+
+/// Where the nodes that are running share the repo. Fails if the URL has any other
+/// address.
+fn known_addresses(nodes: &[PathBuf], url: &RepoUrl) -> Result<HashSet<OnionAddress>, String> {
+    let known: HashSet<_> = nodes
+        .iter()
+        .filter_map(|node| local::host_if_running(node, url.repo).ok())
+        .collect();
+    if let Some(stranger) = url.peers.iter().find(|&peer| !known.contains(peer)) {
+        return Err(format!(
+            "refusing to contact {stranger}, because no node that scripts/dev-net.sh is running shares this repo there"
+        ));
+    }
+    Ok(known)
 }
 
 /// What it got, and gives to others.

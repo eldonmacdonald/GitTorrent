@@ -8,10 +8,13 @@ default-run = "gittorrent"
 [features]
 # For tests only, which run nodes that connect without Tor.
 test-transport = ["gittorrent-net/test-transport"]
+# For scripts/dev-net.sh start --fast, which shortens the time between syncs.
+test-fast = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
+getrandom = "0.4"
 gittorrent-core = { path = "../core" }
 gittorrent-gitio = { path = "../gitio" }
 gittorrent-net = { path = "../net" }
@@ -66,6 +69,10 @@ required-features = ["test-transport"]
 
 [[test]]
 name = "status"
+required-features = ["test-transport"]
+
+[[test]]
+name = "sync"
 required-features = ["test-transport"]
 
 [[test]]

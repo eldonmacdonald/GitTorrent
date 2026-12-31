@@ -9,6 +9,7 @@ use clap::Parser;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::swarm::Waits;
 use gittorrent_net::tor::Tor;
+use gittorrent_testpeer::compare::{self, compare};
 use gittorrent_testpeer::misbehaviour::{self, Misbehaviour};
 use gittorrent_testpeer::{Options, run};
 
@@ -17,6 +18,7 @@ use gittorrent_testpeer::{Options, run};
 #[derive(Parser)]
 #[command(
     override_usage = "scripts/dev-net.sh testpeer [--misbehave <NAME>] '<URL>'
+       scripts/dev-net.sh testpeer --compare '<URL-1>' '<URL-2>'
        scripts/dev-net.sh testpeer --list"
 )]
 struct Cli {
@@ -29,8 +31,12 @@ struct Cli {
     /// Misbehave in one of the ways that --list shows
     #[arg(long, value_name = "NAME", hide_possible_values = true)]
     misbehave: Option<Misbehaviour>,
+    /// Look for anything that links two repos on the same node to each other, then
+    /// stop
+    #[arg(long, num_args = 2, value_names = ["URL-1", "URL-2"], conflicts_with_all = ["misbehave", "url"])]
+    compare: Option<Vec<String>>,
     /// The URL of a repo that a node started by scripts/dev-net.sh shares
-    #[arg(required_unless_present = "list")]
+    #[arg(required_unless_present_any = ["list", "compare"])]
     url: Option<String>,
 }
 
@@ -43,21 +49,34 @@ fn main() -> ExitCode {
 }
 
 fn start(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(url) = cli.url.filter(|_| !cli.list) else {
+    if cli.list {
         print!("{}", misbehaviour::list());
         return Ok(());
-    };
+    }
     let own = cli.dev_net.join("testpeer");
+    let (nodes, messages) = (nodes(&cli.dev_net)?, own.join("messages"));
+    let runtime = tokio::runtime::Runtime::new()?;
+    // It connects to nothing before it is used.
+    let tor = async || Tor::new(&own.join("tor")).await;
+    if let Some([first, second]) = cli.compare.as_deref() {
+        let options = compare::Options {
+            urls: [RepoUrl::parse(first)?, RepoUrl::parse(second)?],
+            nodes,
+            messages,
+        };
+        return runtime.block_on(async {
+            let outputs = [io::stdout(), io::stdout()];
+            Ok(compare(tor().await?, Waits::default(), options, outputs).await?)
+        });
+    }
     let options = Options {
-        url: RepoUrl::parse(&url)?,
+        url: RepoUrl::parse(&cli.url.unwrap_or_default())?,
         misbehaviour: cli.misbehave,
-        nodes: nodes(&cli.dev_net)?,
-        messages: own.join("messages"),
+        nodes,
+        messages,
     };
-    tokio::runtime::Runtime::new()?.block_on(async {
-        // It connects to nothing before it is used.
-        let tor = Tor::new(&own.join("tor")).await?;
-        match run(tor, Waits::default(), options, io::stdout()).await? {}
+    runtime.block_on(async {
+        match run(tor().await?, Waits::default(), options, io::stdout()).await? {}
     })
 }
 

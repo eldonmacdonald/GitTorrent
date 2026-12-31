@@ -6,7 +6,7 @@ use std::error::Error;
 use std::io::Seek;
 use std::path::Path;
 
-use gittorrent_core::chunks::Manifest;
+use gittorrent_core::chunks::{Manifest, PackId};
 use gittorrent_core::files::describe;
 use gittorrent_core::identity::LockedIdentity;
 use gittorrent_core::records::{Records, State};
@@ -62,6 +62,8 @@ pub struct Pushed {
     pub number: Option<u64>,
     /// Where others can get the repo from this node, if it didn't publish it before.
     pub new_url: Option<RepoUrl>,
+    /// The pack with what others didn't have yet, if there is any.
+    pub new_pack: Option<PackId>,
     /// Why each update was refused, if it was.
     pub refused: Vec<Option<String>>,
 }
@@ -105,6 +107,7 @@ pub fn push(
         return Ok(Pushed {
             number: None,
             new_url: None,
+            new_pack: None,
             refused,
         });
     }
@@ -112,6 +115,7 @@ pub fn push(
         return Ok(Pushed {
             number: None,
             new_url: None,
+            new_pack: None,
             refused,
         });
     }
@@ -166,6 +170,7 @@ pub fn push(
     Ok(Pushed {
         number: Some(state.number),
         new_url,
+        new_pack: new_packs.first().map(|(manifest, _)| manifest.id()),
         refused,
     })
 }

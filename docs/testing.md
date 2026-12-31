@@ -1165,6 +1165,7 @@ Tor:    connected
 Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Founder:         rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
   Official state:  number 1, signed by rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Last sync:       not needed, because this node publishes the repo
   Connected peers: 0
   URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion
   Note: This URL includes this node's address. Sharing it can link you to that address.
@@ -1221,6 +1222,9 @@ Tor:    connected
 Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Founder:         rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
   Official state:  number 1, signed by rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
+  Last sync:       none since the daemon started
+  Next sync:       2026-12-30 03:21:17 UTC
+  New commits:     none
   Connected peers: 0
   Peers:
     m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion  not connected now
@@ -2200,6 +2204,68 @@ Expected: the clone succeeds, and `rev-parse` prints the same hash as it did for
 
 With alice's URL, `git clone '<url>' failed` as carol ends with `error: couldn't reach anyone who shares this repo`, so the copy did come from bob.
 
+### A large repo is on the disk once
+
+As alice, start her node again in a normal terminal with `scripts/dev-net.sh start alice`, then open a new terminal and share a repo of 20 MB:
+
+```
+git init large
+cd large
+head -c 20000000 /dev/urandom > noise
+git add noise
+git commit -m large
+gittorrent init
+```
+
+Expected: `init` also prints `What you shared is now on this computer twice. To free that space, run: git gc`. Do that, and compare:
+
+```
+du -shc .git ~/.local/share/gittorrent/repos
+git gc
+du -shc .git ~/.local/share/gittorrent/repos
+```
+
+Expected: the total falls from about 40 MB to about 20 MB. Now push another large file, and run `git gc` once more:
+
+```
+head -c 20000000 /dev/urandom > more
+git add more
+git commit -m more
+git push origin main
+git gc
+du -shc .git ~/.local/share/gittorrent/repos
+```
+
+Expected: the total is about 40 MB, not 60.
+
+As carol, with the URL that `init` printed in quotes:
+
+```
+cd ~
+git clone '<url of large>' large
+du -sh large/.git
+du -shc large/.git .local/share/gittorrent/repos
+find large/.git .local/share/gittorrent/repos -name '*.pack' -size +1M -printf '%i %p\n'
+```
+
+Expected: the clone's `.git` has about 40 MB, and the total of both folders is also about 40 MB. `find` prints two pairs of files. Those in a pair start with the same number, because they are the same file on the disk.
+
+Delete the stored repo, then check the clone:
+
+```
+rm -r .local/share/gittorrent/repos/<repo id of large>
+git -C large fsck --full; echo $?
+```
+
+Expected: `0`. After `git -C large fetch`, carol's node has the repo again. Now delete the clone, then get it again from what the node has:
+
+```
+rm -rf large
+git clone '<url of large>' large
+```
+
+Expected: `Downloaded nothing, because this computer already has the repo.`
+
 ### It is still shared after a restart
 
 In a normal terminal:
@@ -2230,6 +2296,338 @@ cd -
 ```
 
 Expected: `ls` lists the records, a manifest and a chunk, each as a `.bin` and a `.txt` file. The first `grep` finds nothing and prints `1`. The second one prints `0001-records.txt`, which names alice as the founder.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-08: Keep seeded repos fresh
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Everything except the part with normal times is also tested automatically without Tor: `cargo test -p gittorrent --all-features --test sync --test test_peer`.
+
+### Start nodes that sync often
+
+```
+scripts/dev-net.sh start --fast
+```
+
+Expected: the first time, this builds everything again in a folder of its own, which takes several minutes. The last line is:
+
+```
+Each repo syncs up to 30s after the daemon starts, then 30s to 1m after each sync.
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open.
+
+`scripts/dev-net.sh start bob` now ends with `error: bob is already running with --fast`. A node that was stopped needs `--fast` again when it is started, or it uses the normal times.
+
+### A node that was offline catches up
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+gittorrent status
+```
+
+Expected in `status`, among the rest, with a time less than a minute after the clone:
+
+```
+  Official state:  number 1, signed by <fingerprint of alice>
+  Last sync:       none since the daemon started
+  Next sync:       2026-12-30 21:14:38 UTC
+  New commits:     none
+```
+
+Take bob offline in a normal terminal. This also closes his terminal:
+
+```
+scripts/dev-net.sh stop bob
+```
+
+As alice:
+
+```
+echo two > file
+git commit -am second
+git commit --allow-empty -m third
+git push origin main
+```
+
+In a normal terminal, run `scripts/dev-net.sh start --fast bob`. Open a new terminal as bob, and run only this, every few seconds:
+
+```
+gittorrent status
+```
+
+Expected, within about two minutes:
+
+```
+  Official state:  number 2, signed by <fingerprint of alice>
+  Last sync:       2026-12-30 21:17:02 UTC
+  Next sync:       2026-12-30 21:17:47 UTC
+  New commits:     2. To get them, run git fetch in your copy of the repo
+```
+
+The next sync is 30 to 60 seconds after the last one. Once it is over, `Last sync` shows a later time, and the next one is again that far away.
+
+### A sync leaves the working repo alone
+
+As bob, start some work:
+
+```
+cd copy
+echo unfinished > file
+echo new > staged
+git add staged
+git status > ~/before; git diff >> ~/before; git for-each-ref >> ~/before
+```
+
+As alice, run `git commit --allow-empty -m fourth` and `git push origin main`. As bob, run `gittorrent status` until it shows state number 3 and `3` new commits. Then:
+
+```
+git status > ~/after; git diff >> ~/after; git for-each-ref >> ~/after
+cmp ~/before ~/after && echo unchanged
+```
+
+Expected: `unchanged`.
+
+### A bad state is refused
+
+In a normal terminal, with alice's URL:
+
+```
+scripts/dev-net.sh testpeer --misbehave forged-state '<url>'
+```
+
+Once it is ready, tell bob's node about it. As bob, with both addresses in one URL:
+
+```
+git remote set-url origin '<url>&peer=<address of the test peer>'
+git fetch
+gittorrent status
+```
+
+Expected: `git fetch` works, and `New commits:` is `none`. `status` shows state number 3 and, at the end, `dropped the peer <address of the test peer>: the state isn't a valid one signed by a maintainer of the repo`. At every sync, the test peer prints `Sending a forged state: number 4`, and that problem gets a new time.
+
+Now only the test peer is left to ask. In another normal terminal, run `scripts/dev-net.sh stop alice`. As bob, run `gittorrent status` until the last sync has failed, which takes up to about three minutes. Expected:
+
+```
+  Official state:  number 3, signed by <fingerprint of alice>
+  Last sync:       2026-12-30 21:26:40 UTC, failed: couldn't get this repo from a peer: the state isn't a valid one signed by a maintainer of the repo
+```
+
+As carol, with the URL that bob's `status` shows:
+
+```
+git clone '<url of bob>' copy
+git -C copy log --format=%s
+```
+
+Expected: `fourth`, `third`, `second` and `first`. Stop the test peer with Ctrl+C.
+
+### Fetch without any peer
+
+In a normal terminal, start alice again with `scripts/dev-net.sh start --fast alice`. As alice, in a new terminal:
+
+```
+cd repo
+git commit --allow-empty -m fifth
+git push origin main
+```
+
+As bob, run `gittorrent status` until it shows state number 4 and `1` new commit. If a sync fails because alice's node has just started, the next one works. In a normal terminal, run `scripts/dev-net.sh stop alice`. As bob:
+
+```
+git fetch; echo $?
+git log -1 --format=%s origin/main
+git fetch; echo $?
+```
+
+Expected: the first `git fetch` takes up to 3 minutes. It prints the lines below and `0`, and `git log` prints `fifth`. The second one has nothing left to get, so it ends with `error: couldn't reach anyone who shares this repo` and `128`.
+
+```
+warning: this gets only what this computer already has, because there was a problem: couldn't reach anyone who shares this repo. They may be offline, or this computer may have lost its connection. Try again later
+Downloaded nothing, because this computer already has the repo.
+```
+
+### The normal times
+
+In a normal terminal, start alice and bob without `--fast`:
+
+```
+scripts/dev-net.sh stop
+scripts/dev-net.sh start
+```
+
+As alice, in a new terminal, push another commit. As bob, run `gittorrent status`. Expected: `Next sync:` is at most 20 minutes after the start. After that time, `status` shows state number 5, and the next sync is 20 to 40 minutes after the last one.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-28: Keep repos unlinkable
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start --fast
+```
+
+This shortens the time between syncs to 30 to 60 seconds, as in US-08. Most of these steps are also tested automatically without Tor: `cargo test -p gittorrent -p gittorrent-testpeer --all-features --lib --test sync --test test_peer`.
+
+### Seed two repos by different founders
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m one
+gittorrent init
+```
+
+Do the same as carol, with `Carol` as the nickname and `two` instead of `one`. The content must differ, because the same files and commits in both repos would link them to each other.
+
+As bob, with the URLs that both of them got, in quotes:
+
+```
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
+git clone '<url of alice>' one
+git clone '<url of carol>' two
+```
+
+### Each repo has its own circuits
+
+Wait about three minutes, so that both repos sync a few times. As bob:
+
+```
+gittorrent status --verbose
+```
+
+Expected: under `Tor circuits in the last hour:`, each of the two repos has one circuit for `downloading` and several for `getting the official state`. The first word of each line names the circuit. This prints every name that is under more than one repo:
+
+```
+gittorrent status --verbose | awk '/^Repo / { repo = $2 } /, opened / { print $1, repo }' | sort -u | cut -d ' ' -f 1 | uniq -d
+```
+
+Expected: nothing.
+
+### Each repo syncs at its own times
+
+As bob, record the times for five minutes:
+
+```
+for i in {1..60}; do gittorrent status | grep -E '^Repo|(Last|Next) sync: +20'; sleep 5; done | awk '/^Repo/ { repo = substr($2, 1, 8); last = "" } / Last / { last = $4 } / Next / && last { print repo, "last", last, "next", $4; last = "" }' | sort -u
+```
+
+Expected: several lines for each repo, such as `d66b560f last 21:17:02 next 21:17:47`. The time between the two varies from about 30 to 60 seconds, and differs between the repos.
+
+In a normal terminal, restart bob's node. This also closes his terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh start --fast bob
+```
+
+Open a new terminal as bob, and run `gittorrent status` right away. Expected: both repos show `none since the daemon started` as the last sync. Their next syncs are at different times within 30 seconds of the start. By chance, they can be in the same second. If so, restart the node again.
+
+### Nothing that bob sends links the repos
+
+In a normal terminal, with the two URLs that bob's `status` shows:
+
+```
+scripts/dev-net.sh testpeer --compare '<url-1>' '<url-2>'; echo $?
+```
+
+The test peer downloads both repos from bob's node. It also asks each address for the other repo. Then it compares every address, ID, key, signature and hash that it got, and stops. Expected, after cargo's output and the messages that it received:
+
+```
+Asking <address 1> for the other repo...
+Received 0004-unknown-repo:
+...
+It says that it doesn't have that one.
+Asking <address 2> for the other repo...
+...
+It says that it doesn't have that one.
+Compared 9 addresses and identifiers from the first URL with 9 from the second one.
+None of them is in both.
+0
+```
+
+It compares only what can identify something. It leaves out sizes, state numbers, the protocol version and the names of branches.
+
+To see that it finds a link if there is one, share another repo as alice:
+
+```
+git init ~/other
+cd ~/other
+echo three > file
+git add file
+git commit -m three
+gittorrent init
+```
+
+Compare the URLs of alice's two repos in the same way. Expected: she founded both, so her fingerprint is found, and the last line is `1`:
+
+```
+Found in both: <fingerprint of alice>
+    first URL: founder in 0001-records, maintainer in 0001-records
+    second URL: founder in 0001-records, maintainer in 0001-records
+error: anyone who has both URLs can link these repos to each other
+```
+
+This is by design: whoever founds two repos under one identity is publicly linked to both. Someone who only seeds them isn't.
+
+### No message has both an address and an identity
+
+Also save what other nodes ask the test peer for. In a normal terminal, run `scripts/dev-net.sh testpeer '<url of alice>'`. Once it is ready, run the clone command that it prints as carol. Then stop the test peer with Ctrl+C, and search everything that it saved in all runs:
+
+```
+cd /tmp/gittorrent-dev-net/testpeer/messages
+ls */*-unreadable.txt
+grep -lE '(founder|maintainer): ' */*.txt
+grep -la '\.onion' */*
+cd -
+```
+
+Expected: `ls` finds no such file, so the `.txt` files show everything that is in the messages. The first `grep` lists only files named `0001-records.txt`, or a later number if Tor was slow, because only records contain identities. The second one finds nothing, because no message contains an onion address yet.
+
+### The normal times
+
+In a normal terminal, start the nodes without `--fast`:
+
+```
+scripts/dev-net.sh stop
+scripts/dev-net.sh start
+```
+
+As bob, in a new terminal, run `gittorrent status` now, and again every 20 minutes for about two hours. Expected: each repo's first sync is at a random time within 20 minutes of the start. After that, the next sync is 20 to 40 minutes after the last one. That time is different after each sync, and for each repo.
 
 ### Clean up
 
