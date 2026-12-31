@@ -134,6 +134,10 @@ impl<T: Transport> Transport for Observed<T> {
         })
     }
 
+    async fn forget(&self, repo: RepoId) -> io::Result<()> {
+        self.transport.forget(repo).await
+    }
+
     fn problem(&self) -> Option<String> {
         self.transport.problem()
     }

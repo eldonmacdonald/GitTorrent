@@ -60,6 +60,10 @@ name = "key"
 required-features = ["test-transport"]
 
 [[test]]
+name = "parallel"
+required-features = ["test-transport"]
+
+[[test]]
 name = "push"
 required-features = ["test-transport"]
 
@@ -81,4 +85,8 @@ required-features = ["test-transport"]
 
 [[test]]
 name = "test_peer"
+required-features = ["test-transport"]
+
+[[test]]
+name = "unseed"
 required-features = ["test-transport"]

@@ -28,7 +28,7 @@ const HARMLESS: [&str; 6] = [
     "protocol version",
     "size",
     "chunk size",
-    "first chunk",
+    "chunk",
     "number",
     "default branch",
 ];
@@ -200,7 +200,7 @@ impl Wanted<'_> {
             if is_given(protocol::request_manifest(stream, pack.id).await)? {
                 return Ok(true);
             }
-            protocol::request_chunks(stream, pack.id, 0).await?;
+            protocol::ask_for_chunk(stream, pack.id, 0).await?;
             if is_given(protocol::receive_chunk(stream, &pack.manifest, 0).await)? {
                 return Ok(true);
             }

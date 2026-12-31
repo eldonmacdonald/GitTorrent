@@ -4,6 +4,7 @@
 pub mod compare;
 pub mod misbehaviour;
 mod observe;
+mod oversized;
 mod readable;
 
 use std::collections::HashSet;
@@ -25,6 +26,7 @@ use tokio::sync::mpsc;
 
 use misbehaviour::{Change, Misbehaviour, Part};
 use observe::{Log, Observed};
+use oversized::Oversized;
 
 pub struct Options {
     pub url: RepoUrl,
@@ -77,10 +79,19 @@ pub async fn run(
             let shared = shared.clone();
             tokio::spawn(async move {
                 // If this fails, it is up to the other node to try again.
-                let served = protocol::serve(&mut stream, url.repo, &*shared).await;
-                if let Ok(Some(_)) = served {
-                    // It only ever serves what it downloaded at the start.
-                    let _ = protocol::answer_offer(&mut stream, false).await;
+                match protocol::serve(&mut stream, url.repo, &*shared).await {
+                    Ok(Some(_)) => {
+                        // It only ever serves what it downloaded at the start.
+                        let _ = protocol::answer_offer(&mut stream, false).await;
+                    }
+                    Err(error) => {
+                        if let Some(oversized) = Oversized::from_error(&error) {
+                            // Honest nodes close a connection by themselves after `stall`.
+                            let wait = waits.stall / 2;
+                            oversized.offer(&mut stream, wait, &shared.log).await;
+                        }
+                    }
+                    Ok(None) => {}
                 }
             });
         }
@@ -139,7 +150,8 @@ async fn download(transport: &impl Transport, url: &RepoUrl, waits: Waits) -> Re
     let (records, state) = (fetched.records, fetched.state);
     let (sender, mut pieces) = mpsc::channel(1);
     let download = async {
-        let result = swarm::download(transport, url, &state.packs, waits, &sender).await;
+        let packs = &state.packs;
+        let result = swarm::download(transport, url, packs, waits, &sender, |_| {}).await;
         drop(sender);
         result
     };
@@ -187,29 +199,34 @@ impl Shared {
         self.repo.packs.iter().find(|pack| pack.id == id)
     }
 
-    /// Lets the tester know when another node is about to get what was changed.
-    fn announce(&self, part: Part) {
+    /// Lets the tester know when another node is about to get what was changed. Fails if
+    /// that is oversized, so that `Oversized::offer` can take over.
+    fn announce(&self, part: Part) -> io::Result<()> {
         if let Some(change) = &self.change
-            && change.part == part
+            && change.affects(&part)
         {
             self.log.say(&format!("Sending {}", change.description));
+            if let Some(length) = change.offers {
+                return Err(io::Error::other(Oversized(length)));
+            }
         }
+        Ok(())
     }
 }
 
 impl Source for Shared {
     fn records(&self) -> io::Result<Records> {
-        self.announce(Part::Records);
+        self.announce(Part::Records)?;
         Ok(self.repo.records.clone())
     }
 
     fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
-        self.announce(Part::Manifest(id));
+        self.announce(Part::Manifest(id))?;
         Ok(self.pack(id).map(|pack| pack.manifest.clone()))
     }
 
     fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
-        self.announce(Part::Chunk(id, index));
+        self.announce(Part::Chunk(id, index))?;
         let chunk = self
             .pack(id)
             .and_then(|pack| pack.content.chunks(CHUNK_SIZE).nth(index));
@@ -217,7 +234,8 @@ impl Source for Shared {
     }
 
     fn peers(&self) -> Vec<String> {
-        self.announce(Part::Peers);
+        // A list of peers is never oversized.
+        let _ = self.announce(Part::Peers);
         self.repo.peers.clone()
     }
 }

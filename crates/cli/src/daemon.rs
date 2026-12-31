@@ -21,7 +21,7 @@ use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::{Monitor, Monitored, Purpose};
 use gittorrent_net::pex::Contacts;
 use gittorrent_net::protocol;
-use gittorrent_net::swarm::{self, Piece, Summary, Waits};
+use gittorrent_net::swarm::{self, Piece, Progress, Summary, Waits};
 use gittorrent_net::tor::Tor;
 use gittorrent_net::transport::{Host, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,8 +31,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
-use crate::local::{self, Answer, Files, Request, Status};
-use crate::sync::{MAX_CHECKS, MAX_TAKEN, Served, Syncer, Times};
+use crate::local::{self, Answer, Downloading, Files, Request, Status};
+use crate::sync::{Doubt, MAX_CHECKS, MAX_TAKEN, Served, Syncer, Times};
 use crate::unlocked::Key;
 
 /// How many connections from peers each repo has at once. Others wait.
@@ -113,6 +113,12 @@ async fn serve(
             key.wipe_if_locked();
         }
     });
+    // A crash or an error got in the way of these.
+    for repo in daemon.store.unfinished_removals()? {
+        if let Err(error) = daemon.finish_removal(repo).await {
+            eprintln!("can't delete what is left of the repo {repo}: {error}");
+        }
+    }
     for repo in daemon.store.repos()? {
         if let Err(error) = daemon.host(repo, times.after_start(), false) {
             eprintln!("can't serve the repo {repo}: {error}");
@@ -142,6 +148,8 @@ struct Daemon<T> {
     transport: Arc<T>,
     waits: Waits,
     hosted: Mutex<HashMap<RepoId, Hosted>>,
+    /// Whoever has this can start or stop serving repos.
+    hosting: tokio::sync::Mutex<()>,
     monitor: Arc<Monitor>,
     key: Arc<Key>,
     syncer: Arc<Syncer<T>>,
@@ -177,6 +185,7 @@ impl<T: Transport> Daemon<T> {
             transport,
             waits,
             hosted: Mutex::default(),
+            hosting: tokio::sync::Mutex::default(),
             monitor,
             key: Arc::new(Key::new(data_dir, minute)),
             syncer,
@@ -219,11 +228,24 @@ impl<T: Transport> Daemon<T> {
         command: &mut UnixStream,
     ) -> io::Result<Result<Summary, String>> {
         let (sender, mut pieces) = mpsc::channel(MAX_WAITING_PIECES);
-        let download = async move { Ok(self.get_packs(url, packs, &sender).await) };
+        let (progress, mut shown) = watch::channel(Progress::default());
+        let show = |new| _ = progress.send_replace(new);
+        let download = async move { Ok(self.get_packs(url, packs, &sender, show).await) };
         let pass_on = async {
-            while let Some(piece) = pieces.recv().await {
-                let piece = local::encode(&Ok(Answer::Piece(piece)))?;
-                command.write_all(&piece).await?;
+            loop {
+                let part = tokio::select! {
+                    // Progress comes first, or the end of the pieces would hide the last.
+                    biased;
+                    Ok(()) = shown.changed() => {
+                        Downloading::Progress(shown.borrow_and_update().clone())
+                    }
+                    piece = pieces.recv() => match piece {
+                        Some(piece) => Downloading::Piece(piece),
+                        None => break,
+                    }
+                };
+                let part = local::encode(&Ok(Answer::Downloading(part)))?;
+                command.write_all(&part).await?;
             }
             io::Result::Ok(())
         };
@@ -239,6 +261,7 @@ impl<T: Transport> Daemon<T> {
         url: &RepoUrl,
         packs: &[PackId],
         pieces: &mpsc::Sender<Piece>,
+        show: impl Fn(Progress) + Send + Sync,
     ) -> Result<Summary, String> {
         if self.is_published_here(url.repo)? {
             self.read_stored(url.repo, packs, pieces).await?;
@@ -253,7 +276,7 @@ impl<T: Transport> Daemon<T> {
         }
         let transport = self.transport(url.repo, Purpose::Download);
         let url = self.syncer.with_contacts(&without_self(&self.store, url));
-        swarm::download(&transport, &url, &missing, self.waits, pieces).await
+        swarm::download(&transport, &url, &missing, self.waits, pieces, show).await
     }
 
     /// Whether this node has a repo that it didn't get from others, or to which its
@@ -281,18 +304,19 @@ impl<T: Transport> Daemon<T> {
         let newest = if url.peers.is_empty() {
             let transport = self.transport(url.repo, Purpose::GetState);
             let newest = swarm::fetch_records(&transport, &url, self.waits).await;
-            newest.map(|newest| (newest.records, newest.state))
+            let newest = newest.map(|newest| (newest.records, newest.state));
+            newest.map_err(Doubt::Unknown)
         } else {
             self.syncer.fetch_records(&url).await
         };
         let (records, state) = match (newest, stored.as_ref()) {
             (Ok(newest), _) => newest,
-            (Err(reason), Some(stored)) => {
-                return Ok(Answer::OnlyStored(stored.clone(), reason));
+            (Err(doubt), Some(stored)) => {
+                return Ok(Answer::OnlyStored(stored.clone(), doubt));
             }
-            (Err(reason), None) => return Err(reason),
+            (Err(doubt), None) => return Err(doubt.reason()),
         };
-        // Peers can be behind this node.
+        // Usually, both are the same.
         let is_ahead = |stored: &Records| {
             let stored = stored.verify(url.repo);
             stored.is_ok_and(|stored| stored.number >= state.number)
@@ -329,6 +353,7 @@ impl<T: Transport> Daemon<T> {
     async fn handle(&self, request: Request) -> Result<Answer, String> {
         match request {
             Request::Host(repo) => {
+                let _hosting = self.hosting.lock().await;
                 // Its state is new, unless it is already being served.
                 let first_sync = self.syncer.times.after_sync();
                 let introduces = self.syncer.times.announces_new;
@@ -342,6 +367,10 @@ impl<T: Transport> Daemon<T> {
             Request::WaitUntilReachable(repo) => {
                 self.wait_until_reachable(repo).await?;
                 Ok(Answer::Done)
+            }
+            Request::FindCopies(repo) => {
+                let peers = self.syncer.find_copies(repo).await?;
+                Ok(Answer::Peers(peers))
             }
             Request::Remove(repo) => {
                 self.remove(repo).await.map_err(|e| e.to_string())?;
@@ -447,7 +476,11 @@ impl<T: Transport> Daemon<T> {
         swarm::wait_until_reachable(&transport, address, reachable, self.waits).await
     }
 
+    /// Stops serving a repo, and deletes everything that this node has of it.
     async fn remove(&self, repo: RepoId) -> io::Result<()> {
+        let _hosting = self.hosting.lock().await;
+        // From here on, not even a restart brings it back.
+        self.store.start_removal(repo)?;
         let hosted = self.hosted.lock().unwrap().remove(&repo);
         if let Some(hosted) = hosted {
             for task in hosted.tasks {
@@ -458,7 +491,21 @@ impl<T: Transport> Daemon<T> {
         }
         self.syncer.syncs.lock().unwrap().remove(&repo);
         self.syncer.contacts.forget(repo);
-        self.store.remove(repo)
+        self.monitor.forget(repo);
+        self.finish_removal(repo).await.map_err(|error| {
+            io::Error::other(format!(
+                "this node stopped seeding the repo, but couldn't delete everything yet: {error}. It tries again the next time that its daemon starts"
+            ))
+        })
+    }
+
+    /// Deletes what is left of a repo whose removal was started.
+    async fn finish_removal(&self, repo: RepoId) -> io::Result<()> {
+        // If the user got it again since, the address is in use.
+        if !self.store.repos()?.contains(&repo) {
+            self.transport.forget(repo).await?;
+        }
+        self.store.finish_removal(repo)
     }
 }
 
@@ -528,6 +575,7 @@ mod tests {
     #[cfg(feature = "test-transport")]
     mod reachability {
         use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         use gittorrent_core::chunks::Manifest;
         use gittorrent_core::identity::Nickname;
@@ -539,19 +587,30 @@ mod tests {
 
         /// Never says that an address is reachable, like Arti while a relay
         /// doesn't answer.
-        struct Silent(Loopback);
+        struct Silent {
+            network: Loopback,
+            /// Whether deleting an address fails.
+            keeps: AtomicBool,
+        }
 
         impl Transport for Silent {
             type Stream = UnixStream;
 
             async fn connect(&self, peer: OnionAddress) -> io::Result<UnixStream> {
-                self.0.connect(peer).await
+                self.network.connect(peer).await
             }
 
             fn host(&self, repo: RepoId) -> io::Result<Host<UnixStream>> {
-                let mut host = self.0.host(repo)?;
+                let mut host = self.network.host(repo)?;
                 host.reachable = watch::channel(false).1;
                 Ok(host)
+            }
+
+            async fn forget(&self, repo: RepoId) -> io::Result<()> {
+                if self.keeps.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("it is stuck"));
+                }
+                self.network.forget(repo).await
             }
 
             fn problem(&self) -> Option<String> {
@@ -559,18 +618,17 @@ mod tests {
             }
 
             async fn network(&self) -> Network {
-                self.0.network().await
+                self.network.network().await
             }
 
             fn circuit(&self, stream: &UnixStream) -> Option<String> {
-                self.0.circuit(stream)
+                self.network.circuit(stream)
             }
         }
 
-        #[tokio::test]
-        async fn an_address_that_works_is_reachable_even_if_nothing_says_so() {
-            let dir = tempfile::tempdir().unwrap();
-            let network = dir.path().join("network");
+        /// Has one repo.
+        fn daemon(dir: &Path) -> (Daemon<Silent>, RepoId) {
+            let network = dir.join("network");
             fs::create_dir(&network).unwrap();
             let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
             let genesis = Genesis::generate(alice.public_key()).unwrap();
@@ -583,32 +641,75 @@ mod tests {
                 refs: BTreeMap::from([("refs/heads/main".to_owned(), "a".repeat(40))]),
                 packs: vec![manifest.id()],
             };
-            let store = Store::new(&dir.path().join("data"));
+            let data_dir = dir.join("data");
             let records = Records::new(&genesis, &state, &alice);
             let mut packs = [(manifest, tempfile::tempfile().unwrap())];
+            let store = Store::new(&data_dir);
             store.add(repo, &records, &mut packs, &[]).unwrap();
-            let transport = Silent(Loopback {
-                network: network.clone(),
-                node: "alice".into(),
-            });
+            let transport = Silent {
+                network: Loopback {
+                    network,
+                    node: "alice".into(),
+                },
+                keeps: AtomicBool::new(false),
+            };
             let waits = Waits {
                 slow: Duration::from_millis(10),
                 give_up: Duration::from_millis(500),
                 ..Waits::default()
             };
-            let data_dir = dir.path().join("data");
             let daemon = Daemon::new(&data_dir, transport, waits, Times::NORMAL, MINUTE);
+            (daemon, repo)
+        }
+
+        #[tokio::test]
+        async fn an_address_that_works_is_reachable_even_if_nothing_says_so() {
+            let dir = tempfile::tempdir().unwrap();
+            let (daemon, repo) = daemon(dir.path());
 
             assert!(daemon.wait_until_reachable(repo).await.is_err());
             daemon.host(repo, MINUTE, false).unwrap();
             assert_eq!(daemon.wait_until_reachable(repo).await, Ok(()));
 
-            fs::remove_dir_all(network).unwrap();
+            fs::remove_dir_all(dir.path().join("network")).unwrap();
             let error = daemon.wait_until_reachable(repo).await.unwrap_err();
             assert!(error.contains("unusually long"), "{error}");
             let problems = daemon.monitor.activity().problems;
             assert_eq!(problems.len(), 1);
             assert_eq!(problems[0].reason, error);
+        }
+
+        #[tokio::test]
+        async fn a_repo_is_gone_even_if_its_address_cant_be_deleted_yet() {
+            let dir = tempfile::tempdir().unwrap();
+            let (daemon, repo) = daemon(dir.path());
+            let address = daemon.host(repo, MINUTE, false).unwrap();
+            daemon.monitor.report(repo, None, "bad");
+            daemon.transport.connect(address).await.unwrap();
+            daemon.transport.keeps.store(true, Ordering::Relaxed);
+            let error = daemon.remove(repo).await.unwrap_err().to_string();
+            assert!(
+                error.contains("yet: it is stuck. It tries again"),
+                "{error}"
+            );
+            // Another test may be starting a program, which has a copy of every open socket
+            // for a moment.
+            let start = Instant::now();
+            while daemon.transport.connect(address).await.is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(daemon.hosted.lock().unwrap().is_empty());
+            assert_eq!(daemon.monitor.activity(), Default::default());
+            assert_eq!(daemon.store.repos().unwrap(), []);
+            assert!(daemon.host(repo, MINUTE, false).is_err());
+
+            // As at the next start.
+            daemon.transport.keeps.store(false, Ordering::Relaxed);
+            assert_eq!(daemon.store.unfinished_removals().unwrap(), [repo]);
+            daemon.finish_removal(repo).await.unwrap();
+            assert_eq!(daemon.store.unfinished_removals().unwrap(), []);
+            assert!(daemon.remove(repo).await.is_err());
         }
     }
 }

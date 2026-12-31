@@ -6,13 +6,17 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use gittorrent::local::Downloading;
+use gittorrent::progress::{self, Line};
 use gittorrent::push::{self, Pushed, Update};
 use gittorrent::seed::{self, Copies};
+use gittorrent::sync::Doubt;
 use gittorrent::{commits, data_dir, fetch, local};
 use gittorrent_core::records::{Records, State};
 use gittorrent_core::url::RepoUrl;
+use gittorrent_gitio::pack::Show;
 use gittorrent_gitio::repo::Repo;
-use gittorrent_net::swarm::{Piece, Summary};
+use gittorrent_net::swarm::Piece;
 
 const NOTHING_NEW: &str = "Downloaded nothing, because this repo already has everything.";
 
@@ -121,21 +125,30 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if io::stderr().is_terminal() {
                     eprintln!("Connecting through Tor. This can take a minute...");
                 }
-                let (records, problem) = local::records(&data_dir()?, url.clone())?;
+                let (records, doubt) = local::records(&data_dir()?, url.clone())?;
                 let state = records.verify(url.repo)?;
-                if let Some(problem) = problem {
-                    // A sync may have got something that this repo doesn't have yet.
-                    let is_useful = line == "list"
-                        && fetch::is_fetch()
-                        && fetch::is_new(&Repo::open(Path::new("."))?, &state)?;
-                    if !is_useful {
-                        return Err(problem.into());
+                let warning = match doubt {
+                    None => None,
+                    Some(Doubt::PeersBehind(reason)) => Some(reason),
+                    Some(Doubt::Unknown(problem)) => {
+                        // A sync may have got something that this repo doesn't have yet.
+                        let is_useful = line == "list"
+                            && fetch::is_fetch()
+                            && fetch::is_new(&Repo::open(Path::new("."))?, &state)?;
+                        if !is_useful {
+                            return Err(problem.into());
+                        }
+                        Some(format!(
+                            "this gets only what this computer already has, because there was a problem: {problem}"
+                        ))
                     }
-                    if !options.quiet {
-                        eprintln!(
-                            "warning: this gets only what this computer already has, because there was a problem: {problem}"
-                        );
-                    }
+                };
+                // Some commands also work outside of a git repo.
+                if let Ok(repo) = Repo::open(Path::new(".")) {
+                    fetch::refuse_older(&repo, &state)?;
+                }
+                if let Some(warning) = warning.filter(|_| !options.quiet) {
+                    eprintln!("warning: {warning}");
                 }
                 write!(stdout, "{}", list(&state, line == "list for-push"))?;
                 official = Some((records, state));
@@ -217,7 +230,19 @@ fn download(
     let needs_copies = seed::is_behind(&data_dir, official);
     let mut import = None;
     let mut imported = Vec::new();
-    let summary = local::download(&data_dir, url.clone(), packs, |piece| {
+    let mut line = options.progress.then(|| Line::new(io::stderr()));
+    let mut is_from_peers = false;
+    let summary = local::download(&data_dir, url.clone(), packs, |part| {
+        let piece = match part {
+            Downloading::Piece(piece) => piece,
+            Downloading::Progress(progress) => {
+                is_from_peers = true;
+                if let Some(line) = &mut line {
+                    line.show(&progress);
+                }
+                return Ok(());
+            }
+        };
         if needs_copies
             && let Ok(so_far) = &mut copies
             && let Err(error) = so_far.add(&piece)
@@ -226,41 +251,32 @@ fn download(
         }
         let mut current = match import.take() {
             Some(import) => import,
-            None => repo.import(options.progress)?,
+            None => repo.import(match (options.progress, is_from_peers) {
+                (false, _) => Show::Problems,
+                // The line above shows how much has arrived.
+                (true, true) => Show::Resolving,
+                (true, false) => Show::Everything,
+            })?,
         };
         match piece {
             Piece::Chunk(chunk) => {
                 current.write(&chunk)?;
                 import = Some(current);
             }
-            Piece::EndOfPack => imported.push(current.finish()?),
+            Piece::EndOfPack => {
+                // Git may show something now.
+                if let Some(line) = &mut line {
+                    line.clear();
+                }
+                imported.push(current.finish()?);
+            }
         }
         Ok(())
     })?;
     if !options.quiet {
-        eprintln!("{}", describe(&summary));
+        eprintln!("{}", progress::describe(&summary));
     }
     Ok((copies, imported))
-}
-
-fn describe(summary: &Summary) -> String {
-    match summary.peers {
-        0 => "Downloaded nothing, because this computer already has the repo.".to_owned(),
-        1 => format!("Downloaded {} from 1 peer.", size(summary.bytes)),
-        peers => format!("Downloaded {} from {peers} peers.", size(summary.bytes)),
-    }
-}
-
-fn size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss, reason = "only one digit is shown")]
-    let in_units = |unit: u64| bytes as f64 / unit as f64;
-    match bytes {
-        1 => "1 byte".to_owned(),
-        0..1_000 => format!("{bytes} bytes"),
-        1_000..999_950 => format!("{:.1} kB", in_units(1_000)),
-        999_950..999_950_000 => format!("{:.1} MB", in_units(1_000_000)),
-        _ => format!("{:.1} GB", in_units(1_000_000_000)),
-    }
 }
 
 /// Lets the next fetch download only what is new since this state.
@@ -398,22 +414,5 @@ mod tests {
         };
         let expected = "ok refs/heads/a\nerror refs/heads/b not this\n\n";
         assert_eq!(report(&updates, &pushed), expected);
-    }
-
-    #[test]
-    fn a_summary_says_how_much_came_from_how_many_peers() {
-        let summary = |bytes, peers| describe(&Summary { bytes, peers });
-        assert!(summary(0, 0).contains("already has the repo"));
-        for (bytes, peers, expected) in [
-            (1, 1, "1 byte from 1 peer"),
-            (999, 1, "999 bytes from 1 peer"),
-            (1_000, 2, "1.0 kB from 2 peers"),
-            (999_949, 1, "999.9 kB from 1 peer"),
-            (999_950, 1, "1.0 MB from 1 peer"),
-            (20_440_000, 1, "20.4 MB from 1 peer"),
-            (999_950_000, 1, "1.0 GB from 1 peer"),
-        ] {
-            assert_eq!(summary(bytes, peers), format!("Downloaded {expected}."));
-        }
     }
 }

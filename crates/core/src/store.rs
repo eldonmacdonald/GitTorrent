@@ -26,6 +26,11 @@ const KNOWN_PEERS_FILE: &str = "known-peers";
 /// Has the last state that git got from this node, while the stored one is newer.
 /// It is missing if git got that one too.
 const FETCHED_FILE: &str = "fetched";
+/// Has the newest state that this node saw on a peer. It is only useful while the stored
+/// one is older, such as when the peer went offline before this node had the packs.
+const SEEN_FILE: &str = "seen";
+/// The folder of a repo that is being removed is renamed to this and its ID.
+const REMOVED_PREFIX: &str = "removed-";
 /// Has two files for each pack, named after its ID.
 const PACKS_DIR: &str = "packs";
 
@@ -186,6 +191,40 @@ impl Store {
         fetched.verify(id).map(Some).map_err(|_| self.damaged(id))
     }
 
+    /// Remembers the state of these records, which a peer has, unless this node saw a
+    /// newer one before. Returns the newest one that it ever saw, or `None` if it doesn't
+    /// have the repo. Without this, a peer with an old state could hide what is newer.
+    pub fn see(&self, id: RepoId, records: &Records) -> io::Result<Option<State>> {
+        if self.records(id)?.is_none() {
+            return Ok(None);
+        }
+        let path = self.dir(id).join(SEEN_FILE);
+        let describe = |e| describe(e, "can't write", &path);
+        let state = records.verify(id).map_err(io::Error::other)?;
+        let _lock = self.lock(id).map_err(describe)?;
+        let newest = self.newest_seen(id)?;
+        if newest.as_ref().is_some_and(|n| n.number >= state.number) {
+            return Ok(newest);
+        }
+        write_private(&path, &records.state).map_err(describe)?;
+        Ok(Some(state))
+    }
+
+    /// Returns the newest state that this node ever saw, whether or not it has the packs.
+    pub fn newest_seen(&self, id: RepoId) -> io::Result<Option<State>> {
+        let Some((records, stored)) = self.load(id)? else {
+            return Ok(None);
+        };
+        let path = self.dir(id).join(SEEN_FILE);
+        let seen = if_found(fs::read(&path), &path)?;
+        // If this is damaged, there is still the stored one.
+        let seen = seen.and_then(|state| Records { state, ..records }.verify(id).ok());
+        Ok(Some(match seen {
+            Some(seen) if seen.number > stored.number => seen,
+            _ => stored,
+        }))
+    }
+
     /// Keeps others from changing a repo until the returned folder is closed.
     fn lock(&self, id: RepoId) -> io::Result<File> {
         let folder = File::open(self.dir(id))?;
@@ -195,8 +234,41 @@ impl Store {
 
     /// Deletes everything stored for a repo.
     pub fn remove(&self, id: RepoId) -> io::Result<()> {
+        self.start_removal(id)?;
+        self.finish_removal(id)
+    }
+
+    /// Makes this node not have a repo any more, all at once. What was stored is still on
+    /// the disk until `finish_removal`, even if a crash comes first.
+    pub fn start_removal(&self, id: RepoId) -> io::Result<()> {
         let dir = self.dir(id);
-        fs::remove_dir_all(&dir).map_err(|e| describe(e, "can't delete", &dir))
+        let rename = || {
+            // Whatever is changing the repo ends first. What comes later finds nothing.
+            let _lock = self.lock(id)?;
+            self.finish_removal(id)?;
+            fs::rename(&dir, self.removed_dir(id))?;
+            File::open(&self.repos)?.sync_all()
+        };
+        rename().map_err(|e| describe(e, "can't delete", &dir))
+    }
+
+    /// Lists the repos whose removal was started but not finished.
+    pub fn unfinished_removals(&self) -> io::Result<Vec<RepoId>> {
+        let is_removed = |name: &str| RepoId::parse(name.strip_prefix(REMOVED_PREFIX)?);
+        self.list(is_removed)
+    }
+
+    /// Deletes what `start_removal` left, if there is anything.
+    pub fn finish_removal(&self, id: RepoId) -> io::Result<()> {
+        let removed = self.removed_dir(id);
+        match fs::remove_dir_all(&removed) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(describe(e, "can't delete", &removed)),
+            _ => Ok(()),
+        }
+    }
+
+    fn removed_dir(&self, id: RepoId) -> PathBuf {
+        self.repos.join(format!("{REMOVED_PREFIX}{id}"))
     }
 
     /// Remembers where this node serves a repo, for when the daemon isn't running.
@@ -282,6 +354,13 @@ impl Store {
 
     /// Lists the repos that this node has.
     pub fn repos(&self) -> io::Result<Vec<RepoId>> {
+        // Anything else is being removed, or is a temporary folder that a crash left
+        // behind.
+        self.list(RepoId::parse)
+    }
+
+    /// Lists the repos whose folders have a name from which `parse` gets their ID.
+    fn list(&self, parse: impl Fn(&str) -> Option<RepoId>) -> io::Result<Vec<RepoId>> {
         let describe = |e| describe(e, "can't read", &self.repos);
         let entries = match fs::read_dir(&self.repos) {
             Ok(entries) => entries,
@@ -290,9 +369,8 @@ impl Store {
         };
         let mut repos = Vec::new();
         for entry in entries {
-            // Anything else is a temporary folder that a crash left behind.
             let name = entry.map_err(describe)?.file_name();
-            repos.extend(name.to_str().and_then(RepoId::parse));
+            repos.extend(name.to_str().and_then(&parse));
         }
         Ok(repos)
     }
@@ -723,6 +801,62 @@ mod tests {
     }
 
     #[test]
+    fn remembers_the_newest_state_that_it_saw() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let mut state = add_repo_of(&store, &alice);
+        let id = state.repo;
+        let first = store.records(id).unwrap().unwrap();
+        let mut signed = |number| {
+            state.number = number;
+            state.sign(&alice)
+        };
+        let [second, third, fourth] = [2, 3, 4].map(&mut signed);
+        let with = |state: &Vec<u8>| Records {
+            state: state.clone(),
+            ..first.clone()
+        };
+        // A new one each time, as after a restart.
+        let store = || Store::new(data_dir.path());
+        let newest = || store().newest_seen(id).unwrap().unwrap().number;
+        assert_eq!(newest(), 1);
+        for (seen, expected) in [
+            (&first.state, 1),
+            (&third, 3),
+            (&second, 3),
+            (&first.state, 3),
+            (&third, 3),
+        ] {
+            let found = store().see(id, &with(seen)).unwrap().unwrap();
+            assert_eq!(found.number, expected);
+            assert_eq!(newest(), expected);
+            // It doesn't have the packs of any but the first one.
+            assert_eq!(store().state(id).unwrap().unwrap().number, 1);
+        }
+
+        // Nobody else can make this up.
+        let mut forged = store().state(id).unwrap().unwrap();
+        forged.number = 9;
+        assert!(store().see(id, &with(&forged.sign(&identity()))).is_err());
+        assert_eq!(newest(), 3);
+
+        // Once it has a newer one, only that matters.
+        assert!(store().update(id, &first, fourth, &mut []).unwrap());
+        assert_eq!(newest(), 4);
+        let found = store().see(id, &with(&third)).unwrap().unwrap();
+        assert_eq!(found.number, 4);
+        fs::write(store().dir(id).join(SEEN_FILE), "wrong").unwrap();
+        assert_eq!(newest(), 4);
+
+        // This doesn't bring back a repo that was removed.
+        store().remove(id).unwrap();
+        assert_eq!(store().see(id, &with(&third)).unwrap(), None);
+        assert_eq!(store().newest_seen(id).unwrap(), None);
+        assert_eq!(store().repos().unwrap(), []);
+    }
+
+    #[test]
     fn a_git_repo_can_share_a_pack_and_each_can_be_deleted() {
         let (data_dir, store, state) = store_with_repo();
         let (repo, folder) = (state.repo, data_dir.path().join("git"));
@@ -929,6 +1063,57 @@ mod tests {
         store.remove(removed.repo).unwrap();
         assert_eq!(store.state(removed.repo).unwrap(), None);
         assert_eq!(store.state(kept.repo).unwrap(), Some(kept));
+    }
+
+    #[test]
+    fn a_removal_happens_at_once_and_can_be_finished_after_a_crash() {
+        let (data_dir, store, state) = store_with_repo();
+        let (repo, kept) = (state.repo, add_repo(&store).repo);
+        let records = store.records(repo).unwrap().unwrap();
+        assert_eq!(store.unfinished_removals().unwrap(), []);
+        // This happens again if the user got the repo in between.
+        for _ in 0..2 {
+            store.start_removal(repo).unwrap();
+            let store = Store::new(data_dir.path());
+            assert_eq!(store.repos().unwrap(), [kept]);
+            assert_eq!(store.records(repo).unwrap(), None);
+            assert_eq!(store.unfinished_removals().unwrap(), [repo]);
+            let mut packs = [(Manifest::of(&PACK[..]).unwrap(), file(&PACK))];
+            store.add(repo, &records, &mut packs, &[]).unwrap();
+            assert_eq!(store.records(repo).unwrap(), Some(records.clone()));
+        }
+        // What the user got since stays.
+        store.finish_removal(repo).unwrap();
+        assert_eq!(store.unfinished_removals().unwrap(), []);
+        assert_eq!(store.repos().unwrap().len(), 2);
+        store.finish_removal(repo).unwrap();
+
+        store.remove(repo).unwrap();
+        assert!(store.start_removal(repo).is_err());
+        assert_eq!(fs::read_dir(&store.repos).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_change_that_waited_for_a_removal_doesnt_bring_the_repo_back() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let mut state = add_repo_of(&store, &alice);
+        let old = store.records(state.repo).unwrap().unwrap();
+        state.number += 1;
+        let lock = store.lock(state.repo).unwrap();
+        std::thread::scope(|scope| {
+            let update = scope.spawn(|| {
+                let mut packs = [(Manifest::of(&b"new"[..]).unwrap(), file(b"new"))];
+                store.update(state.repo, &old, state.sign(&alice), &mut packs)
+            });
+            // By then, it waits for the lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::rename(store.dir(state.repo), store.removed_dir(state.repo)).unwrap();
+            drop(lock);
+            assert!(!update.join().unwrap().unwrap());
+        });
+        assert_eq!(store.repos().unwrap(), []);
     }
 
     #[test]

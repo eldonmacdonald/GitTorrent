@@ -2,6 +2,7 @@ mod backup;
 mod hook;
 mod init;
 mod status;
+mod unseed;
 
 use std::error::Error;
 use std::io::{self, BufRead, Write};
@@ -37,6 +38,11 @@ enum Command {
         /// Also show each peer's address and the Tor circuits of the last hour
         #[arg(long)]
         verbose: bool,
+    },
+    /// Stop seeding a repo, and delete what this node stores of it
+    Unseed {
+        /// The repo's ID, which `gittorrent status` shows
+        repo_id: String,
     },
     /// List the settings of this node, or change one
     Config {
@@ -95,6 +101,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Identity(IdentityCommand::Unlock) => unlock_identity(&data_dir),
         Command::Init { all } => init::init(&data_dir, all),
         Command::Status { verbose } => status::show(&data_dir, verbose),
+        Command::Unseed { repo_id } => unseed::unseed(&data_dir, &repo_id),
         Command::Config { setting, value } => configure(&data_dir, setting.zip(value)),
         Command::Daemon(DaemonCommand::Run) => daemon::run(&data_dir),
         Command::Daemon(DaemonCommand::Times) => {

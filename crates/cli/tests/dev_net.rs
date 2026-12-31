@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{MADE_UP, assert_times_are_hidden, git_objects};
+use common::{MADE_UP, Watched, assert_times_are_hidden, git_objects, shares};
 use tempfile::TempDir;
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/dev-net.sh");
@@ -180,6 +180,17 @@ struct TestPeer {
 }
 
 impl TestPeer {
+    /// Waits until it says whether the other node refused something oversized. It takes a
+    /// moment to hear of that through Tor, and gives up after 30 seconds.
+    fn assert_refused(&mut self) {
+        while !self.printed.contains("efused: the other node") {
+            let count = self.output.read_line(&mut self.printed).unwrap();
+            assert!(count > 0, "{}", self.printed);
+        }
+        let refused = "Refused: the other node closed the connection after it got the length. It downloaded 0 of the ";
+        assert!(self.printed.contains(refused), "{}", self.printed);
+    }
+
     /// Returns everything that it printed.
     fn stop(mut self, net: &DevNet) -> String {
         net.succeed(&["stop", "testpeer"]);
@@ -771,9 +782,9 @@ fn assert_says_nothing_about_nodes(net: &DevNet, fingerprints: &[String]) {
     // Their names start with the order in which they arrived.
     messages.sort();
 
-    let chunks = messages
-        .iter()
-        .filter(|(name, _)| name.ends_with("-chunk.bin"));
+    // Requests for chunks have the same ending.
+    let is_chunk = |name: &str| name.ends_with("-chunk.bin") && !name.contains("-request-for-");
+    let chunks = messages.iter().filter(|(name, _)| is_chunk(name));
     let objects = git_objects(chunks.map(|(_, message)| &message[..]));
     let mut objects = String::from_utf8_lossy(&objects).into_owned();
     assert_times_are_hidden(&objects);
@@ -823,10 +834,17 @@ fn the_test_peer_shows_what_nodes_send_through_tor_and_misbehaves() {
             "request-for-records",
             "request-for-peers",
             "request-for-manifest",
-            "request-for-chunks",
+            "request-for-chunk",
         ] {
-            let received = format!("-{name}:\n    protocol version: ");
-            assert!(printed.contains(&received), "{name}: {printed}");
+            // Such as "Received 0004-chunk:".
+            let mut received = printed.lines().filter_map(|line| {
+                let (_, received) = line.strip_prefix("Received ")?.split_once('-')?;
+                received.strip_suffix(':')
+            });
+            assert!(
+                received.any(|received| received == name),
+                "{name}: {printed}"
+            );
         }
         assert_used_only_tor(&net, "testpeer");
     }
@@ -945,6 +963,106 @@ fn a_clone_stays_available_through_tor_after_the_founder_left() {
     }
     assert!(searched >= 6, "{searched}");
     for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn an_unseeded_repo_is_gone_from_its_node_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let files = "git init --quiet repo && cd repo && head -c 2000000 /dev/urandom > file &&
+        git add . && git commit --quiet --message=files && gittorrent init; cd ~\n";
+    let shared = net.shell("alice", &(files.to_owned() + &share("other")));
+    let [repo, other] = urls(&shared)[..] else {
+        panic!("{shared}")
+    };
+    let id = |url: &str| url["gittorrent://".len()..][..64].to_owned();
+    let hash = net.shell("alice", "git -C repo rev-parse main");
+    net.shell("bob", &format!("git clone --quiet '{repo}' copy"));
+    let status = net.shell("bob", "gittorrent status");
+    let old_url = field(&status, "URL").to_owned();
+    let clone = |url: &str, folder: &str| {
+        format!("git clone --quiet '{url}' {folder} && git -C {folder} rev-parse HEAD")
+    };
+    assert_eq!(net.shell("carol", &clone(&old_url, "before")), hash);
+    // Otherwise, she could get it from her own node later.
+    net.shell("carol", &format!("gittorrent unseed {}", id(repo)));
+
+    // Every file with the repo's ID in its name or contents, such as the key of its
+    // address.
+    let left = |url| {
+        let id = id(url);
+        format!(
+            "cd ~/.local/share/gittorrent && find . -name '*{id}*' && grep -rlsF -D skip {id} ."
+        )
+    };
+    let count = |node, url| net.shell(node, &left(url)).lines().count();
+    let size = "du -sk ~/.local/share/gittorrent/repos | cut -f 1";
+    let size = || -> u32 { net.shell("bob", size).trim().parse().unwrap() };
+    let working_repo = "cd copy && git fsck --strict && git for-each-ref && sha256sum file &&
+        git status --porcelain";
+    let before = net.shell("bob", working_repo);
+    assert!(count("bob", repo) >= 2);
+    assert!(size() > 1900);
+
+    // Bob knows that alice has it too. Nobody but her has the other one.
+    let unseed = |url| format!("gittorrent unseed {}", id(url));
+    let refused = unseed(other) + " </dev/null";
+    let results = at_once([("bob", unseed(repo)), ("alice", refused)], &net);
+    let (ok, output, error) = &results[0];
+    assert!(ok, "{error}");
+    assert!(
+        output.contains("Copies that others have remain"),
+        "{output}"
+    );
+    assert!(
+        output.contains(repo.split_once("?peer=").unwrap().1),
+        "{output}"
+    );
+    assert!(!output.contains("Warning"), "{output}");
+    let (ok, output, error) = &results[1];
+    assert!(!ok, "{output}");
+    assert!(output.contains("the repo is lost"), "{output}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(count("alice", other) >= 2);
+    net.shell("alice", &format!("echo yes | {}", unseed(other)));
+    assert_eq!(count("alice", other), 0);
+
+    let assert_gone = || {
+        let status = net.shell("bob", "gittorrent status --verbose");
+        assert!(status.contains("This node has no repos yet"), "{status}");
+        assert!(!status.contains(&id(repo)), "{status}");
+        assert_eq!(count("bob", repo), 0);
+        assert!(size() < 100);
+        assert_eq!(net.shell("bob", working_repo), before);
+    };
+    let assert_unreachable = |(ok, output, error): &(bool, String, String)| {
+        assert!(!ok, "{output}");
+        assert!(error.contains("error: couldn't reach anyone"), "{error}");
+    };
+    assert_gone();
+    assert_unreachable(&net.run(&["shell", "carol"], &clone(&old_url, "failed")));
+    net.succeed(&["stop", "bob"]);
+    net.succeed(&["start", "bob"]);
+    assert_gone();
+
+    // Only the user brings it back, at another address. Alice's is still there.
+    let fetch = "cd copy && git fetch".to_owned();
+    let results = at_once([("bob", fetch), ("carol", clone(&old_url, "failed"))], &net);
+    let (ok, _, error) = &results[0];
+    assert!(ok, "{error}");
+    assert!(
+        error.contains("This computer now shares the repo too"),
+        "{error}"
+    );
+    assert_unreachable(&results[1]);
+    let status = net.shell("bob", "gittorrent status");
+    let new_url = field(&status, "URL");
+    assert_ne!(new_url, old_url);
+    net.succeed(&["stop", "alice"]);
+    assert_eq!(net.shell("carol", &clone(new_url, "after")), hash);
+    for node in ["alice", "bob", "carol"] {
         assert_used_only_tor(&net, node);
     }
 }
@@ -1169,6 +1287,182 @@ fn nodes_find_each_other_and_a_push_reaches_one_through_tor() {
     let only_here = "Only this computer has this update so far";
     assert!(error.contains(only_here), "{error}");
     for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_clone_gets_chunks_from_two_peers_at_once_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let files = "git init --quiet repo && cd repo && head -c 20000000 /dev/urandom > noise &&
+        git add . && git commit --quiet --message=noise && gittorrent init";
+    let shared = net.shell("alice", files);
+    let url = urls(&shared)[0];
+    net.shell("bob", &format!("git clone --quiet '{url}' copy"));
+    let status = net.shell("bob", "gittorrent status");
+    let (repo, at_alice) = url.split_once("?peer=").unwrap();
+    let (_, at_bob) = field(&status, "URL").split_once("?peer=").unwrap();
+    // A node that has just started can take minutes to become reachable.
+    let wait_for_both = || {
+        for peer in [at_alice, at_bob] {
+            let list = format!("git ls-remote '{repo}?peer={peer}'");
+            let start = Instant::now();
+            while !net.run(&["shell", "carol"], &list).0 {
+                assert!(start.elapsed() < Duration::from_secs(300), "{peer}");
+            }
+        }
+    };
+    let clone = format!("git clone --progress '{url}&peer={at_bob}' copy");
+    let clone = || Watched::start(&mut net.command(&["shell", "carol"]), &clone);
+
+    wait_for_both();
+    let mut cloning = clone();
+    cloning.wait_until_partway();
+    net.succeed(&["stop", "alice"]);
+    net.succeed(&["stop", "bob"]);
+    let start = Instant::now();
+    let (ok, _, error) = cloning.finish();
+    assert!(!ok, "{error}");
+    let reason = "\nerror: couldn't reach anyone who shares this repo";
+    assert!(error.contains(reason), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(180));
+    assert_eq!(net.shell("carol", "ls"), "");
+
+    net.succeed(&["start", "alice"]);
+    net.succeed(&["start", "bob"]);
+    wait_for_both();
+    let mut cloning = clone();
+    cloning.wait_until_partway();
+    net.succeed(&["stop", "bob"]);
+    let (ok, _, error) = cloning.finish();
+    assert!(ok, "{error}");
+    shares(&error, [at_alice, at_bob]);
+    let hash = |folder| format!("cd {folder} && sha256sum noise && git rev-parse HEAD");
+    let copied = net.shell("carol", &hash("copy"));
+    assert_eq!(copied, net.shell("alice", &hash("repo")));
+    let (ok, output, error) = net.run(&["shell", "carol"], "git -C copy fsck --full --strict");
+    assert!(ok, "{output}{error}");
+    for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_clone_survives_bad_peers_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    // Large enough that the test peer is asked for a part before alice has sent all.
+    let files = "git init --quiet repo && cd repo && head -c 20000000 /dev/urandom > noise &&
+        git add . && git commit --quiet --message=noise && gittorrent init";
+    let shared = net.shell("alice", files);
+    let url = urls(&shared)[0];
+    let hash = |folder| format!("cd {folder} && sha256sum noise && git log --format=%H");
+    let official = net.shell("alice", &hash("repo"));
+    let assert_dropped = |node: &str, peer: &str, reason: &str| {
+        let (_, address) = peer.split_once("?peer=").unwrap();
+        let status = net.shell(node, "gittorrent status");
+        let dropped = format!("dropped the peer {address}: {reason}\n");
+        assert!(status.contains(&dropped), "{status}");
+    };
+
+    // Without anyone honest, there is nothing to clone.
+    let mut peer = net.test_peer(&["--misbehave", "oversized-manifest", url]);
+    let clone = format!("git clone '{}' copy; echo $?; ls -d copy", peer.url);
+    let (_, output, error) = net.run(&["shell", "carol"], &clone);
+    assert_eq!(output, "128\n", "{error}");
+    let reason = "it offered a manifest over the limit of 16 MiB, which was refused";
+    assert!(error.contains(reason), "{error}");
+    assert_dropped("carol", &peer.url, reason);
+    peer.assert_refused();
+    let printed = peer.stop(&net);
+    assert!(!printed.contains("NOT refused"), "{printed}");
+
+    for (node, misbehaviour, reason) in [
+        (
+            "carol",
+            "oversized-chunk",
+            "it offered a chunk over the limit of 256 KiB, which was refused",
+        ),
+        (
+            "bob",
+            "corrupted-chunks",
+            "a chunk doesn't match its manifest",
+        ),
+    ] {
+        let mut peer = net.test_peer(&["--misbehave", misbehaviour, url]);
+        let (_, address) = peer.url.split_once("?peer=").unwrap();
+        let clone = format!("git clone '{url}&peer={address}' copy");
+        let (ok, _, error) = net.run(&["shell", node], &clone);
+        assert!(ok, "{misbehaviour}: {error}");
+        assert!(error.contains("\nDownloaded 20.0 MB from "), "{error}");
+        // Nothing of the bad one is used. Bob can also get chunks from carol, who shares the
+        // repo by then.
+        assert!(!error.contains(address), "{error}");
+        assert_eq!(net.shell(node, &hash("copy")), official);
+        let (ok, output, error) = net.run(&["shell", node], "git -C copy fsck --full --strict");
+        assert!(ok, "{output}{error}");
+        assert_dropped(node, &peer.url, reason);
+        if misbehaviour == "oversized-chunk" {
+            peer.assert_refused();
+        }
+        let printed = peer.stop(&net);
+        assert!(!printed.contains("NOT refused"), "{printed}");
+        assert!(printed.contains("\nSending "), "{printed}");
+    }
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn an_old_state_never_replaces_a_newer_one_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    net.shell("bob", &format!("git clone --quiet '{url}' copy"));
+    let peer = net.test_peer(&["--misbehave", "old-state", url]);
+    let (_, address) = peer.url.split_once("?peer=").unwrap();
+    let set = format!("cd copy && git remote set-url origin '{url}&peer={address}'");
+    net.shell("bob", &set);
+    // Otherwise, alice would give him the new state right away.
+    net.succeed(&["stop", "bob"]);
+    let push = "cd repo && git commit --quiet --allow-empty --message=new &&
+        git push --quiet origin main && git rev-parse main";
+    let pushed = net.shell("alice", push);
+
+    // The test peer has the first state, and alice the second one.
+    net.succeed(&["start", "bob"]);
+    let fetch = "cd copy && git fetch && git rev-parse origin/main";
+    let (ok, fetched, error) = net.run(&["shell", "bob"], fetch);
+    assert!(ok, "{error}");
+    assert_eq!(fetched, pushed, "{error}");
+    let assert_newest = || {
+        let status = net.shell("bob", "gittorrent status");
+        let state = field(&status, "Official state");
+        assert!(state.starts_with("number 2, "), "{status}");
+    };
+    assert_newest();
+
+    net.succeed(&["stop", "alice"]);
+    let list = "cd copy && git for-each-ref && git status --porcelain";
+    let before = net.shell("bob", list);
+    let warning = "warning: everyone who answered has only the older official state number 1, so this computer keeps number 2.";
+    let (ok, _, error) = net.run(&["shell", "bob"], "cd copy && git fetch");
+    assert!(ok && error.contains(warning), "{error}");
+    assert_eq!(net.shell("bob", list), before);
+    net.succeed(&["stop", "bob"]);
+    net.succeed(&["start", "bob"]);
+    let (ok, _, error) = net.run(&["shell", "bob"], "cd copy && git fetch");
+    assert!(ok && error.contains(warning), "{error}");
+    assert_eq!(net.shell("bob", list), before);
+    assert_newest();
+
+    let printed = peer.stop(&net);
+    let sent = "Sending the state from when this peer started: number 1\n";
+    assert!(printed.contains(sent), "{printed}");
+    for node in ["alice", "bob", "testpeer"] {
         assert_used_only_tor(&net, node);
     }
 }

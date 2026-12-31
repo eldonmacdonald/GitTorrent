@@ -21,15 +21,36 @@ pub enum Misbehaviour {
     ChangedChunk,
     ForgedState,
     IpAddressPeer,
+    CorruptedChunks,
+    OversizedManifest,
+    OversizedChunk,
+    OldState,
 }
 
 /// An address that is reserved for documentation, so nobody has it.
 const IP_ADDRESS: &str = "192.0.2.1:9418";
 
+/// Twice as much as other nodes accept.
+const OVERSIZED_MANIFEST: u32 = 32 * 1024 * 1024;
+const OVERSIZED_CHUNK: u32 = 2 * CHUNK_SIZE as u32;
+
 /// What makes a repo differ from the genuine one.
 pub(crate) struct Change {
     pub part: Part,
     pub description: String,
+    /// If this is set, the part is offered with this many bytes, instead of being sent.
+    pub offers: Option<u32>,
+}
+
+impl Change {
+    /// Whether this is what another node asked for.
+    pub fn affects(&self, asked: &Part) -> bool {
+        match self.part {
+            Part::AnyManifest => matches!(asked, Part::Manifest(_)),
+            Part::AnyChunk => matches!(asked, Part::Chunk(..)),
+            _ => self.part == *asked,
+        }
+    }
 }
 
 /// A part of a repo that other nodes ask for.
@@ -39,6 +60,10 @@ pub(crate) enum Part {
     Manifest(PackId),
     Chunk(PackId, usize),
     Peers,
+    /// Whichever one is asked for. With an honest peer around, nobody may ask this one for
+    /// a certain manifest or chunk.
+    AnyManifest,
+    AnyChunk,
 }
 
 /// Lists every kind of misbehaviour, and the story that uses it.
@@ -66,11 +91,16 @@ impl Misbehaviour {
             Self::ChangedChunk => ("US-44", "a last chunk with one changed byte"),
             Self::ForgedState => ("US-04", "a newer state signed by someone else"),
             Self::IpAddressPeer => ("US-09", "a list of other peers with an IP address in it"),
+            Self::CorruptedChunks => ("US-11", "only chunks with one changed byte"),
+            Self::OversizedManifest => ("US-11", "a manifest over the size limit"),
+            Self::OversizedChunk => ("US-11", "a chunk over the size limit"),
+            Self::OldState => ("US-12", "the state from when it started, even if it is old"),
         }
     }
 
     /// Changes the repo that the test peer serves.
     pub(crate) fn apply(self, repo: &mut Repo) -> Result<Change, String> {
+        let mut offers = None;
         let records = &mut repo.records;
         let unreadable = "can't read the repo's records";
         let (part, description) = match self {
@@ -149,8 +179,46 @@ impl Misbehaviour {
                 let description = format!("a list of peers with the IP address {IP_ADDRESS} in it");
                 (Part::Peers, description)
             }
+            Self::CorruptedChunks => {
+                for pack in &mut repo.packs {
+                    let chunks = pack.content.chunks_mut(CHUNK_SIZE);
+                    chunks.for_each(|chunk| chunk[0] ^= 1);
+                }
+                let description = "a corrupted chunk: its first byte is changed".to_owned();
+                (Part::AnyChunk, description)
+            }
+            Self::OversizedManifest => {
+                offers = Some(OVERSIZED_MANIFEST);
+                let description = format!(
+                    "the length of an oversized manifest: {} MiB",
+                    OVERSIZED_MANIFEST / 1024 / 1024
+                );
+                (Part::AnyManifest, description)
+            }
+            Self::OversizedChunk => {
+                offers = Some(OVERSIZED_CHUNK);
+                let description = format!(
+                    "the length of an oversized chunk: {} KiB",
+                    OVERSIZED_CHUNK / 1024
+                );
+                (Part::AnyChunk, description)
+            }
+            // The signature of an old state is genuine, so nothing has to change. This never
+            // gets a newer one.
+            Self::OldState => {
+                let (_, state): (_, State) = split_signed(&records.state).ok_or(unreadable)?;
+                let description = format!(
+                    "the state from when this peer started: number {}",
+                    state.number
+                );
+                (Part::Records, description)
+            }
         };
-        Ok(Change { part, description })
+        Ok(Change {
+            part,
+            description,
+            offers,
+        })
     }
 }
 
@@ -289,12 +357,58 @@ mod tests {
     }
 
     #[test]
+    fn every_chunk_is_corrupted_but_the_rest_is_genuine() {
+        let (id, mut repo) = new_repo();
+        let change = Misbehaviour::CorruptedChunks.apply(&mut repo).unwrap();
+        let pack = &repo.packs[0];
+        assert!(repo.records.verify(id).is_ok());
+        assert_eq!(pack.manifest.id(), pack.id);
+        for (index, chunk) in pack.content.chunks(CHUNK_SIZE).enumerate() {
+            assert!(!pack.manifest.matches(index, chunk), "{index}");
+            assert!(change.affects(&Part::Chunk(pack.id, index)));
+        }
+        assert!(!change.affects(&Part::Manifest(pack.id)));
+        assert_eq!(change.offers, None);
+    }
+
+    #[test]
+    fn what_is_oversized_is_only_offered() {
+        for (misbehaviour, limit) in [
+            (Misbehaviour::OversizedManifest, 16 * 1024 * 1024),
+            (Misbehaviour::OversizedChunk, CHUNK_SIZE as u32),
+        ] {
+            let (id, mut repo) = new_repo();
+            let change = misbehaviour.apply(&mut repo).unwrap();
+            assert!(change.offers.unwrap() > limit);
+            // The repo itself stays as it was.
+            let pack = &repo.packs[0];
+            assert!(repo.records.verify(id).is_ok());
+            assert_eq!(Manifest::of(&pack.content[..]).unwrap().id(), pack.id);
+            let is_manifest = misbehaviour == Misbehaviour::OversizedManifest;
+            assert_eq!(change.affects(&Part::Manifest(pack.id)), is_manifest);
+            assert_eq!(change.affects(&Part::Chunk(pack.id, 1)), !is_manifest);
+            assert!(!change.affects(&Part::Records));
+        }
+    }
+
+    #[test]
     fn an_ip_address_is_only_in_the_list_of_peers() {
         let (id, mut repo) = new_repo();
         let change = Misbehaviour::IpAddressPeer.apply(&mut repo).unwrap();
         assert_eq!(change.part, Part::Peers);
         assert!(change.description.contains(IP_ADDRESS));
         assert_eq!(repo.peers, [IP_ADDRESS]);
+        assert!(repo.records.verify(id).is_ok());
+    }
+
+    #[test]
+    fn an_old_state_is_genuine() {
+        let (id, mut repo) = new_repo();
+        let before = repo.records.clone();
+        let change = Misbehaviour::OldState.apply(&mut repo).unwrap();
+        assert_eq!(change.part, Part::Records);
+        assert!(change.description.ends_with(": number 1"));
+        assert_eq!(repo.records, before);
         assert!(repo.records.verify(id).is_ok());
     }
 

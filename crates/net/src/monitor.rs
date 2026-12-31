@@ -130,6 +130,14 @@ impl Monitor {
             .report(SystemTime::now(), repo, peer, reason);
     }
 
+    /// Forgets everything about a repo that this node doesn't have any more.
+    pub fn forget(&self, repo: RepoId) {
+        let mut inner = self.0.lock().unwrap();
+        inner.connections.retain(|open| open.repo != repo);
+        inner.circuits.retain(|circuit| circuit.repo != repo);
+        inner.problems.retain(|problem| problem.repo != repo);
+    }
+
     fn open(&self, connection: Connection) -> u64 {
         self.0.lock().unwrap().open(SystemTime::now(), connection)
     }
@@ -268,6 +276,10 @@ impl<T: Transport> Transport for Monitored<T> {
             reachable: host.reachable,
             connections: connections.boxed(),
         })
+    }
+
+    async fn forget(&self, repo: RepoId) -> io::Result<()> {
+        self.transport.forget(repo).await
     }
 
     fn problem(&self) -> Option<String> {
@@ -418,6 +430,28 @@ mod tests {
         monitor.close(numbers[1]);
         monitor.close(numbers[3]);
         assert_eq!(addresses(), [two, None]);
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_repo_that_is_forgotten() {
+        let monitor = Monitor::default();
+        let open = |repo| {
+            let connection = connection(Some(1), Purpose::Download, "1");
+            monitor.report(repo, None, "bad");
+            monitor.open(Connection { repo, ..connection })
+        };
+        let [number, _] = [repo("aa"), repo("bb")].map(open);
+        monitor.forget(repo("aa"));
+        // Its connections can end later.
+        monitor.close(number);
+        let activity = monitor.activity();
+        let peers: Vec<_> = activity.peers.iter().map(|p| p.repo).collect();
+        let circuits: Vec<_> = activity.circuits.iter().map(|c| c.repo).collect();
+        let problems: Vec<_> = activity.problems.iter().map(|p| p.repo).collect();
+        assert_eq!(
+            [peers, circuits, problems],
+            [[repo("bb")], [repo("bb")], [repo("bb")]]
+        );
     }
 
     #[test]

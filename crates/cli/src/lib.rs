@@ -7,6 +7,7 @@ mod fast;
 pub mod fetch;
 pub mod local;
 pub mod passphrase;
+pub mod progress;
 pub mod push;
 pub mod seed;
 pub mod sync;

@@ -116,6 +116,30 @@ pub struct Sync {
     pub result: Result<(), String>,
 }
 
+/// Why peers can't tell what the newest state of a repo is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Doubt {
+    /// Nobody gave a genuine state, or this node saw a newer one that it doesn't have.
+    Unknown(String),
+    /// Everyone who answered has an older state than this node. That is normal until they
+    /// sync, but they could also be hiding something newer.
+    PeersBehind(String),
+}
+
+impl Doubt {
+    pub fn reason(self) -> String {
+        match self {
+            Self::Unknown(reason) | Self::PeersBehind(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for Doubt {
+    fn from(reason: String) -> Self {
+        Self::Unknown(reason)
+    }
+}
+
 pub(crate) struct Syncer<T> {
     pub store: Arc<Store>,
     pub data_dir: PathBuf,
@@ -149,7 +173,8 @@ struct FromPeers<'a, T> {
 
 impl<T: Transport> Packs for FromPeers<'_, T> {
     async fn send(&mut self, packs: &[PackId], to: &mpsc::Sender<Piece>) -> Result<(), String> {
-        let downloaded = swarm::download(&self.transport, self.url, packs, self.waits, to).await;
+        let (transport, url) = (&self.transport, self.url);
+        let downloaded = swarm::download(transport, url, packs, self.waits, to, |_| {}).await;
         downloaded.map(|_| ())
     }
 }
@@ -229,7 +254,11 @@ impl<T: Transport> Syncer<T> {
 
     async fn sync_from(&self, repo: RepoId, peers: Vec<OnionAddress>) -> Result<(), String> {
         let url = without_self(&self.store, &RepoUrl { repo, peers });
-        let (new, state) = self.fetch_records(&url).await?;
+        let (new, state) = match self.fetch_records(&url).await {
+            Ok(newest) => newest,
+            Err(Doubt::PeersBehind(_)) => return Ok(()),
+            Err(Doubt::Unknown(reason)) => return Err(reason),
+        };
         let mut packs = FromPeers {
             transport: self.transport(repo, Purpose::Download),
             url: &self.with_contacts(&url),
@@ -248,10 +277,12 @@ impl<T: Transport> Syncer<T> {
     }
 
     /// Gets the newest records that the peers in the URL have. If the repo is stored here,
-    /// this asks other known peers too. Otherwise, only the URL says where it should be.
-    pub async fn fetch_records(&self, url: &RepoUrl) -> Result<(Records, State), String> {
+    /// this asks other known peers too, and refuses a state that is older than one that
+    /// it saw before. Otherwise, only the URL says where it should be.
+    pub async fn fetch_records(&self, url: &RepoUrl) -> Result<(Records, State), Doubt> {
         let transport = self.transport(url.repo, Purpose::GetState);
-        let asked = match self.store.records(url.repo) {
+        let stored = self.store.records(url.repo);
+        let asked = match stored {
             Ok(None) => url.clone(),
             _ => self.with_contacts(url),
         };
@@ -260,7 +291,58 @@ impl<T: Transport> Syncer<T> {
             self.contacts.answered(url.repo, peer);
         }
         self.contacts.learn(url.repo, &fetched.others);
+        // Others can make up for a damaged repo.
+        if stored.is_ok() {
+            self.refuse_older(&fetched.records, &fetched.state)?;
+        }
         Ok((fetched.records, fetched.state))
+    }
+
+    /// Asks the known peers who has the newest state of a stored repo, so that this node
+    /// isn't needed for it. If nobody is known to have it, this fails with the reason.
+    pub async fn find_copies(&self, repo: RepoId) -> Result<Vec<OnionAddress>, String> {
+        let stored = self.store.records(repo).map_err(|e| e.to_string())?;
+        let stored = stored.ok_or("this node doesn't have that repo")?;
+        let number = stored.verify(repo).map_err(|e| e.to_string())?.number;
+        let peers = Vec::new();
+        let url = self.with_contacts(&RepoUrl { repo, peers });
+        if url.peers.is_empty() {
+            return Err("this node doesn't know anyone else who shares it".to_owned());
+        }
+        let transport = self.transport(repo, Purpose::GetState);
+        let fetched = swarm::fetch_records(&transport, &url, self.waits).await?;
+        let theirs = fetched.state.number;
+        if theirs > number || fetched.records.state == stored.state {
+            return Ok(fetched.newest);
+        }
+        Err(if theirs < number {
+            format!(
+                "everyone who answered has only the older official state number {theirs}, but this node has number {number}"
+            )
+        } else {
+            format!("everyone who answered has a different official state number {number}")
+        })
+    }
+
+    /// Fails if this node ever saw a newer state than this one, which peers have. If not,
+    /// it is remembered, even if its packs can't be downloaded.
+    fn refuse_older(&self, records: &Records, state: &State) -> Result<(), Doubt> {
+        let error = |e: io::Error| Doubt::Unknown(e.to_string());
+        let newest = self.store.see(state.repo, records).map_err(error)?;
+        let Some(newest) = newest.filter(|newest| newest.number > state.number) else {
+            return Ok(());
+        };
+        let (old, new) = (state.number, newest.number);
+        let stored = self.store.state(state.repo).map_err(error)?;
+        Err(if stored.is_some_and(|stored| stored.number >= new) {
+            Doubt::PeersBehind(format!(
+                "everyone who answered has only the older official state number {old}, so this computer keeps number {new}. If there is a newer one, they don't have it yet or are hiding it"
+            ))
+        } else {
+            Doubt::Unknown(format!(
+                "everyone who answered has only the older official state number {old}, but this computer has already seen number {new}. Try again later, when others are online"
+            ))
+        })
     }
 
     /// Stores a state with everything in it, unless this node has a newer one.
@@ -386,23 +468,28 @@ impl<T: Transport> Syncer<T> {
         S: AsyncRead + AsyncWrite + Send + Unpin,
     {
         let permit = self.taking.try_acquire();
-        let stored = self.store.state(repo);
+        let (stored, seen) = (self.store.state(repo), self.store.newest_seen(repo));
         let is_newer = matches!(stored, Ok(Some(stored)) if stored.number < number);
-        let accept = is_newer && permit.is_ok();
+        let is_older = !matches!(seen, Ok(Some(seen)) if seen.number <= number);
+        let accept = is_newer && !is_older && permit.is_ok();
         if protocol::answer_offer(stream, accept).await.is_err() || !accept {
             return;
         }
         let records = protocol::request_records(stream, repo);
         let (result, is_lost) = match swarm::in_time(self.waits, records).await {
-            Ok((records, state)) => {
-                let mut packs = FromOffer {
-                    stream,
-                    waits: self.waits,
-                    is_lost: false,
-                };
-                let result = self.store_newer(&records, &state, &mut packs).await;
-                (result, packs.is_lost)
-            }
+            // It can have another state than the one that it offered.
+            Ok((records, state)) => match self.refuse_older(&records, &state) {
+                Ok(()) => {
+                    let mut packs = FromOffer {
+                        stream,
+                        waits: self.waits,
+                        is_lost: false,
+                    };
+                    let result = self.store_newer(&records, &state, &mut packs).await;
+                    (result, packs.is_lost)
+                }
+                Err(doubt) => (Err(doubt.reason()), false),
+            },
             Err(error) => {
                 let is_lost = matches!(error, Error::Connection(_));
                 (Err(error.to_string()), is_lost)
@@ -562,6 +649,7 @@ mod tests {
         use std::fs::File;
         use std::io::Write;
         use std::path::Path;
+        use std::time::Instant;
 
         use futures::StreamExt;
         use gittorrent_core::identity::{Identity, Nickname};
@@ -724,6 +812,26 @@ mod tests {
                 self.bob.sync(self.state.repo).await
             }
 
+            fn alices_file(&self, name: &str) -> PathBuf {
+                let folder = self.dir.path().join("alice/repos");
+                folder.join(self.state.repo.to_string()).join(name)
+            }
+
+            /// Makes Alice's node offer the state that is signed here, such as an old one.
+            /// Returns the one that it offered before.
+            fn offer_state(&self, signed: &[u8]) -> Vec<u8> {
+                let path = self.alices_file("state");
+                let before = std::fs::read(&path).unwrap();
+                std::fs::write(path, signed).unwrap();
+                before
+            }
+
+            /// Damages the pack that was published last, or repairs it.
+            fn write_last_pack(&self, contents: &[u8]) {
+                let pack = self.state.packs.last().unwrap();
+                std::fs::write(self.alices_file(&format!("packs/{pack}.pack")), contents).unwrap();
+            }
+
             fn bobs_number(&self) -> u64 {
                 let state = self.bob.store.state(self.state.repo).unwrap();
                 state.unwrap().number
@@ -770,6 +878,104 @@ mod tests {
             assert_eq!(nodes.bob.store.fetched(repo).unwrap(), None);
             // No part of the download is left.
             assert_eq!(nodes.bob.data_dir.read_dir().unwrap().count(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_older_state_than_the_stored_one_is_ignored() {
+            let mut nodes = Nodes::new();
+            let _serving = nodes.serve();
+            let first = std::fs::read(nodes.alices_file("state")).unwrap();
+            nodes.publish(b"second");
+            assert_eq!(nodes.sync().await, Some(Ok(())));
+            nodes.offer_state(&first);
+
+            let repo = nodes.state.repo;
+            let peers = nodes.bob.store.peers(repo).unwrap();
+            let url = RepoUrl { repo, peers };
+            // The second one is the same node after a restart.
+            for bob in [&nodes.bob, &syncer(nodes.dir.path(), "bob")] {
+                // This is normal, because others can sync later.
+                assert_eq!(bob.sync(repo).await, Some(Ok(())));
+                assert_eq!(nodes.bobs_number(), 2);
+                let doubt = bob.fetch_records(&url).await.unwrap_err();
+                let Doubt::PeersBehind(reason) = doubt else {
+                    panic!("{doubt:?}")
+                };
+                let expected =
+                    "only the older official state number 1, so this computer keeps number 2";
+                assert!(reason.contains(expected), "{reason}");
+                assert!(bob.monitor.activity().problems.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_state_that_was_seen_is_remembered_even_without_its_packs() {
+            let mut nodes = Nodes::new();
+            let _serving = nodes.serve();
+            let repo = nodes.state.repo;
+            let mut signed = Vec::new();
+            for contents in [&b"second"[..], b"third"] {
+                nodes.publish(contents);
+                signed.push(std::fs::read(nodes.alices_file("state")).unwrap());
+            }
+            nodes.write_last_pack(b"wrong");
+            let error = nodes.sync().await.unwrap().unwrap_err();
+            assert!(error.contains("a chunk doesn't match"), "{error}");
+            assert_eq!(nodes.bobs_number(), 1);
+
+            // This one is newer than what Bob has, but he knows that it is old.
+            let third = nodes.offer_state(&signed[0]);
+            assert_eq!(third, signed[1]);
+            for bob in [&nodes.bob, &syncer(nodes.dir.path(), "bob")] {
+                let error = bob.sync(repo).await.unwrap().unwrap_err();
+                let expected = "only the older official state number 2, but this computer has already seen number 3";
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(nodes.bobs_number(), 1);
+            }
+
+            nodes.offer_state(&third);
+            nodes.write_last_pack(b"third");
+            assert_eq!(nodes.sync().await, Some(Ok(())));
+            assert_eq!(nodes.bobs_number(), 3);
+        }
+
+        #[tokio::test]
+        async fn a_copy_counts_only_if_a_peer_has_the_newest_state_now() {
+            let mut nodes = Nodes::new();
+            let repo = nodes.state.repo;
+            let alice = Arc::new(syncer(nodes.dir.path(), "alice"));
+            let assert_none = async |reason: &str| {
+                let error = alice.find_copies(repo).await.unwrap_err();
+                assert!(error.contains(reason), "{error}");
+            };
+            assert_none("doesn't know anyone else").await;
+
+            let bob = Arc::new(syncer(nodes.dir.path(), "bob"));
+            let address = bob.transport.host(repo).unwrap().address;
+            alice.contacts.answered(repo, address);
+            assert_none("couldn't reach anyone").await;
+            assert_eq!(serve(&bob, repo), address);
+            assert_eq!(alice.find_copies(repo).await, Ok(vec![address]));
+
+            let first = alice.store.records(repo).unwrap().unwrap();
+            nodes.publish(b"second");
+            assert_none("only the older official state number 1, but this node has number 2").await;
+            // One that has even more is as good.
+            let second = nodes.offer_state(&first.state);
+            let mut packs = [pack(b"second")];
+            assert!(bob.store.update(repo, &first, second, &mut packs).unwrap());
+            assert_eq!(alice.find_copies(repo).await, Ok(vec![address]));
+
+            // Two pushes at the same time can both have made a second state.
+            let mut state = nodes.state.clone();
+            state
+                .refs
+                .insert("refs/heads/side".to_owned(), "b".repeat(40));
+            nodes.offer_state(&state.sign(&nodes.alice));
+            assert_none("a different official state number 2").await;
+
+            alice.store.remove(repo).unwrap();
+            assert_none("doesn't have that repo").await;
         }
 
         #[tokio::test]
@@ -831,6 +1037,39 @@ mod tests {
             let mut stream = mallory.connect(address).await.unwrap();
             let accepted = protocol::offer(&mut stream, repo, 3).await;
             assert!(!accepted.unwrap());
+        }
+
+        #[tokio::test]
+        async fn an_offer_cant_hide_a_newer_state_that_was_seen() {
+            let mut nodes = Nodes::new();
+            let repo = nodes.state.repo;
+            nodes.publish(b"second");
+            let second = std::fs::read(nodes.alices_file("state")).unwrap();
+            nodes.publish(b"third");
+            let bob = Arc::new(syncer(nodes.dir.path(), "bob"));
+            let third = nodes.alices_store().records(repo).unwrap().unwrap();
+            bob.store.see(repo, &third).unwrap();
+            let address = serve(&bob, repo);
+            let mallory = loopback(nodes.dir.path(), "mallory");
+            let mut stream = mallory.connect(address).await.unwrap();
+            assert!(!protocol::offer(&mut stream, repo, 2).await.unwrap());
+
+            // This one claims to have the newest, and then sends an old one.
+            nodes.offer_state(&second);
+            let mut stream = mallory.connect(address).await.unwrap();
+            assert!(protocol::offer(&mut stream, repo, 3).await.unwrap());
+            let store = nodes.alices_store();
+            let _ = protocol::serve(&mut stream, repo, &Peer { store, repo }).await;
+            let start = Instant::now();
+            let problem = loop {
+                if let Some(problem) = bob.monitor.activity().problems.pop() {
+                    break problem.reason;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                sleep(Duration::from_millis(1)).await;
+            };
+            assert!(problem.contains("already seen number 3"), "{problem}");
+            assert_eq!(nodes.bobs_number(), 1);
         }
 
         #[tokio::test]

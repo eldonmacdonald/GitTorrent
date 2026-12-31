@@ -1,6 +1,8 @@
 //! Runs the test peer among nodes with real daemons, the real `git` and no Tor.
 
 mod common;
+#[path = "common/slow.rs"]
+mod slow;
 
 use std::fs;
 use std::io::{self, Write};
@@ -17,6 +19,7 @@ use gittorrent_net::swarm::Waits;
 use gittorrent_testpeer::compare::{self, compare};
 use gittorrent_testpeer::misbehaviour::Misbehaviour;
 use gittorrent_testpeer::{Options, run};
+use slow::Peer;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -123,6 +126,11 @@ fn clone(node: &Node, url: &str, folder: &str) -> PathBuf {
 
 /// A repo whose pack has three chunks.
 fn large_repo(node: &Node, name: &str) -> PathBuf {
+    repo_with_noise(node, name, 700_000)
+}
+
+/// A repo with a file of this size that doesn't compress.
+fn repo_with_noise(node: &Node, name: &str, size: usize) -> PathBuf {
     let dir = node.repo(name);
     let mut number = 1u64;
     let noise = std::iter::repeat_with(|| {
@@ -131,7 +139,7 @@ fn large_repo(node: &Node, name: &str) -> PathBuf {
             .wrapping_add(1);
         number.to_be_bytes()[0]
     });
-    fs::write(dir.join("noise"), noise.take(700_000).collect::<Vec<_>>()).unwrap();
+    fs::write(dir.join("noise"), noise.take(size).collect::<Vec<_>>()).unwrap();
     node.git(&dir, &["add", "."]);
     node.git(&dir, &["commit", "--message=noise"]);
     dir
@@ -163,7 +171,9 @@ fn it_joins_a_repo_and_shows_everything_that_it_receives() {
         "request-for-records",
         "request-for-peers",
         "request-for-manifest",
-        "request-for-chunks",
+        "request-for-chunk",
+        "request-for-chunk",
+        "request-for-chunk",
     ];
     assert_eq!(names(&messages[received.len()..]), requests);
 
@@ -287,7 +297,7 @@ fn a_node_that_seeds_a_repo_doesnt_say_whose_it_is() {
     alice.stop_daemon();
     let peer = TestPeer::join(&network, &[&bob], seeded, None).unwrap();
     let mut messages = peer.messages();
-    let received = ["records", "peers", "manifest", "chunk", "manifest", "chunk"];
+    let received = ["records", "peers", "manifest", "manifest", "chunk", "chunk"];
     assert_eq!(names(&messages), received);
     let chunks = messages.iter().filter(|(name, _)| name == "chunk");
     let objects = git_objects(chunks.map(|(_, message)| &message[..]));
@@ -518,6 +528,161 @@ fn a_clone_is_refused_whatever_it_changes() {
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(peer.output().contains(sent), "{}", peer.output());
     }
+}
+
+/// How nodes deal with what US-11 is about: what the test peer does, what it prints, and
+/// why others drop it.
+const BAD_DATA: [(Misbehaviour, &str, &str); 3] = [
+    (
+        Misbehaviour::CorruptedChunks,
+        "Sending a corrupted chunk: its first byte is changed\n",
+        "a chunk doesn't match its manifest",
+    ),
+    (
+        Misbehaviour::OversizedManifest,
+        "Sending the length of an oversized manifest: 32 MiB\n",
+        "it offered a manifest over the limit of 16 MiB, which was refused",
+    ),
+    (
+        Misbehaviour::OversizedChunk,
+        "Sending the length of an oversized chunk: 512 KiB\n",
+        "it offered a chunk over the limit of 256 KiB, which was refused",
+    ),
+];
+
+/// Checks that whoever was offered something oversized downloaded none of it.
+fn assert_nothing_was_downloaded(peer: &TestPeer, misbehaviour: Misbehaviour) {
+    let size = match misbehaviour {
+        Misbehaviour::OversizedManifest => 32 * 1024 * 1024,
+        Misbehaviour::OversizedChunk => 512 * 1024,
+        _ => return,
+    };
+    let refused = format!(
+        "Refused: the other node closed the connection after it got the length. It downloaded 0 of the {size} bytes."
+    );
+    let start = Instant::now();
+    // It finds out a moment after the other node has gone on.
+    while !peer.output().contains(&refused) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{}",
+            peer.output()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!peer.output().contains("NOT refused"), "{}", peer.output());
+}
+
+#[test]
+fn a_clone_gets_what_a_bad_peer_corrupts_from_an_honest_one() {
+    let network = Network::new();
+    let alice = Node::new(&network);
+    // Its 20 chunks take the honest peer long enough that the bad one is asked too.
+    let repo = repo_with_noise(&alice, "repo", 5_000_000);
+    let shared = RepoUrl::parse(url(&alice.share(&repo, &[]))).unwrap();
+    let official = alice.git(&repo, &["log", "--format=%H", "main", "v1"]);
+    let bad_peers = BAD_DATA.map(|(misbehaviour, ..)| {
+        let url = shared.to_string();
+        TestPeer::join(&network, &[&alice], &url, Some(misbehaviour)).unwrap()
+    });
+    alice.stop_daemon();
+    let honest = Peer::new(&network, "honest", &alice, shared.repo);
+
+    for ((misbehaviour, sent, reason), bad) in BAD_DATA.into_iter().zip(&bad_peers) {
+        let bob = Node::without_identity(&network);
+        let from_bad = RepoUrl::parse(url(&bad.output())).unwrap().peers[0];
+        let both = RepoUrl {
+            repo: shared.repo,
+            peers: vec![from_bad, honest.address],
+        };
+        let (ok, shown) = try_clone(&bob, &both.to_string(), "copy");
+        assert!(ok, "{misbehaviour:?}: {shown}");
+        assert!(bad.output().contains(sent), "{}", bad.output());
+        // Nothing that came from the bad one was used.
+        assert!(shown.contains(" MB from 1 peer."), "{shown}");
+        let copy = bob.home.path().join("copy");
+        let log = bob.git(&copy, &["log", "--format=%H", "main", "v1"]);
+        assert_eq!(log, official);
+        let check = ["fsck", "--full", "--strict"];
+        let (ok, output, error) = bob.try_git(&copy, &check);
+        assert!(ok && output.is_empty() && error.is_empty(), "{error}");
+        assert!(fs::read(copy.join("noise")).unwrap() == fs::read(repo.join("noise")).unwrap());
+
+        let status = bob.status(&[]);
+        let dropped = format!("dropped the peer {from_bad}: {reason}\n");
+        assert_eq!(status.matches(&dropped).count(), 1, "{status}");
+        assert_eq!(status.matches("dropped the peer").count(), 1, "{status}");
+        assert_nothing_was_downloaded(bad, misbehaviour);
+    }
+}
+
+#[test]
+fn nothing_is_kept_of_what_only_a_bad_peer_sends() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
+    let shared = alice.share(&large_repo(&alice, "repo"), &[]);
+    for (misbehaviour, sent, reason) in BAD_DATA {
+        let peer = TestPeer::join(&network, &[&alice], url(&shared), Some(misbehaviour)).unwrap();
+        let output = peer.output();
+        let (ok, error) = try_clone(&bob, url(&output), "copy");
+        assert!(!ok, "{misbehaviour:?}");
+        let expected = format!("error: couldn't get this repo from a peer: {reason}\n");
+        assert!(error.contains(&expected), "{misbehaviour:?}: {error}");
+        assert!(peer.output().contains(sent), "{}", peer.output());
+        assert!(!bob.home.path().join("copy").exists());
+        assert_eq!(bob.stored_repos(), 0);
+        let (_, address) = url(&output).split_once("?peer=").unwrap();
+        let dropped = format!("dropped the peer {address}: {reason}\n");
+        let status = bob.status(&[]);
+        assert!(status.contains(&dropped), "{status}");
+        assert_nothing_was_downloaded(&peer, misbehaviour);
+    }
+}
+
+#[test]
+fn a_sync_never_stores_corrupted_chunks() {
+    let network = Network::new();
+    let (alice, mut bob) = (Node::new(&network), Node::without_identity(&network));
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let copy = clone(&bob, url(&shared), "copy");
+    let before = field(&bob.status(&[]), "Official state").to_owned();
+    assert!(before.starts_with("number 1, "), "{before}");
+    bob.stop_daemon();
+    alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    // It has the genuine new state, but corrupts what is in it.
+    let misbehaviour = Some(Misbehaviour::CorruptedChunks);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), misbehaviour).unwrap();
+    let output = peer.output();
+    alice.stop_daemon();
+
+    // Bob's node hears of it only now, and nobody else is there.
+    let (ok, _, error) = bob.try_git(&copy, &["fetch", url(&output), "main"]);
+    assert!(!ok);
+    let reason = "a chunk doesn't match its manifest";
+    assert!(error.contains(reason), "{error}");
+    let (_, address) = url(&output).split_once("?peer=").unwrap();
+    let status = bob.status(&[]);
+    assert!(
+        status.contains(&format!("dropped the peer {address}: {reason}")),
+        "{status}"
+    );
+    assert_eq!(field(&status, "Official state"), before);
+
+    // Once alice is back, a sync gets the genuine ones.
+    bob.stop_daemon();
+    bob.sync = Some(300);
+    alice.git(&repo, &["ls-remote", "origin"]);
+    bob.git(&copy, &["ls-remote", "origin"]);
+    let start = Instant::now();
+    while !field(&bob.status(&[]), "Official state").starts_with("number 2, ") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(20));
+    }
+    bob.git(&copy, &["fetch", "--quiet"]);
+    let new = bob.git(&copy, &["rev-parse", "origin/main"]);
+    assert_eq!(new, alice.git(&repo, &["rev-parse", "main"]));
 }
 
 #[test]
@@ -768,6 +933,140 @@ fn a_sync_refuses_a_bad_state_and_the_node_keeps_passing_on_the_good_one() {
     let copy = clone(&carol, field(&status, "URL"), "copy");
     let head = |node: &Node, dir: &Path| node.git(dir, &["rev-parse", "HEAD"]);
     assert_eq!(head(&carol, &copy), head(&alice, &repo));
+}
+
+const OLD_STATE_SENT: &str = "Sending the state from when this peer started: number 1\n";
+
+/// Alice and bob, who has a clone of her repo and also asks a test peer. That one still has
+/// the first state, after she pushed another one. Returns both repos too.
+fn with_an_old_peer(network: &Network) -> (Node, PathBuf, Node, PathBuf, TestPeer) {
+    let (alice, bob) = (Node::new(network), Node::without_identity(network));
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let copy = clone(&bob, url(&shared), "copy");
+    let misbehaviour = Some(Misbehaviour::OldState);
+    let peer = TestPeer::join(network, &[&alice], url(&shared), misbehaviour).unwrap();
+    let output = peer.output();
+    let (_, address) = url(&output).split_once("?peer=").unwrap();
+    let both = format!("{}&peer={address}", url(&shared));
+    bob.git(&copy, &["remote", "set-url", "origin", &both]);
+    alice.git(&repo, &["commit", "--allow-empty", "--message=new"]);
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    (alice, repo, bob, copy, peer)
+}
+
+/// Everything that a fetch could change for the user.
+fn refs_and_files(node: &Node, repo: &Path) -> [String; 3] {
+    [
+        &["for-each-ref"][..],
+        &["status", "--porcelain", "--branch"],
+        &["rev-parse", "HEAD"],
+    ]
+    .map(|args| node.git(repo, args))
+}
+
+#[test]
+fn a_fetch_gets_the_newest_state_although_a_peer_offers_an_old_one() {
+    let network = Network::new();
+    let (alice, repo, bob, copy, peer) = with_an_old_peer(&network);
+    let newest = alice.git(&repo, &["rev-parse", "main"]);
+    assert_ne!(bob.git(&copy, &["rev-parse", "origin/main"]), newest);
+
+    let (ok, _, error) = bob.try_git(&copy, &["fetch"]);
+    assert!(ok && !error.contains("warning"), "{error}");
+    assert_eq!(bob.git(&copy, &["rev-parse", "origin/main"]), newest);
+    let state = |node: &Node| field(&node.status(&[]), "Official state").to_owned();
+    assert!(state(&bob).starts_with("number 2, "), "{}", state(&bob));
+    // Someone who has never seen the repo gets the newest one too.
+    let carol = Node::without_identity(&network);
+    let both = bob.git(&copy, &["remote", "get-url", "origin"]);
+    let cloned = clone(&carol, both.trim(), "copy");
+    assert_eq!(carol.git(&cloned, &["rev-parse", "HEAD"]), newest);
+    assert!(state(&carol).starts_with("number 2, "));
+
+    // The others don't wait long for an answer, so it can take a few times.
+    let start = Instant::now();
+    while !peer.output().contains(OLD_STATE_SENT) {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(
+            bob.git(&copy, &["ls-remote", "origin"])
+                .contains(&newest[..40])
+        );
+    }
+    // A peer that is only behind did nothing wrong.
+    assert!(!bob.status(&[]).contains("dropped the peer"));
+}
+
+#[test]
+fn a_fetch_never_goes_back_to_an_old_state() {
+    let network = Network::new();
+    let (alice, _, bob, copy, peer) = with_an_old_peer(&network);
+    bob.git(&copy, &["pull", "--quiet"]);
+    alice.stop_daemon();
+    let before = refs_and_files(&bob, &copy);
+    let alone = url(&peer.output()).to_owned();
+    let warning = "warning: everyone who answered has only the older official state number 1, so this computer keeps number 2.";
+    // Before and after a restart.
+    for _ in 0..2 {
+        for args in [&["fetch"][..], &["pull"], &["fetch", &alone, "main"]] {
+            let (ok, _, error) = bob.try_git(&copy, args);
+            assert!(ok, "{args:?}: {error}");
+            assert!(error.contains(warning), "{args:?}: {error}");
+            assert!(error.contains("Downloaded nothing"), "{args:?}: {error}");
+            assert_eq!(refs_and_files(&bob, &copy), before, "{args:?}");
+        }
+        let (ok, _, error) = bob.try_git(&copy, &["fetch", "--quiet"]);
+        assert!(ok && error.is_empty(), "{error}");
+        let status = bob.status(&[]);
+        assert!(field(&status, "Official state").starts_with("number 2, "));
+        bob.stop_daemon();
+    }
+    assert!(peer.output().contains(OLD_STATE_SENT), "{}", peer.output());
+
+    // The git repo remembers it too, in case the node's own data is gone.
+    fs::remove_dir_all(bob.data_dir().join("repos")).unwrap();
+    for args in [&["fetch"][..], &["pull"], &["ls-remote", "origin"]] {
+        let (ok, output, error) = bob.try_git(&copy, args);
+        assert!(!ok && output.is_empty(), "{args:?}: {output}");
+        let reason = "error: this repo already has the official state number 2, but only the older number 1 can be found now.";
+        assert!(error.contains(reason), "{args:?}: {error}");
+        assert_eq!(refs_and_files(&bob, &copy), before, "{args:?}");
+    }
+    assert_eq!(bob.stored_repos(), 0);
+}
+
+#[test]
+fn a_fetch_refuses_an_old_state_if_it_couldnt_download_the_new_one() {
+    let network = Network::new();
+    let (alice, repo, bob, copy, _peer) = with_an_old_peer(&network);
+    let before = refs_and_files(&bob, &copy);
+    let packs = fs::read_dir(alice.data_dir().join("repos")).unwrap();
+    let packs = packs.map(|repo| repo.unwrap().path().join("packs")).next();
+    let packs = packs.unwrap();
+    // Bob hears of the new state, but alice goes offline before he has what is in it.
+    let hidden = packs.with_file_name("hidden");
+    fs::rename(&packs, &hidden).unwrap();
+    let (ok, _, _) = bob.try_git(&copy, &["fetch"]);
+    assert!(!ok);
+    alice.stop_daemon();
+    fs::rename(&hidden, &packs).unwrap();
+
+    for _ in 0..2 {
+        for args in [&["fetch"][..], &["ls-remote", "origin"]] {
+            let (ok, output, error) = bob.try_git(&copy, args);
+            assert!(!ok && output.is_empty(), "{args:?}: {output}");
+            let reason = "error: everyone who answered has only the older official state number 1, but this computer has already seen number 2.";
+            assert!(error.contains(reason), "{args:?}: {error}");
+            assert_eq!(refs_and_files(&bob, &copy), before, "{args:?}");
+        }
+        bob.stop_daemon();
+    }
+
+    // This starts her daemon again.
+    alice.git(&repo, &["ls-remote", "origin"]);
+    bob.git(&copy, &["fetch"]);
+    let newest = alice.git(&repo, &["rev-parse", "main"]);
+    assert_eq!(bob.git(&copy, &["rev-parse", "origin/main"]), newest);
 }
 
 #[test]

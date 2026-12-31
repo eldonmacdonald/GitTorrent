@@ -16,7 +16,8 @@ use gittorrent_gitio::pack::keep_pack;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::swarm::Piece;
 
-use crate::{fetch, local};
+use crate::fetch;
+use crate::local::{self, Downloading};
 
 /// How large a pack has to be to share it with a git repo. Git never combines such
 /// packs into one, and many small ones would slow it down.
@@ -150,8 +151,11 @@ fn complete(
             "Getting the rest of the repo, so that others can get it from this computer. This takes a while if it is large..."
         );
     }
-    local::download(data_dir, url.clone(), missing, |piece| {
-        Ok(copies.add(&piece)?)
+    local::download(data_dir, url.clone(), missing, |part| {
+        if let Downloading::Piece(piece) = part {
+            copies.add(&piece)?;
+        }
+        Ok(())
     })?;
     Ok(())
 }

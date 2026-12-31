@@ -1,6 +1,7 @@
 //! Gets a repo from the peers that have it.
 
-use std::collections::HashSet;
+mod download;
+
 use std::pin::pin;
 use std::time::Duration;
 
@@ -10,13 +11,14 @@ use gittorrent_core::chunks::{Manifest, PackId};
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::{Records, RepoId, State};
 use gittorrent_core::url::RepoUrl;
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::protocol::{self, Error, Source};
 use crate::transport::Transport;
+
+pub use download::{Piece, Progress, Share, Summary, download, receive_packs};
 
 /// How long to keep trying to reach other nodes, or to be reached by them.
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +60,8 @@ pub struct Fetched {
     pub state: State,
     /// Those who gave genuine records, even if they were older.
     pub answered: Vec<OnionAddress>,
+    /// Those of them who have this state, or one with the same number.
+    pub newest: Vec<OnionAddress>,
     /// Others who share the repo, according to them.
     pub others: Vec<OnionAddress>,
 }
@@ -79,11 +83,12 @@ pub async fn fetch_records(
     let mut asking = peers.start_asking(transport, waits, &wanted);
     let mut until = Instant::now() + waits.give_up;
     let mut newest: Option<(Records, State)> = None;
-    let (mut answered, mut others) = (Vec::new(), Vec::new());
+    let mut answered = Vec::new();
+    let mut others = Vec::new();
     while let Ok(Some((peer, result))) = timeout_at(until, asking.next()).await {
         match result {
             Some(Ok((_, (answer, known)))) => {
-                answered.push(peer);
+                answered.push((peer, answer.1.number));
                 match known {
                     Ok(known) => others.extend(known),
                     // Its records are still good.
@@ -98,15 +103,18 @@ pub async fn fetch_records(
                     newest = Some(answer);
                 }
             }
-            Some(Err(error)) => peers.drop(transport, peer, &error),
+            Some(Err(error)) => peers.blame(transport, peer, &error),
             None => {}
         }
     }
     let (records, state) = newest.ok_or_else(|| peers.why_nobody_answered(transport))?;
+    let has_newest = |&&(_, number): &&(OnionAddress, u64)| number == state.number;
+    let newest = answered.iter().filter(has_newest);
     Ok(Fetched {
+        newest: newest.map(|&(peer, _)| peer).collect(),
+        answered: answered.into_iter().map(|(peer, _)| peer).collect(),
         records,
         state,
-        answered,
         others,
     })
 }
@@ -175,33 +183,6 @@ pub async fn give(
         sleep(waits.pause).await;
     }
     false
-}
-
-/// Gets packs over a connection whose other side offered them, and sends what arrives to
-/// `pieces`.
-pub async fn receive_packs<S>(
-    stream: &mut S,
-    packs: &[PackId],
-    waits: Waits,
-    pieces: &mpsc::Sender<Piece>,
-) -> Result<(), Error>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    let cancelled = |_| Error::Connection(std::io::Error::other("the download was cancelled"));
-    for &pack in packs {
-        let manifest = in_time(waits, protocol::request_manifest(stream, pack)).await?;
-        if !manifest.is_empty() {
-            in_time(waits, protocol::request_chunks(stream, pack, 0)).await?;
-        }
-        for index in 0..manifest.len() {
-            let chunk = protocol::receive_chunk(stream, &manifest, index);
-            let chunk = in_time(waits, chunk).await?;
-            pieces.send(Piece::Chunk(chunk)).await.map_err(cancelled)?;
-        }
-        pieces.send(Piece::EndOfPack).await.map_err(cancelled)?;
-    }
-    Ok(())
 }
 
 /// Fails if a peer sends nothing complete for too long.
@@ -340,141 +321,6 @@ impl Wanted for WantedManifest {
     }
 }
 
-/// One chunk, while asking for those after it too.
-struct WantedChunk<'a> {
-    pack: PackId,
-    manifest: &'a Manifest,
-    index: usize,
-    /// Whether this connection is already bringing it.
-    is_coming: bool,
-}
-
-impl Wanted for WantedChunk<'_> {
-    type Answer = Vec<u8>;
-
-    async fn ask<S>(&self, stream: &mut S) -> Result<Vec<u8>, Error>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin,
-    {
-        if !self.is_coming {
-            protocol::request_chunks(stream, self.pack, self.index).await?;
-        }
-        protocol::receive_chunk(stream, self.manifest, self.index).await
-    }
-}
-
-/// What a download consists of, in this order for each pack.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Piece {
-    /// The next part of the pack. It has been checked.
-    Chunk(Vec<u8>),
-    EndOfPack,
-}
-
-/// How much was downloaded.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Summary {
-    pub bytes: u64,
-    /// How many peers it came from.
-    pub peers: usize,
-}
-
-/// Downloads packs from the peers in the URL, and sends what arrives to `pieces`.
-/// If one peer fails partway, the others or a new connection continue there.
-pub async fn download(
-    transport: &impl Transport,
-    url: &RepoUrl,
-    packs: &[PackId],
-    waits: Waits,
-    pieces: &mpsc::Sender<Piece>,
-) -> Result<Summary, String> {
-    let mut download = Download {
-        transport,
-        waits,
-        peers: Peers::new(url)?,
-        connection: None,
-        last_progress: Instant::now(),
-    };
-    let mut bytes = 0;
-    let mut sources = HashSet::new();
-    for &pack in packs {
-        let manifest = download.ask(&WantedManifest(pack)).await?;
-        for index in 0..manifest.len() {
-            let mut wanted = WantedChunk {
-                pack,
-                manifest: &manifest,
-                index,
-                is_coming: index > 0,
-            };
-            let mut chunk = None;
-            if wanted.is_coming {
-                chunk = download.ask_same_peer(&wanted).await;
-                wanted.is_coming = false;
-            }
-            let chunk = match chunk {
-                Some(chunk) => chunk,
-                None => download.ask(&wanted).await?,
-            };
-            bytes += chunk.len() as u64;
-            sources.extend(download.connection.as_ref().map(|(peer, _)| *peer));
-            download.deliver(Piece::Chunk(chunk), pieces).await?;
-        }
-        download.deliver(Piece::EndOfPack, pieces).await?;
-    }
-    Ok(Summary {
-        bytes,
-        peers: sources.len(),
-    })
-}
-
-struct Download<'a, T: Transport> {
-    transport: &'a T,
-    waits: Waits,
-    peers: Peers,
-    /// The peer that answered last, and the connection to it.
-    connection: Option<(OnionAddress, T::Stream)>,
-    last_progress: Instant,
-}
-
-impl<T: Transport> Download<'_, T> {
-    /// Asks the peer that answered last, or all of them if that fails.
-    async fn ask<W: Wanted>(&mut self, wanted: &W) -> Result<W::Answer, String> {
-        if let Some(answer) = self.ask_same_peer(wanted).await {
-            return Ok(answer);
-        }
-        let give_up = self.last_progress + self.waits.give_up;
-        let (peer, stream, answer) = self
-            .peers
-            .ask(self.transport, self.waits, give_up, wanted)
-            .await?;
-        self.connection = Some((peer, stream));
-        Ok(answer)
-    }
-
-    /// Asks over the open connection, and closes it if that fails.
-    async fn ask_same_peer<W: Wanted>(&mut self, wanted: &W) -> Option<W::Answer> {
-        let (peer, mut stream) = self.connection.take()?;
-        match timeout(self.waits.stall, wanted.ask(&mut stream)).await {
-            Ok(Ok(answer)) => {
-                self.connection = Some((peer, stream));
-                Some(answer)
-            }
-            Ok(Err(Error::Connection(_))) | Err(_) => None,
-            Ok(Err(error)) => {
-                self.peers.drop(self.transport, peer, &error);
-                None
-            }
-        }
-    }
-
-    async fn deliver(&mut self, piece: Piece, to: &mpsc::Sender<Piece>) -> Result<(), String> {
-        let sent = to.send(piece).await;
-        // Whoever gets the pieces may take a while, which isn't a peer's fault.
-        self.last_progress = Instant::now();
-        sent.map_err(|_| "the download was cancelled".to_owned())
-    }
-}
-
 /// Those who may have the repo.
 struct Peers {
     /// Without those that gave a wrong answer.
@@ -497,7 +343,8 @@ impl Peers {
         })
     }
 
-    fn drop(&mut self, transport: &impl Transport, peer: OnionAddress, error: &Error) {
+    /// Stops asking a peer that gave a wrong answer.
+    fn blame(&mut self, transport: &impl Transport, peer: OnionAddress, error: &Error) {
         // A peer that is only behind did nothing wrong, and others may have the rest.
         self.is_reported = !matches!(error, Error::UnknownPack);
         if self.is_reported {
@@ -519,27 +366,6 @@ impl Peers {
         addresses
             .map(|&peer| async move { (peer, ask(transport, peer, waits, wanted).await) })
             .collect()
-    }
-
-    /// Asks every peer, and returns the first good answer with the
-    /// connection that it came from. If there is none until `give_up`, it returns
-    /// the reason to tell the user.
-    async fn ask<T: Transport, W: Wanted>(
-        &mut self,
-        transport: &T,
-        waits: Waits,
-        give_up: Instant,
-        wanted: &W,
-    ) -> Result<(OnionAddress, T::Stream, W::Answer), String> {
-        let mut asking = self.start_asking(transport, waits, wanted);
-        while let Ok(Some((peer, result))) = timeout_at(give_up, asking.next()).await {
-            match result {
-                Some(Ok((stream, answer))) => return Ok((peer, stream, answer)),
-                Some(Err(error)) => self.drop(transport, peer, &error),
-                None => {}
-            }
-        }
-        Err(self.why_nobody_answered(transport))
     }
 
     /// The reason to tell the user when no peer gave a good answer.
@@ -611,6 +437,7 @@ mod tests {
     use gittorrent_core::identity::{Identity, Nickname};
     use gittorrent_core::records::Genesis;
     use tempfile::TempDir;
+    use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -672,12 +499,13 @@ mod tests {
     }
 
     fn new_repo_of(alice: &Identity) -> Repo {
-        let genesis = Genesis::generate(alice.public_key()).unwrap();
         let numbers = (0u32..).flat_map(u32::to_le_bytes);
-        let packs = vec![
-            numbers.take(2 * CHUNK_SIZE + 10).collect(),
-            b"second".to_vec(),
-        ];
+        let first = numbers.take(2 * CHUNK_SIZE + 10).collect();
+        new_repo_with(alice, vec![first, b"second".to_vec()])
+    }
+
+    fn new_repo_with(alice: &Identity, packs: Vec<Vec<u8>>) -> Repo {
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
         let ids = packs
             .iter()
             .map(|pack| Manifest::of(&pack[..]).unwrap().id());
@@ -802,6 +630,30 @@ mod tests {
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert_eq!(problems[0].peer, Some(peers[2]));
         }
+    }
+
+    #[tokio::test]
+    async fn tells_who_has_the_newest_state() {
+        let network = network();
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        let old = new_repo_of(&alice);
+        let new = next(&old, &alice);
+        let id = old.state.repo;
+        let addresses = [("a", &new), ("b", &old), ("c", &new)].map(|(name, source)| {
+            let host = node(network.path(), name).host(id).unwrap();
+            let address = host.address;
+            serve(host, id, source.clone());
+            address
+        });
+        let url = RepoUrl {
+            repo: id,
+            peers: addresses.to_vec(),
+        };
+        let fetched = fetch_records(&node(network.path(), "reader"), &url, WAITS).await;
+        let fetched = fetched.unwrap();
+        assert_eq!(fetched.answered.len(), 3);
+        assert_eq!(fetched.newest.len(), 2);
+        assert!(!fetched.newest.contains(&addresses[1]));
     }
 
     #[tokio::test]
@@ -940,6 +792,16 @@ mod tests {
         repo: &Repo,
         peers: &[OnionAddress],
     ) -> (Result<Summary, String>, Vec<Vec<u8>>) {
+        get_with(network, repo, peers, WAITS, |_| {}).await
+    }
+
+    async fn get_with(
+        network: &Path,
+        repo: &Repo,
+        peers: &[OnionAddress],
+        waits: Waits,
+        show: impl Fn(Progress) + Send + Sync,
+    ) -> (Result<Summary, String>, Vec<Vec<u8>>) {
         let url = RepoUrl {
             repo: repo.state.repo,
             peers: peers.to_vec(),
@@ -947,7 +809,8 @@ mod tests {
         let (sender, mut pieces) = mpsc::channel(1);
         let node = node(network, "reader");
         let download = async {
-            let result = download(&node, &url, &repo.state.packs, WAITS, &sender).await;
+            let packs = &repo.state.packs;
+            let result = download(&node, &url, packs, waits, &sender, show).await;
             drop(sender);
             result
         };
@@ -968,6 +831,11 @@ mod tests {
         packs.iter().map(|pack| pack.len() as u64).sum()
     }
 
+    fn chunks(repo: &Repo) -> usize {
+        let count = |pack: &Vec<u8>| pack.len().div_ceil(CHUNK_SIZE);
+        repo.packs.iter().map(count).sum()
+    }
+
     #[tokio::test]
     async fn downloads_every_pack_in_order() {
         let network = network();
@@ -978,11 +846,12 @@ mod tests {
 
         // An address that is listed twice is still one peer.
         let (result, packs) = get(network.path(), &repo, &[address, address]).await;
-        let summary = Summary {
+        let share = Share {
+            peer: address,
+            chunks: chunks(&repo),
             bytes: total(&repo.packs),
-            peers: 1,
         };
-        assert_eq!(result, Ok(summary));
+        assert_eq!(result.unwrap().shares, [share]);
         assert!(packs[..2] == repo.packs && packs[2].is_empty());
     }
 
@@ -1011,11 +880,9 @@ mod tests {
         };
         let (result, packs) = get_from_two(&alice, &bob).await;
         // Nothing was downloaded twice.
-        let summary = Summary {
-            bytes: total(&alice.packs),
-            peers: 2,
-        };
-        assert_eq!(result, Ok(summary));
+        let summary = result.unwrap();
+        assert_eq!(summary.bytes(), total(&alice.packs));
+        assert_eq!(summary.shares.len(), 2);
         assert!(packs[..2] == alice.packs);
     }
 
@@ -1031,7 +898,7 @@ mod tests {
             ..liar.clone()
         };
         let (result, packs) = get_from_two(&liar, &honest).await;
-        assert_eq!(result.unwrap().peers, 2);
+        assert_eq!(result.unwrap().shares.len(), 2);
         assert!(packs[..2] == liar.packs);
 
         // Without an honest peer, only what was right arrives.
@@ -1095,8 +962,207 @@ mod tests {
         let (result, packs) = get(network.path(), &repo, &[address]).await;
         let took = start.elapsed();
         assert!(took >= WAITS.stall && took < 3 * WAITS.stall, "{took:?}");
-        assert_eq!(result.unwrap().bytes, total(&repo.packs));
+        assert_eq!(result.unwrap().bytes(), total(&repo.packs));
         assert!(packs[..2] == repo.packs);
+    }
+
+    /// Takes this long to read each chunk.
+    #[derive(Clone)]
+    struct Slow {
+        repo: Repo,
+        takes: Duration,
+    }
+
+    impl Source for Slow {
+        fn records(&self) -> io::Result<Records> {
+            self.repo.records()
+        }
+
+        fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
+            self.repo.manifest(id)
+        }
+
+        fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
+            tokio::task::block_in_place(|| std::thread::sleep(self.takes));
+            self.repo.chunk(id, index)
+        }
+    }
+
+    /// Has packs with this many chunks.
+    fn large_repo(sizes: &[u8]) -> Repo {
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        let pack = |&size| vec![size; usize::from(size) * CHUNK_SIZE];
+        new_repo_with(&alice, sizes.iter().map(pack).collect())
+    }
+
+    /// Serves each of these from its own node.
+    fn serve_slowly(network: &Path, sources: [(&Repo, Duration); 2]) -> [OnionAddress; 2] {
+        let mut names = ["alice", "bob"].into_iter();
+        sources.map(|(repo, takes)| {
+            let id = repo.state.repo;
+            let host = node(network, names.next().unwrap()).host(id).unwrap();
+            let address = host.address;
+            let repo = repo.clone();
+            serve(host, id, Slow { repo, takes });
+            address
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_peers_send_different_chunks_at_once() {
+        let network = network();
+        let repo = large_repo(&[20, 1]);
+        let takes = Duration::from_millis(20);
+        let peers = serve_slowly(network.path(), [(&repo, takes), (&repo, takes)]);
+        let shown = std::sync::Mutex::new(Vec::new());
+        let show = |progress| shown.lock().unwrap().push(progress);
+        let (result, packs) = get_with(network.path(), &repo, &peers, WAITS, show).await;
+        assert!(packs[..2] == repo.packs);
+
+        let summary = result.unwrap();
+        for peer in peers {
+            let share = summary.shares.iter().find(|share| share.peer == peer);
+            assert!(share.unwrap().chunks >= 5, "{summary:?}");
+        }
+        // Nothing was downloaded twice.
+        let sum: usize = summary.shares.iter().map(|share| share.chunks).sum();
+        assert_eq!((sum, summary.bytes()), (21, total(&repo.packs)));
+
+        let shown = shown.into_inner().unwrap();
+        assert!(shown.iter().any(|progress| progress.peers == 2));
+        assert!(shown.is_sorted_by_key(|progress| (progress.chunks, progress.bytes)));
+        let last = shown.last().unwrap();
+        assert_eq!((last.chunks, last.total), (21, Some(21)));
+        assert_eq!(last.bytes, total(&repo.packs));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_a_slow_peer_holds_up_is_asked_of_another() {
+        let network = network();
+        let repo = large_repo(&[10]);
+        let takes = [Duration::ZERO, Duration::from_secs(5)];
+        let peers = serve_slowly(network.path(), takes.map(|takes| (&repo, takes)));
+        // The slow one isn't lost.
+        let waits = Waits {
+            stall: Duration::from_secs(20),
+            give_up: Duration::from_secs(30),
+            ..WAITS
+        };
+        let start = Instant::now();
+        let (result, packs) = get_with(network.path(), &repo, &peers, waits, |_| {}).await;
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(packs[..1] == repo.packs);
+        let shares = result.unwrap().shares;
+        assert_eq!(shares.len(), 1);
+        assert_eq!((shares[0].peer, shares[0].chunks), (peers[0], 10));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_lacks_a_pack_still_sends_the_others() {
+        let network = network();
+        let repo = large_repo(&[10, 11]);
+        // The first pack is missing, so this can't be about luck with the order.
+        let mut behind = repo.clone();
+        behind.packs[0] = b"another".to_vec();
+        let slow = Duration::from_millis(20);
+        let sources = [(&repo, slow), (&behind, Duration::ZERO)];
+        let peers = serve_slowly(network.path(), sources);
+        let (result, packs) = get(network.path(), &repo, &peers).await;
+        assert!(packs[..2] == repo.packs);
+        let shares = result.unwrap().shares;
+        assert!(
+            shares.iter().any(|share| share.peer == peers[1]),
+            "{shares:?}"
+        );
+    }
+
+    type Change = fn(&mut Vec<u8>);
+
+    /// Sends other chunks than it should.
+    #[derive(Clone)]
+    struct Liar {
+        repo: Repo,
+        change: Change,
+    }
+
+    impl Source for Liar {
+        fn records(&self) -> io::Result<Records> {
+            self.repo.records()
+        }
+
+        fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
+            self.repo.manifest(id)
+        }
+
+        fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
+            let mut chunk = self.repo.chunk(id, index)?;
+            chunk.iter_mut().for_each(self.change);
+            Ok(chunk)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_sends_bad_chunks_is_dropped_and_replaced() {
+        let changes: [(Change, &str); 2] = [
+            (|chunk| chunk[0] ^= 1, "a chunk doesn't match its manifest"),
+            (
+                |chunk| chunk.push(0),
+                "it offered a chunk over the limit of 256 KiB, which was refused",
+            ),
+        ];
+        for (change, reason) in changes {
+            let network = network();
+            let repo = large_repo(&[10, 3]);
+            let id = repo.state.repo;
+            let host = |name| node(network.path(), name).host(id).unwrap();
+            let (liar, honest) = (host("liar"), host("honest"));
+            let peers = [liar.address, honest.address];
+            let source = Liar {
+                repo: repo.clone(),
+                change,
+            };
+            serve(liar, id, source);
+            // It takes long enough that the other one gets asked too.
+            let source = Slow {
+                repo: repo.clone(),
+                takes: Duration::from_millis(20),
+            };
+            serve(honest, id, source);
+
+            let monitor = std::sync::Arc::new(Monitor::default());
+            let transport = Monitored {
+                transport: std::sync::Arc::new(node(network.path(), "reader")),
+                monitor: monitor.clone(),
+                repo: id,
+                purpose: Purpose::Download,
+            };
+            let url = RepoUrl {
+                repo: id,
+                peers: peers.to_vec(),
+            };
+            let (sender, mut pieces) = mpsc::channel(100);
+            let packs = &repo.state.packs;
+            let result = download(&transport, &url, packs, WAITS, &sender, |_| {}).await;
+            drop(sender);
+            // Everything is right, and comes from the honest one.
+            let shares = result.unwrap().shares;
+            assert_eq!(shares.len(), 1, "{shares:?}");
+            assert_eq!((shares[0].peer, shares[0].chunks), (peers[1], 13));
+            let mut received = Vec::new();
+            while let Some(piece) = pieces.recv().await {
+                if let Piece::Chunk(chunk) = piece {
+                    received.extend(chunk);
+                }
+            }
+            assert!(received == repo.packs.concat());
+
+            let activity = monitor.activity();
+            let [problem] = &activity.problems[..] else {
+                panic!("{activity:?}")
+            };
+            assert_eq!(problem.peer, Some(peers[0]));
+            assert_eq!(problem.reason, reason);
+        }
     }
 
     #[tokio::test]
@@ -1112,7 +1178,8 @@ mod tests {
         let (sender, pieces) = mpsc::channel(1);
         drop(pieces);
         let node = node(network.path(), "reader");
-        let result = download(&node, &url, &repo.state.packs, WAITS, &sender).await;
+        let packs = &repo.state.packs;
+        let result = download(&node, &url, packs, WAITS, &sender, |_| {}).await;
         assert!(result.unwrap_err().contains("cancelled"));
     }
 
@@ -1381,7 +1448,8 @@ mod tests {
                 peers: peers.clone(),
             };
             let (sender, mut pieces) = mpsc::channel(100);
-            let result = download(&transport, &url, &new.state.packs, WAITS, &sender).await;
+            let packs = &new.state.packs;
+            let result = download(&transport, &url, packs, WAITS, &sender, |_| {}).await;
             pieces.close();
             assert_eq!(result.is_ok(), name == "alice", "{result:?}");
             let problems = monitor.activity().problems;

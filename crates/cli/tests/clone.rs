@@ -151,7 +151,11 @@ fn a_clone_shows_progress_and_then_how_much_was_downloaded() {
 
     let bob = reader();
     let (copy, error) = clone(&bob, url, &["--progress"]);
-    assert!(error.contains("Receiving objects: 100%"), "{error}");
+    let last = "Downloading: 100% (3/3 chunks), 70";
+    assert!(error.contains(last), "{error}");
+    assert!(error.contains(" kB, done."), "{error}");
+    // Git would only repeat that.
+    assert!(!error.contains("Receiving"), "{error}");
     let summary = |error: &str| {
         let line = error.lines().find(|line| line.starts_with("Downloaded "));
         line.expect(error).to_owned()
@@ -164,15 +168,17 @@ fn a_clone_shows_progress_and_then_how_much_was_downloaded() {
     assert!(error.contains(shares), "{error}");
 
     let (_, error) = clone(&reader(), url, &[]);
-    assert!(!error.contains("Receiving"), "{error}");
+    assert!(!error.contains("Downloading"), "{error}");
     assert!(summary(&error).starts_with(expected), "{error}");
     let (_, error) = clone(&reader(), url, &["--quiet"]);
     assert_eq!(error, "");
 
     // Bob's node still has all of it.
     fs::remove_dir_all(copy).unwrap();
-    let (_, error) = clone(&bob, url, &[]);
+    let (_, error) = clone(&bob, url, &["--progress"]);
     assert!(summary(&error).starts_with("Downloaded nothing"), "{error}");
+    assert!(error.contains("Receiving objects: 100%"), "{error}");
+    assert!(!error.contains("Downloading"), "{error}");
     assert!(!error.contains(shares), "{error}");
 
     // The founder's node doesn't need to download anything.

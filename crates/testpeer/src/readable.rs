@@ -50,10 +50,10 @@ fn describe_request(request: &Request) -> (&'static str, String) {
     match request {
         Request::Records(repo) => ("request-for-records", format!("repo: {repo}\n")),
         Request::Manifest(pack) => ("request-for-manifest", format!("pack: {pack}\n")),
-        Request::Chunks(pack, first) => {
-            let first = u64::from(*first) + 1;
-            let text = format!("pack: {pack}\nfirst chunk: {first}\n");
-            ("request-for-chunks", text)
+        Request::Chunk(pack, index) => {
+            let number = u64::from(*index) + 1;
+            let text = format!("pack: {pack}\nchunk: {number}\n");
+            ("request-for-chunk", text)
         }
         Request::Peers(repo) => ("request-for-peers", format!("repo: {repo}\n")),
         Request::Announce(repo, peer) => {
@@ -275,9 +275,9 @@ mod tests {
         let answer = |answer| describe(&message(&answer), Kind::Answer);
         for (readable, name, line) in [
             (
-                request(Request::Chunks(pack, 0)),
-                "request-for-chunks",
-                format!("pack: {pack}\nfirst chunk: 1\n"),
+                request(Request::Chunk(pack, 0)),
+                "request-for-chunk",
+                format!("pack: {pack}\nchunk: 1\n"),
             ),
             (
                 request(Request::Manifest(pack)),

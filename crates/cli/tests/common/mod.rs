@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -286,6 +286,75 @@ fn has_ended(pid: &str) -> bool {
     };
     let threads = fs::read_dir(process.join("task")).map_or(0, Iterator::count);
     stat.contains(") Z ") && threads <= 1
+}
+
+/// A command whose progress a test follows.
+pub struct Watched {
+    command: Child,
+    stderr: ChildStderr,
+    /// What it has printed to stderr.
+    pub shown: String,
+}
+
+impl Watched {
+    pub fn start(command: &mut Command, input: &str) -> Self {
+        let mut command = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = command.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        let stderr = command.stderr.take().unwrap();
+        Self {
+            command,
+            stderr,
+            shown: String::new(),
+        }
+    }
+
+    /// Waits until two peers are sending chunks at once and at least 20% has arrived.
+    pub fn wait_until_partway(&mut self) {
+        while self.percent() < 20 || !self.shown.contains("from 2 peers at once") {
+            let mut part = [0; 1000];
+            let count = self.stderr.read(&mut part).unwrap();
+            assert!(count > 0, "it ended too early: {}", self.shown);
+            self.shown += &String::from_utf8_lossy(&part[..count]);
+        }
+        assert!(self.percent() < 90, "{}", self.shown);
+    }
+
+    fn percent(&self) -> usize {
+        // The last line can be there only in part.
+        let mut lines = self.shown.rsplit("Downloading: ");
+        let percent = lines.find_map(|line| line.split_once("% (")?.0.parse().ok());
+        percent.unwrap_or(0)
+    }
+
+    /// Returns whether it succeeded, then what it printed to stdout and stderr.
+    pub fn finish(mut self) -> (bool, String, String) {
+        self.stderr.read_to_string(&mut self.shown).unwrap();
+        let output = self.command.wait_with_output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        (output.status.success(), printed, self.shown)
+    }
+}
+
+/// Checks that a clone's summary has these peers, and that their chunks add up to all
+/// that there are. Returns how many came from each.
+pub fn shares<const N: usize>(shown: &str, peers: [&str; N]) -> [usize; N] {
+    assert!(shown.contains(&format!(" MB from {N} peers:\n")), "{shown}");
+    let shares = peers.map(|peer| {
+        let end = format!(" from {peer}");
+        let line = shown.lines().find_map(|line| line.strip_suffix(&end));
+        let chunks = line.expect(shown).trim_start().split(' ').next();
+        chunks.unwrap().parse().unwrap()
+    });
+    let (_, last) = shown.split_once("Downloading: 100% (").expect(shown);
+    let (total, _) = last.split_once('/').unwrap();
+    assert_eq!(shares.iter().sum::<usize>().to_string(), total, "{shown}");
+    shares
 }
 
 fn run(command: &mut Command) -> (bool, String, String) {

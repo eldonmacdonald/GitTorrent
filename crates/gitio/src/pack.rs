@@ -133,12 +133,11 @@ impl Repo {
         Ok(answer)
     }
 
-    /// Starts to add a pack to this repo. Git prints any problem to stderr, and
-    /// its progress too if `show_progress` is set.
-    pub fn import(&self, show_progress: bool) -> io::Result<Import> {
+    /// Starts to add a pack to this repo. Git prints what `show` says to stderr.
+    pub fn import(&self, show: Show) -> io::Result<Import> {
         let folder = self.ask(&["--path-format=absolute", "--git-path", "objects/pack"])?;
         let folder = PathBuf::from(OsStr::from_bytes(&folder));
-        Import::start(self.dir(), folder, show_progress)
+        Import::start(self.dir(), folder, show)
     }
 }
 
@@ -199,6 +198,16 @@ pub fn keep_pack(pack: &Path, replace: impl FnOnce() -> io::Result<bool>) -> io:
     replaced
 }
 
+/// What git prints while it adds a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    Problems,
+    /// Also how far it is after everything has arrived.
+    Resolving,
+    /// Also how much has arrived.
+    Everything,
+}
+
 /// A pack that is being added to a repo. Dropping it before the end cancels it.
 pub struct Import {
     git: Child,
@@ -209,11 +218,14 @@ pub struct Import {
 }
 
 impl Import {
-    fn start(dir: &Path, folder: PathBuf, show_progress: bool) -> io::Result<Self> {
+    fn start(dir: &Path, folder: PathBuf, show: Show) -> io::Result<Self> {
         let args = ["index-pack", "--stdin", "--strict", "--fix-thin"];
         let mut git: Command = command(dir, &args);
-        if show_progress {
-            git.arg("-v");
+        match show {
+            Show::Problems => {}
+            // Git uses this itself, but doesn't document it.
+            Show::Resolving => _ = git.arg("--show-resolving-progress"),
+            Show::Everything => _ = git.arg("-v"),
         }
         let mut git = git
             .stdin(Stdio::piped())
@@ -284,7 +296,7 @@ mod tests {
 
     /// Imports a pack in small parts.
     fn import(dir: &Path, pack: &[u8]) -> io::Result<PathBuf> {
-        let mut import = Repo::open(dir)?.import(false)?;
+        let mut import = Repo::open(dir)?.import(Show::Problems)?;
         for part in pack.chunks(100) {
             import.write(part)?;
         }
@@ -671,7 +683,10 @@ mod tests {
         let source = repo_with_history();
         let (_, pack) = pack(source.path(), false).unwrap();
         let copy = empty_repo();
-        let mut import = Repo::open(copy.path()).unwrap().import(false).unwrap();
+        let mut import = Repo::open(copy.path())
+            .unwrap()
+            .import(Show::Problems)
+            .unwrap();
         import.write(&pack).unwrap();
         drop(import);
         assert_eq!(objects(copy.path()), [""; 0]);

@@ -1,6 +1,6 @@
 //! How commands talk to the daemon: through a socket that only this user can
 //! open. Every connection carries one request and its answer. Before the answer
-//! to a download come its pieces.
+//! to a download come its pieces and how far it is.
 
 use std::error::Error;
 use std::fs::File;
@@ -20,11 +20,11 @@ use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::{Genesis, Records, RepoId, State};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::Activity;
-use gittorrent_net::swarm::{Piece, Summary};
+use gittorrent_net::swarm::{Piece, Progress, Summary};
 use gittorrent_net::transport::Network;
 use serde::{Deserialize, Serialize};
 
-use crate::sync::Syncs;
+use crate::sync::{Doubt, Syncs};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -34,6 +34,8 @@ pub enum Request {
     Host(RepoId),
     /// Wait until other nodes can reach a repo that is being served.
     WaitUntilReachable(RepoId),
+    /// Find out who else has the newest state of a repo.
+    FindCopies(RepoId),
     /// Stop serving a repo, and delete what is stored for it.
     Remove(RepoId),
     /// Get a repo's records from this node or from the given peers.
@@ -58,11 +60,12 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Answer {
     Address(OnionAddress),
+    Peers(Vec<OnionAddress>),
     Records(Records),
     /// Those that this node has, and why no peer could tell whether there are newer
     /// ones.
-    OnlyStored(Records, String),
-    Piece(Piece),
+    OnlyStored(Records, Doubt),
+    Downloading(Downloading),
     Downloaded(Summary),
     Done,
     Status(Status),
@@ -71,6 +74,15 @@ pub enum Answer {
     Locked,
     /// Whether another node has the state too.
     Spread(bool),
+}
+
+/// What the daemon sends during a download.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Downloading {
+    Piece(Piece),
+    /// This comes before the first piece from another node, and whenever there is
+    /// something new to show.
+    Progress(Progress),
 }
 
 /// What only the daemon knows.
@@ -127,16 +139,26 @@ pub fn wait_until_reachable(data_dir: &Path, repo: RepoId) -> Result<(), Box<dyn
     ask_to_do(data_dir, &Request::WaitUntilReachable(repo))
 }
 
+/// Lists others who have the newest state of a stored repo. If nobody is known to have
+/// it, this fails with the reason.
+pub fn find_copies(data_dir: &Path, repo: RepoId) -> Result<Vec<OnionAddress>, Box<dyn Error>> {
+    match ask(data_dir, &Request::FindCopies(repo))? {
+        Answer::Peers(peers) => Ok(peers),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Makes the daemon stop serving a repo, and deletes everything that this node has of it.
 pub fn remove(data_dir: &Path, repo: RepoId) -> Result<(), Box<dyn Error>> {
     ask_to_do(data_dir, &Request::Remove(repo))
 }
 
-/// Gets the current records of the repo at a URL. If only this node could be asked,
-/// it also returns the reason, since there can be newer ones.
-pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<String>), Box<dyn Error>> {
+/// Gets the current records of the repo at a URL. If only this node has them, it also
+/// returns the reason, since there can be newer ones.
+pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<Doubt>), Box<dyn Error>> {
     match ask(data_dir, &Request::Records(url.repo, url.peers))? {
         Answer::Records(records) => Ok((records, None)),
-        Answer::OnlyStored(records, reason) => Ok((records, Some(reason))),
+        Answer::OnlyStored(records, doubt) => Ok((records, Some(doubt))),
         answer => Err(unexpected(&answer)),
     }
 }
@@ -221,17 +243,17 @@ fn unexpected(answer: &Answer) -> Box<dyn Error> {
     format!("the daemon gave an answer that doesn't fit: {answer:?}").into()
 }
 
-/// Gets packs of the repo at a URL, and passes on each piece as it arrives.
+/// Gets packs of the repo at a URL, and passes on each piece and all progress at once.
 pub fn download(
     data_dir: &Path,
     url: RepoUrl,
     packs: Vec<PackId>,
-    mut pass_on: impl FnMut(Piece) -> Result<(), Box<dyn Error>>,
+    mut pass_on: impl FnMut(Downloading) -> Result<(), Box<dyn Error>>,
 ) -> Result<Summary, Box<dyn Error>> {
     let mut answers = send(data_dir, &Request::Download(url.repo, url.peers, packs))?;
     loop {
         match answers.next()? {
-            Answer::Piece(piece) => pass_on(piece)?,
+            Answer::Downloading(part) => pass_on(part)?,
             Answer::Downloaded(summary) => return Ok(summary),
             answer => return Err(unexpected(&answer)),
         }

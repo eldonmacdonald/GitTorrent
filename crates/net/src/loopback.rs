@@ -15,11 +15,29 @@ use tokio::sync::watch;
 use crate::transport::{Host, Network, Transport};
 
 /// Every open address is a socket in `network`, named after the address. While
-/// that folder is missing, the network is down.
+/// that folder is missing, the network is down. It also has a file for each address
+/// that was forgotten.
 pub struct Loopback {
     pub network: PathBuf,
     /// Any path that no other node uses, which gives this one its own addresses.
     pub node: PathBuf,
+}
+
+impl Loopback {
+    fn forgotten(&self, address: OnionAddress) -> PathBuf {
+        self.network.join(format!("{address}.forgotten"))
+    }
+
+    fn address(&self, repo: RepoId) -> OnionAddress {
+        let addresses = (0u32..).map(|count| {
+            let mut hasher = DefaultHasher::new();
+            (&self.node, repo, count).hash(&mut hasher);
+            let key = [hasher.finish().to_be_bytes(); 4].concat();
+            OnionAddress::from_public_key(key.try_into().unwrap())
+        });
+        let mut usable = addresses.filter(|&address| !self.forgotten(address).exists());
+        usable.next().unwrap()
+    }
 }
 
 impl Transport for Loopback {
@@ -30,11 +48,7 @@ impl Transport for Loopback {
     }
 
     fn host(&self, repo: RepoId) -> io::Result<Host<UnixStream>> {
-        let mut hasher = DefaultHasher::new();
-        (&self.node, repo).hash(&mut hasher);
-        let key = [hasher.finish().to_be_bytes(); 4].concat();
-        let address = OnionAddress::from_public_key(key.try_into().unwrap());
-
+        let address = self.address(repo);
         let socket = self.network.join(address.to_string());
         let _ = fs::remove_file(&socket);
         let listener = self
@@ -55,6 +69,14 @@ impl Transport for Loopback {
             reachable,
             connections: Box::pin(connections),
         })
+    }
+
+    async fn forget(&self, repo: RepoId) -> io::Result<()> {
+        let address = self.address(repo);
+        let _ = fs::remove_file(self.network.join(address.to_string()));
+        // Without the network, nothing remembers any address.
+        let _ = fs::write(self.forgotten(address), "");
+        Ok(())
     }
 
     fn problem(&self) -> Option<String> {
@@ -111,6 +133,14 @@ mod tests {
         assert!(bob.connect(address).await.is_err());
         let _host = alice.host(repo("aa")).unwrap();
         assert!(bob.connect(address).await.is_ok());
+
+        alice.forget(repo("aa")).await.unwrap();
+        assert!(bob.connect(address).await.is_err());
+        for _ in 0..2 {
+            let again = alice.host(repo("aa")).unwrap().address;
+            assert_ne!(again, address);
+            assert_eq!(node("alice").host(repo("aa")).unwrap().address, again);
+        }
 
         drop(network);
         assert!(bob.connect(address).await.is_err());

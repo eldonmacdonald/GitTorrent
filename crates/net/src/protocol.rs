@@ -16,12 +16,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Comes first in every message, before the length and the content.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 
 const MAX_REQUEST: u32 = 1024;
 const MAX_ANSWER: u32 = 16 * 1024 * 1024;
 
-const MAX_CHUNK_ANSWER: u32 = CHUNK_SIZE as u32 + 1024;
+/// A chunk of the largest size, after one byte that says what the answer is and three
+/// with the chunk's length. So nobody can make a node download a larger one.
+const MAX_CHUNK_ANSWER: u32 = CHUNK_SIZE as u32 + 4;
 
 /// The most addresses of other peers in one answer.
 pub const MAX_PEERS: usize = 50;
@@ -44,9 +46,8 @@ pub enum Request {
     /// Asks for the manifest of one of the repo's packs. Only those who have seen
     /// the repo's state know the ID.
     Manifest(PackId),
-    /// Asks for all of a pack's chunks from this one on, counted from 0. Each
-    /// comes in its own answer.
-    Chunks(PackId, u32),
+    /// Asks for one of a pack's chunks, counted from 0.
+    Chunk(PackId, u32),
     /// Asks for the addresses of others who share the repo.
     Peers(RepoId),
     /// Tells that the repo can also be found at this address, which is usually the
@@ -99,13 +100,53 @@ pub trait Source {
     fn announced(&self, _peer: OnionAddress) {}
 }
 
+/// What a message has in it, which decides how long it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    Request,
+    Records,
+    Manifest,
+    Chunk,
+    Peers,
+    /// The answer to an announcement or an offer.
+    Reply,
+}
+
+impl Content {
+    fn max_length(self) -> u32 {
+        match self {
+            Self::Request => MAX_REQUEST,
+            Self::Records | Self::Manifest => MAX_ANSWER,
+            Self::Chunk => MAX_CHUNK_ANSWER,
+            Self::Peers | Self::Reply => MAX_PEERS_ANSWER,
+        }
+    }
+}
+
+/// Names the content and its limit.
+impl fmt::Display for Content {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mebibytes = MAX_ANSWER / 1024 / 1024;
+        match self {
+            Self::Request => write!(f, "a request over the limit of {MAX_REQUEST} bytes"),
+            Self::Records => write!(f, "records over the limit of {mebibytes} MiB"),
+            Self::Manifest => write!(f, "a manifest over the limit of {mebibytes} MiB"),
+            Self::Chunk => write!(f, "a chunk over the limit of {} KiB", CHUNK_SIZE / 1024),
+            Self::Peers => write!(f, "a list of peers over the limit of {MAX_PEERS}"),
+            Self::Reply => write!(f, "a reply over the limit of {MAX_PEERS_ANSWER} bytes"),
+        }
+    }
+}
+
 /// Why a peer didn't give a usable answer.
 #[derive(Debug)]
 pub enum Error {
     /// The connection failed, so trying again could help.
     Connection(io::Error),
     OtherVersion,
-    TooLong,
+    /// Nothing of it is downloaded but its length, unless it is a short list with too many
+    /// addresses.
+    TooLong(Content),
     Malformed,
     UnknownRepo,
     UnknownPack,
@@ -123,7 +164,8 @@ impl fmt::Display for Error {
                 f,
                 "it uses another version of GitTorrent. Update to the newest one"
             ),
-            Self::TooLong => write!(f, "its answer is too long"),
+            // How long it was isn't said, or a peer could fill up the list of problems.
+            Self::TooLong(content) => write!(f, "it offered {content}, which was refused"),
             Self::Malformed => write!(f, "its answer makes no sense"),
             Self::UnknownRepo => write!(
                 f,
@@ -156,7 +198,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     send(stream, &Request::Records(repo)).await?;
-    match receive_answer(stream, MAX_ANSWER).await? {
+    match receive_answer(stream, Content::Records).await? {
         Answer::Records(records) => match records.verify(repo) {
             Ok(state) => Ok((records, state)),
             Err(error) => Err(Error::BadRecord(error)),
@@ -170,21 +212,37 @@ pub async fn request_manifest<S>(stream: &mut S, pack: PackId) -> Result<Manifes
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    send(stream, &Request::Manifest(pack)).await?;
-    match receive_answer(stream, MAX_ANSWER).await? {
+    ask_for_manifest(stream, pack).await?;
+    receive_manifest(stream, pack).await
+}
+
+/// Only asks for it. Then `receive_manifest` gets the answer, after those to everything
+/// that was asked before.
+pub async fn ask_for_manifest<S>(stream: &mut S, pack: PackId) -> Result<(), Error>
+where
+    S: AsyncWrite + Unpin,
+{
+    Ok(send(stream, &Request::Manifest(pack)).await?)
+}
+
+pub async fn receive_manifest<S>(stream: &mut S, pack: PackId) -> Result<Manifest, Error>
+where
+    S: AsyncRead + Unpin,
+{
+    match receive_answer(stream, Content::Manifest).await? {
         Answer::Manifest(bytes) => Manifest::decode(&bytes, pack).ok_or(Error::BadManifest),
         _ => Err(Error::Malformed),
     }
 }
 
-/// Asks a peer for all chunks of a pack from the one at `first` on. Then
-/// `receive_chunk` gets each of them, and nothing else can be asked before.
-pub async fn request_chunks<S>(stream: &mut S, pack: PackId, first: usize) -> Result<(), Error>
+/// Asks a peer for the chunk at `index`. Then `receive_chunk` gets the answer, after those
+/// to everything that was asked before.
+pub async fn ask_for_chunk<S>(stream: &mut S, pack: PackId, index: usize) -> Result<(), Error>
 where
     S: AsyncWrite + Unpin,
 {
-    let first = u32::try_from(first).map_err(io::Error::other)?;
-    Ok(send(stream, &Request::Chunks(pack, first)).await?)
+    let index = u32::try_from(index).map_err(io::Error::other)?;
+    Ok(send(stream, &Request::Chunk(pack, index)).await?)
 }
 
 /// Waits for the chunk at `index`, and checks that it is the right one.
@@ -196,7 +254,7 @@ pub async fn receive_chunk<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match receive_answer(stream, MAX_CHUNK_ANSWER).await? {
+    match receive_answer(stream, Content::Chunk).await? {
         Answer::Chunk(chunk) if manifest.matches(index, &chunk) => Ok(chunk),
         Answer::Chunk(_) => Err(Error::BadChunk),
         _ => Err(Error::Malformed),
@@ -210,8 +268,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     send(stream, &Request::Peers(repo)).await?;
-    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
-        Answer::Peers(peers) if peers.len() > MAX_PEERS => Err(Error::TooLong),
+    match receive_answer(stream, Content::Peers).await? {
+        Answer::Peers(peers) if peers.len() > MAX_PEERS => Err(Error::TooLong(Content::Peers)),
         Answer::Peers(peers) => {
             let peers = peers.iter().map(|peer| OnionAddress::parse(peer));
             peers.collect::<Option<_>>().ok_or(Error::BadPeer)
@@ -226,7 +284,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     send(stream, &Request::Announce(repo, peer.to_string())).await?;
-    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
+    match receive_answer(stream, Content::Reply).await? {
         Answer::Noted => Ok(()),
         _ => Err(Error::Malformed),
     }
@@ -239,7 +297,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     send(stream, &Request::Offer(repo, number)).await?;
-    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
+    match receive_answer(stream, Content::Reply).await? {
         Answer::Accepted => Ok(true),
         Answer::Declined => Ok(false),
         _ => Err(Error::Malformed),
@@ -260,11 +318,11 @@ where
     send_in_time(stream, &answer).await
 }
 
-async fn receive_answer<S>(stream: &mut S, max_length: u32) -> Result<Answer, Error>
+async fn receive_answer<S>(stream: &mut S, content: Content) -> Result<Answer, Error>
 where
     S: AsyncRead + Unpin,
 {
-    match receive(stream, max_length).await? {
+    match receive(stream, content).await? {
         Some(Answer::UnknownRepo) => Err(Error::UnknownRepo),
         Some(Answer::UnknownPack) => Err(Error::UnknownPack),
         Some(answer) => Ok(answer),
@@ -284,7 +342,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        let request = match in_time(receive(stream, MAX_REQUEST)).await {
+        let request = match in_time(receive(stream, Content::Request)).await {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(None),
             Err(Error::OtherVersion) => {
@@ -302,17 +360,10 @@ where
                 Some(manifest) => Answer::Manifest(manifest.encode()),
                 None => Answer::UnknownPack,
             },
-            Request::Chunks(pack, first) => {
-                let mut index = first as usize;
-                while let Some(chunk) = source.chunk(pack, index)? {
-                    send_in_time(stream, &Answer::Chunk(chunk)).await?;
-                    index += 1;
-                }
-                if index > first as usize {
-                    continue;
-                }
-                Answer::UnknownPack
-            }
+            Request::Chunk(pack, index) => match source.chunk(pack, index as usize)? {
+                Some(chunk) => Answer::Chunk(chunk),
+                None => Answer::UnknownPack,
+            },
             Request::Peers(wanted) | Request::Announce(wanted, _) | Request::Offer(wanted, _)
                 if wanted != repo =>
             {
@@ -361,7 +412,7 @@ where
 }
 
 /// Returns `None` if the other side closed the connection instead.
-async fn receive<S, T>(stream: &mut S, max_length: u32) -> Result<Option<T>, Error>
+async fn receive<S, T>(stream: &mut S, expected: Content) -> Result<Option<T>, Error>
 where
     S: AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -374,8 +425,8 @@ where
         return Err(Error::OtherVersion);
     }
     let length = stream.read_u32().await?;
-    if length > max_length {
-        return Err(Error::TooLong);
+    if length > expected.max_length() {
+        return Err(Error::TooLong(expected));
     }
     // This takes up memory only for what really arrives.
     let mut content = Vec::new();
@@ -535,13 +586,16 @@ mod tests {
             assert_eq!(received, *sent);
             let pack = downloaded.packs[0];
             let manifest = request_manifest(stream, pack).await?;
-            for first in [0, 1] {
-                request_chunks(stream, pack, first).await?;
-                for index in first..manifest.len() {
-                    let chunk = receive_chunk(stream, &manifest, index).await?;
-                    assert!(PACK.chunks(CHUNK_SIZE).nth(index) == Some(&chunk[..]));
-                }
+            // The answers come in the order in which they were asked for.
+            for index in [1, 0] {
+                ask_for_chunk(stream, pack, index).await?;
             }
+            ask_for_manifest(stream, pack).await?;
+            for index in [1, 0] {
+                let chunk = receive_chunk(stream, &manifest, index).await?;
+                assert!(PACK.chunks(CHUNK_SIZE).nth(index) == Some(&chunk[..]));
+            }
+            assert_eq!(receive_manifest(stream, pack).await?, manifest);
             request_records(stream, state.repo).await
         };
         let (served, downloaded) = tokio::join!(serving, asking);
@@ -554,9 +608,9 @@ mod tests {
         let other = Manifest::of(&b"other"[..]).unwrap().id();
         for request in [
             Request::Manifest(other),
-            Request::Chunks(other, 0),
-            Request::Chunks(manifest().id(), 2),
-            Request::Chunks(manifest().id(), u32::MAX),
+            Request::Chunk(other, 0),
+            Request::Chunk(manifest().id(), 2),
+            Request::Chunk(manifest().id(), u32::MAX),
         ] {
             let (served, answer) = answer_to(&message(&request)).await;
             assert!(served.is_ok(), "{request:?}: {served:?}");
@@ -582,10 +636,6 @@ mod tests {
             let error = chunk_from(&message(&Answer::Chunk(chunk))).await;
             assert!(matches!(error, Error::BadChunk), "{error:?}");
         }
-        // Refused before it is downloaded.
-        let too_long = [&[VERSION][..], &(MAX_CHUNK_ANSWER + 1).to_be_bytes()].concat();
-        let error = chunk_from(&too_long).await;
-        assert!(matches!(error, Error::TooLong), "{error:?}");
         let error = chunk_from(&message(&Answer::UnknownPack)).await;
         assert!(matches!(error, Error::UnknownPack), "{error:?}");
 
@@ -595,6 +645,46 @@ mod tests {
         server.write_all(&answer).await.unwrap();
         let error = request_manifest(&mut client, manifest().id()).await;
         assert!(matches!(error, Err(Error::BadManifest)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn what_is_too_large_is_refused_before_it_is_downloaded() {
+        let chunk = message(&Answer::Chunk(vec![7; CHUNK_SIZE + 1]));
+        let length = MAX_ANSWER + 1;
+        let manifest = [&[VERSION][..], &length.to_be_bytes(), &[7; 1000]].concat();
+        for (offer, reason) in [
+            (
+                chunk,
+                "it offered a chunk over the limit of 256 KiB, which was refused",
+            ),
+            (
+                manifest,
+                "it offered a manifest over the limit of 16 MiB, which was refused",
+            ),
+        ] {
+            let (mut client, mut server) = duplex(1 << 20);
+            server.write_all(&offer).await.unwrap();
+            drop(server);
+            let error = if reason.contains("chunk") {
+                receive_chunk(&mut client, &self::manifest(), 0).await.err()
+            } else {
+                let received = receive_manifest(&mut client, self::manifest().id()).await;
+                received.err()
+            };
+            assert_eq!(error.unwrap().to_string(), reason);
+            // Only the version and the length were taken from the connection.
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest == offer[5..], "{reason}");
+        }
+
+        // The largest that is allowed still arrives.
+        let largest = vec![7; CHUNK_SIZE];
+        let (mut client, mut server) = duplex(1 << 20);
+        let answer = message(&Answer::Chunk(largest.clone()));
+        server.write_all(&answer).await.unwrap();
+        let received = receive_chunk(&mut client, &self::manifest(), 0).await;
+        assert!(received.unwrap() == largest);
     }
 
     #[tokio::test]
@@ -630,7 +720,10 @@ mod tests {
 
         let too_long = [&[VERSION][..], &(MAX_ANSWER + 1).to_be_bytes()].concat();
         let error = state_from(&too_long, state.repo).await;
-        assert!(matches!(error, Error::TooLong), "{error:?}");
+        assert!(
+            matches!(error, Error::TooLong(Content::Records)),
+            "{error:?}"
+        );
 
         let error = state_from(&message(&0xffu8), state.repo).await;
         assert!(matches!(error, Error::Malformed), "{error:?}");
@@ -740,7 +833,10 @@ mod tests {
         let answer = message(&Answer::Peers(peers));
         server.write_all(&answer).await.unwrap();
         let answer = request_peers(&mut client, repo("aa")).await;
-        assert!(matches!(answer, Err(Error::TooLong)), "{answer:?}");
+        assert!(
+            matches!(answer, Err(Error::TooLong(Content::Peers))),
+            "{answer:?}"
+        );
     }
 
     #[tokio::test]
@@ -824,6 +920,7 @@ mod tests {
 
         let chunk = Answer::Chunk(vec![0; CHUNK_SIZE]);
         let content = postcard::to_allocvec(&chunk).unwrap();
-        assert!(content.len() <= MAX_CHUNK_ANSWER as usize);
+        // Not even one more byte fits.
+        assert_eq!(content.len(), MAX_CHUNK_ANSWER as usize);
     }
 }

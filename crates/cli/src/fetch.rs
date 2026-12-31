@@ -37,6 +37,19 @@ pub fn is_new(repo: &Repo, state: &State) -> io::Result<bool> {
     }
 }
 
+/// Fails if a git repo already got a newer state than this one. The node can have
+/// forgotten that, such as when its data was deleted, and git would go back to the old
+/// one without saying so.
+pub fn refuse_older(repo: &Repo, state: &State) -> io::Result<()> {
+    match load(repo, state.repo)? {
+        Some(last) if last.number > state.number => Err(io::Error::other(format!(
+            "this repo already has the official state number {}, but only the older number {} can be found now. Try again later, when others are online",
+            last.number, state.number
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Lists the packs that whoever has everything in the state `last` needs for the
 /// `official` one. Without `last`, those are all packs.
 pub fn new_packs(official: &State, last: Option<&State>) -> Vec<PackId> {
@@ -250,7 +263,26 @@ mod tests {
         // Here, only a branch was deleted, which needs no new commits.
         let (without, _) = founder.state(3, &main, &["a", "b", "c"]);
         assert!(is_new(&repo, &without).unwrap());
+        // It never goes back.
+        for state in [&first, &next, &without] {
+            refuse_older(&repo, state).unwrap();
+        }
+        remember(
+            &repo,
+            &without,
+            &founder.state(3, &main, &["a", "b", "c"]).1,
+        )
+        .unwrap();
+        refuse_older(&repo, &without).unwrap();
+        for (state, number) in [(&first, 1), (&next, 2)] {
+            let error = refuse_older(&repo, state).unwrap_err().to_string();
+            let expected = format!(
+                "already has the official state number 3, but only the older number {number} can"
+            );
+            assert!(error.contains(&expected), "{error}");
+        }
         // Another repo has nothing to do with that.
+        refuse_older(&repo, &Founder::new().state(1, &main, &["a"]).0).unwrap();
         let (other, _) = Founder::new().state(2, &"1".repeat(40), &["a", "b", "c"]);
         assert_eq!(packs_to_get(&repo, &other).unwrap(), all);
     }

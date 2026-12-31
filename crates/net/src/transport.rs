@@ -20,6 +20,12 @@ pub trait Transport: Send + Sync + 'static {
     /// it to this node's other addresses, and the same each time.
     fn host(&self, repo: RepoId) -> io::Result<Host<Self::Stream>>;
 
+    /// Deletes everything that was kept for the address of `repo`, whose `Host` must
+    /// have been dropped. If the repo is hosted again, it gets a new address.
+    fn forget(&self, _repo: RepoId) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Says why no node can be reached, if the network itself is the problem.
     fn problem(&self) -> Option<String>;
 

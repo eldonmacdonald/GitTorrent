@@ -1,7 +1,8 @@
 //! Connects nodes through the Tor network, using Arti.
 
-use std::io;
-use std::path::Path;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -10,10 +11,11 @@ use arti_client::config::TorClientConfigBuilder;
 use arti_client::status::BlockageKind;
 use arti_client::{BootstrapBehavior, DataStream, StreamPrefs, TorClient, TorClientConfig};
 use futures::StreamExt;
+use gittorrent_core::files::describe;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::RepoId;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tor_cell::relaycell::msg::Connected;
 use tor_config::ExplicitOrAuto;
 use tor_guardmgr::VanguardMode;
@@ -33,8 +35,14 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BOOTSTRAP_PAUSE: Duration = Duration::from_secs(10);
 
+/// How long an address can take to close. It usually takes a few seconds.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+const CLOSE_PAUSE: Duration = Duration::from_millis(20);
+
 pub struct Tor {
     client: Arc<TorClient<PreferredRuntime>>,
+    /// Where Arti keeps what has to outlast this program.
+    state: PathBuf,
     /// Whether anything has needed a connection to the Tor network.
     is_used: AtomicBool,
 }
@@ -53,6 +61,7 @@ impl Tor {
             .map_err(io::Error::other)?;
         Ok(Self {
             client,
+            state: state_dir(dir),
             is_used: AtomicBool::new(false),
         })
     }
@@ -73,8 +82,40 @@ impl Tor {
     }
 }
 
+fn state_dir(dir: &Path) -> PathBuf {
+    dir.join("state")
+}
+
+/// Takes the lock that Arti holds while an onion service runs, once nothing of the
+/// service is left. Until then, it could still write to its files.
+async fn wait_until_closed(lock: &Path) -> io::Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)?;
+    let wait = async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => sleep(CLOSE_PAUSE).await,
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    };
+    timeout(CLOSE_TIMEOUT, wait).await??;
+    Ok(file)
+}
+
+fn delete_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(describe(e, "can't delete", path)),
+        _ => Ok(()),
+    }
+}
+
 fn config(dir: &Path) -> io::Result<TorClientConfig> {
-    let mut config = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"));
+    let mut config = TorClientConfigBuilder::from_directories(state_dir(dir), dir.join("cache"));
     // The Tor Project recommends these for services that stay up for long.
     let full = ExplicitOrAuto::Explicit(VanguardMode::Full);
     config.vanguards().mode(full);
@@ -115,7 +156,7 @@ impl Transport for Tor {
         let client = self.client.clone();
         tokio::spawn(async move {
             while client.bootstrap().await.is_err() {
-                tokio::time::sleep(BOOTSTRAP_PAUSE).await;
+                sleep(BOOTSTRAP_PAUSE).await;
             }
         });
 
@@ -141,6 +182,22 @@ impl Transport for Tor {
             reachable,
             connections: Box::pin(connections),
         })
+    }
+
+    /// Arti can't do this yet, and names its files after the repo. So whoever gets them
+    /// could tell that this node had it.
+    async fn forget(&self, repo: RepoId) -> io::Result<()> {
+        let services = self.state.join("hss");
+        if !services.try_exists()? {
+            return Ok(());
+        }
+        let lock = services.join(format!("{repo}.lock"));
+        let describe = |e| describe(e, "can't close the address that belongs to", &lock);
+        let _closed = wait_until_closed(&lock).await.map_err(describe)?;
+        delete_dir(&self.state.join("keystore/hss").join(repo.to_string()))?;
+        delete_dir(&services.join(repo.to_string()))?;
+        // Arti makes sure that a lock it takes is still the one with this name.
+        fs::remove_file(&lock).map_err(describe)
     }
 
     fn problem(&self) -> Option<String> {
@@ -220,6 +277,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tor = Tor::new(dir.path()).await.unwrap();
         assert_eq!(tor.network().await, Network::Unused);
+    }
+
+    /// Every file and folder in `dir` that is named after something with `name` in it.
+    fn named(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(named(&path, name));
+            }
+            if path.file_name().unwrap().to_str().unwrap().contains(name) {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // Like the daemon, this has several threads. It passes without the internet too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_address_leaves_nothing_behind_and_never_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let tor = Tor::new(dir.path()).await.unwrap();
+        let [repo, other] = ["aa", "bb"].map(|id| RepoId::parse(&id.repeat(32)).unwrap());
+        // There is nothing to forget yet.
+        tor.forget(repo).await.unwrap();
+
+        let host = tor.host(repo).unwrap();
+        let kept = tor.host(other).unwrap();
+        let address = host.address;
+        assert!(!named(dir.path(), &repo.to_string()).is_empty());
+        let others = named(dir.path(), &other.to_string());
+        drop(host);
+        tor.forget(repo).await.unwrap();
+        assert_eq!(named(dir.path(), &repo.to_string()), Vec::<PathBuf>::new());
+        assert_eq!(named(dir.path(), &other.to_string()), others);
+
+        // The same program can host it again.
+        let again = tor.host(repo).unwrap();
+        assert_ne!(again.address, address);
+        let other_address = kept.address;
+        drop(kept);
+        // It takes a moment until this one is closed.
+        let reopened = loop {
+            match tor.host(other) {
+                Ok(host) => break host.address,
+                Err(_) => sleep(CLOSE_PAUSE).await,
+            }
+        };
+        assert_eq!(reopened, other_address);
     }
 
     #[test]

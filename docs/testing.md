@@ -772,12 +772,12 @@ Then clone, with the URL that alice's terminal shows, in quotes:
 git clone '<url>' copy; echo $?
 ```
 
-Expected, usually within two minutes, with another speed. The third line counts up while it downloads:
+Expected, usually within two minutes. The third line counts up while it downloads:
 
 ```
 Cloning into 'copy'...
 Connecting through Tor. This can take a minute...
-Receiving objects: 100% (7/7), 2.86 MiB | 95.00 KiB/s, done.
+Downloading: 100% (12/12 chunks), 3.0 MB, done.
 Downloaded 3.0 MB from 1 peer.
 New commits here are by anonymous <anonymous@gittorrent.invalid>, without a time or signature. To use a name of your own, run: gittorrent identity create
 This computer now shares the repo too, whenever it is on and connected. To see its URL, run: gittorrent status
@@ -913,7 +913,7 @@ testpeer started, with the IP address 10.77.0.14
 Saving everything that it receives in /tmp/gittorrent-dev-net/testpeer/messages/1
 Joining the repo through Tor. This can take a minute...
 Received 0001-records:
-    protocol version: 4
+    protocol version: 5
     size: 408 bytes
     genesis record:
         founder: iag7poujtgkam46e62xrbqgq65pz6pssn57uxdkqlejp6g62hhia
@@ -930,16 +930,16 @@ Received 0001-records:
         refs/heads/main: 5eb8c74890ab316fd712334b608029b2a7f1337a
         pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
 Received 0002-peers:
-    protocol version: 4
+    protocol version: 5
     size: 7 bytes
     It names no other peers.
 Received 0003-manifest:
-    protocol version: 4
+    protocol version: 5
     size: 40 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
     hash of chunk 1: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
 Received 0004-chunk:
-    protocol version: 4
+    protocol version: 5
     size: 220 bytes
     chunk size: 212 bytes
     chunk hash: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
@@ -954,22 +954,22 @@ Run that clone command in bob's terminal. Expected: it succeeds, and `git -C cop
 
 ```
 Received 0005-request-for-records:
-    protocol version: 4
+    protocol version: 5
     size: 38 bytes
     repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
 Received 0006-request-for-peers:
-    protocol version: 4
+    protocol version: 5
     size: 38 bytes
     repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
 Received 0007-request-for-manifest:
-    protocol version: 4
+    protocol version: 5
     size: 38 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
-Received 0008-request-for-chunks:
-    protocol version: 4
+Received 0008-request-for-chunk:
+    protocol version: 5
     size: 39 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
-    first chunk: 1
+    chunk: 1
 ```
 
 When Tor is slow, nodes ask again, so a message can also be there twice. If the test peer keeps running for a few minutes, it also gets an `announcement`, with which bob's node says at which address it shares the repo.
@@ -1004,13 +1004,13 @@ LC_ALL=C grep -laP '\x0a\x4d\x00[\x0b\x0c]' */*.bin
 head -qn 1 */*.txt | sort -u
 ```
 
-Expected: only `protocol version: 4`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
+Expected: only `protocol version: 5`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
 
 Git compresses what is in commits and files, so those commands can't see it. Unpack all of it, then search that too:
 
 ```
 git init -q /tmp/objects
-for chunk in */*-chunk.bin; do
+for chunk in */[0-9]*[0-9]-chunk.bin; do
     size=$(awk '/^chunk size/ { print $3 }' "${chunk%.bin}.txt")
     tail -c "$size" "$chunk" | git -C /tmp/objects unpack-objects -q
 done
@@ -1054,6 +1054,10 @@ changed-manifest    US-44  a manifest with another hash for the last chunk
 changed-chunk       US-44  a last chunk with one changed byte
 forged-state        US-04  a newer state signed by someone else
 ip-address-peer     US-09  a list of other peers with an IP address in it
+corrupted-chunks    US-11  only chunks with one changed byte
+oversized-manifest  US-11  a manifest over the size limit
+oversized-chunk     US-11  a chunk over the size limit
+old-state           US-12  the state from when it started, even if it is old
 ```
 
 ### Clones from a misbehaving peer fail
@@ -1067,7 +1071,7 @@ git commit --allow-empty -m first
 gittorrent init
 ```
 
-Do this once for each name in the table. The last kind of misbehaviour is tested in US-09. Run the test peer with the URL of that repo:
+Do this once for each name in the table. The other kinds of misbehaviour are tested in US-09, US-11 and US-12. Run the test peer with the URL of that repo:
 
 ```
 scripts/dev-net.sh testpeer --misbehave <name> '<url>'
@@ -1192,7 +1196,7 @@ As bob, clone it:
 git clone '<url>' copy
 ```
 
-While it shows `Receiving objects`, run this as alice:
+While it shows `Downloading`, run this as alice:
 
 ```
 gittorrent status --verbose
@@ -2691,6 +2695,405 @@ scripts/dev-net.sh stop
 rm -r /tmp/gittorrent-dev-net
 ```
 
+## US-10: Download from many peers
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. The tests from US-43 also cover these steps. The same is tested without Tor in a few seconds: `cargo test -p gittorrent --all-features --test parallel`.
+
+### Share a repo of 20 MB from two nodes
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+head -c 20000000 /dev/urandom > noise
+git add .
+git commit -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes. This can take several minutes:
+
+```
+git clone '<url>' copy
+gittorrent status
+```
+
+The steps below use a URL with both addresses. To make it, add `&peer=` and the address in the URL that bob's `status` shows to the end of alice's URL:
+
+```
+gittorrent://<repo>?peer=<address of alice>&peer=<address of bob>
+```
+
+As carol, check that others can reach each of them. If one of these fails, wait a minute and try again:
+
+```
+git ls-remote 'gittorrent://<repo>?peer=<address of alice>'
+git ls-remote 'gittorrent://<repo>?peer=<address of bob>'
+```
+
+### Both nodes stop partway
+
+As carol, with the URL that has both addresses:
+
+```
+git clone '<url with both>' copy; echo $?; ls
+```
+
+Once the line that starts with `Downloading:` is at about 20%, run this in a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+scripts/dev-net.sh stop bob
+```
+
+Expected: before that, the line ends with `from 2 peers at once`, such as `Downloading: 23% (18/77 chunks), 4.7 MB, from 2 peers at once`. It can also say `from 1 peer` for a moment. Within 3 minutes of the second `stop`, the clone ends like this, and `ls` lists no `copy`:
+
+```
+error: couldn't reach anyone who shares this repo. They may be offline, or this computer may have lost its connection. Try again later
+128
+```
+
+### One node stops partway
+
+In the normal terminal:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+As carol, repeat the two `git ls-remote` commands until both work. Then clone again:
+
+```
+git clone '<url with both>' copy; echo $?
+```
+
+At about 20%, once it says `from 2 peers at once`, run this in the normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+```
+
+Expected: the clone goes on. If its connection to bob's node doesn't notice at once that it is gone, the last chunks can take up to 20 seconds longer. At the end, it says how many chunks came from each, and prints `0`. The numbers differ, but add up to the number of chunks in the line above:
+
+```
+Downloading: 100% (77/77 chunks), 20.0 MB, done.
+Downloaded 20.0 MB from 2 peers:
+  66 chunks (17.1 MB) from <address of alice>
+  11 chunks (2.9 MB) from <address of bob>
+```
+
+Compare the clone with the original:
+
+```
+git -C copy fsck --full --strict; echo $?
+sha256sum copy/noise
+```
+
+Expected: `0` without any problem above it. As alice, `sha256sum ~/repo/noise` prints the same hash.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-11: Survive bad peers
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. The tests from US-43 also cover these steps. The same is tested without Tor in a few seconds: `cargo test -p gittorrent --all-features --test test_peer`.
+
+### Share a repo of 20 MB
+
+It has to be this large, or alice's node could send everything before the test peer is asked for anything. As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+head -c 20000000 /dev/urandom > noise
+git add .
+git commit -m first
+gittorrent init
+git log --format=%H
+```
+
+The last command prints the official hash.
+
+### An oversized manifest is refused
+
+In a normal terminal, with the URL that `init` printed in quotes. The test peer first downloads the repo, which can take several minutes:
+
+```
+scripts/dev-net.sh testpeer --misbehave oversized-manifest '<url>'
+```
+
+Once it prints `Ready, and misbehaving as requested.`, run this as carol, with the URL that the test peer printed:
+
+```
+git clone '<url of the test peer>' copy; echo $?; ls
+gittorrent status
+```
+
+Expected: the clone ends like this, and `ls` lists no `copy`:
+
+```
+error: couldn't get this repo from a peer: it offered a manifest over the limit of 16 MiB, which was refused
+128
+```
+
+`status` shows the same under `Recent problems`, after the time and the repo ID:
+
+```
+dropped the peer <address of the test peer>: it offered a manifest over the limit of 16 MiB, which was refused
+```
+
+The test peer shows that none of it was downloaded. It sends only the length at first, and would send the rest if carol's node didn't close the connection within 30 seconds. Then it would print `NOT refused` instead:
+
+```
+Sending the length of an oversized manifest: 32 MiB
+Refused: the other node closed the connection after it got the length. It downloaded 0 of the 33554432 bytes.
+```
+
+Stop the test peer with Ctrl+C.
+
+### An oversized chunk is refused, and an honest peer replaces it
+
+In the normal terminal, with alice's URL again:
+
+```
+scripts/dev-net.sh testpeer --misbehave oversized-chunk '<url>'
+```
+
+Once it is ready, as carol. The URL is alice's, followed by `&peer=` and the address in the test peer's URL:
+
+```
+git clone 'gittorrent://<repo>?peer=<address of alice>&peer=<address of the test peer>' copy
+git -C copy log --format=%H
+git -C copy fsck --full --strict; echo $?
+gittorrent status
+```
+
+Expected: the clone succeeds, and says `Downloaded 20.0 MB from 1 peer.`, because nothing from the test peer was used. `git log` prints the official hash. `git fsck` finds no problem, and `0` follows. `status` lists this below the earlier problem or above it:
+
+```
+dropped the peer <address of the test peer>: it offered a chunk over the limit of 256 KiB, which was refused
+```
+
+The test peer prints the lines below. They can be there more than once, because a node asks for several chunks at a time:
+
+```
+Sending the length of an oversized chunk: 512 KiB
+Refused: the other node closed the connection after it got the length. It downloaded 0 of the 524288 bytes.
+```
+
+If it prints neither, alice's node was so fast that nobody asked the test peer. Then empty carol's node, open a new terminal as carol, and clone again:
+
+```
+scripts/dev-net.sh stop carol
+rm -r /tmp/gittorrent-dev-net/carol
+scripts/dev-net.sh start carol
+```
+
+Stop the test peer with Ctrl+C.
+
+### Corrupted chunks are replaced
+
+In the normal terminal:
+
+```
+scripts/dev-net.sh testpeer --misbehave corrupted-chunks '<url>'
+```
+
+Once it is ready, run the same four commands as bob, with the new address of the test peer.
+
+Expected: everything is as in the section above, with two differences. Carol's node shares the repo by now, so the clone can say `from 2 peers`, and then lists the addresses of alice and carol, but not that of the test peer. `status` gives this reason:
+
+```
+dropped the peer <address of the test peer>: a chunk doesn't match its manifest
+```
+
+The test peer prints `Sending a corrupted chunk: its first byte is changed`, usually several times.
+
+Stop the test peer with Ctrl+C. Then check that only Tor was used:
+
+```
+for node in alice bob carol testpeer; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-12: Detect stale or rolled-back state
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+Open terminals as alice and bob with `scripts/dev-net.sh shell alice` and so on. Leave them open. The same is tested without Tor in a few seconds: `cargo test -p gittorrent --all-features --test test_peer`.
+
+### A peer that keeps an old state
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes, run `git clone '<url>' copy`. Then, in a normal terminal, with the same URL:
+
+```
+scripts/dev-net.sh testpeer --misbehave old-state '<url>'
+```
+
+Once it prints `Ready, and misbehaving as requested.`, tell bob's repo about it. The URL is alice's, followed by `&peer=` and the address in the test peer's URL. As bob:
+
+```
+git -C copy remote set-url origin 'gittorrent://<repo>?peer=<address of alice>&peer=<address of the test peer>'
+```
+
+Alice would give her next push to bob's node right away. So that he has to ask for it, take his node offline first. In another normal terminal, run `scripts/dev-net.sh stop bob`, which also closes his terminal. As alice:
+
+```
+echo two > file
+git commit -am second
+git push origin main
+git rev-parse main
+```
+
+The test peer still has state number 1 now, and alice has number 2.
+
+### The newest state wins
+
+In the normal terminal, run `scripts/dev-net.sh start bob`. Open a new terminal as bob:
+
+```
+cd copy
+git fetch
+git rev-parse origin/main
+gittorrent status
+```
+
+Expected: `git rev-parse` prints the same hash as for alice, and `status` shows:
+
+```
+  Official state:  number 2, signed by <fingerprint of alice>
+```
+
+The test peer prints a line for each time that bob's node asked it:
+
+```
+Sending the state from when this peer started: number 1
+```
+
+If `git fetch` ends with `couldn't reach anyone who shares this repo` or shows a warning about `number 1`, alice's node wasn't reachable yet. Then run it again.
+
+### An old state is refused
+
+Now only the test peer is left to ask. In the normal terminal, run `scripts/dev-net.sh stop alice`. As bob:
+
+```
+git for-each-ref > ~/before; git status >> ~/before
+git fetch; echo $?
+git for-each-ref > ~/after; git status >> ~/after
+cmp ~/before ~/after && echo unchanged
+gittorrent status
+```
+
+Expected, within 3 minutes, and `status` still shows number 2:
+
+```
+Connecting through Tor. This can take a minute...
+warning: everyone who answered has only the older official state number 1, so this computer keeps number 2. If there is a newer one, they don't have it yet or are hiding it
+Downloaded nothing, because this repo already has everything.
+0
+unchanged
+```
+
+This isn't an error, because honest peers can also be behind until their next sync.
+
+### It is still refused after a restart
+
+In the normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh start bob
+```
+
+Open a new terminal as bob, run `cd copy`, and repeat the commands from the last section. Expected: the same.
+
+### Even without the node's data
+
+The git repo remembers its last state too. As bob, delete what his node stored, then try again:
+
+```
+kill $(cat ~/.local/share/gittorrent/daemon/pid); sleep 1
+rm -r ~/.local/share/gittorrent/repos
+git fetch; echo $?
+git for-each-ref > ~/after; git status >> ~/after
+cmp ~/before ~/after && echo unchanged
+```
+
+Expected:
+
+```
+Connecting through Tor. This can take a minute...
+error: this repo already has the official state number 2, but only the older number 1 can be found now. Try again later, when others are online
+128
+unchanged
+```
+
+Stop the test peer with Ctrl+C. Then check that only Tor was used:
+
+```
+for node in alice bob testpeer; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
 ## US-28: Keep repos unlinkable
 
 These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
@@ -2833,6 +3236,198 @@ scripts/dev-net.sh start
 ```
 
 As bob, in a new terminal, run `gittorrent status` now, and again every 20 minutes for about two hours. Expected: each repo's first sync is at a random time within 20 minutes of the start. After that, the next sync is 20 to 40 minutes after the last one. That time is different after each sync, and for each repo.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-39: Stop seeding a repo
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. All of this is also tested automatically without Tor: `cargo test -p gittorrent --all-features --test unseed`.
+
+### Two repos with a reader
+
+As alice, share a repo of 20 MB and a small one:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+head -c 20000000 /dev/urandom > file
+git add file
+git commit -m first
+gittorrent init
+git init ~/other
+cd ~/other
+git commit --allow-empty -m other
+gittorrent init
+```
+
+As bob, with the two URLs that `init` printed in quotes:
+
+```
+git clone '<url of repo>' copy
+git clone '<url of other>' other
+echo draft > copy/draft
+gittorrent status
+```
+
+Note the repo ID and the URL that bob's `status` shows for each repo. The ID is the part of a URL between `gittorrent://` and `?`.
+
+### Unseed one of them
+
+As bob, with the ID of the large repo:
+
+```
+du -sh ~/.local/share/gittorrent
+gittorrent unseed <repo-id>
+du -sh ~/.local/share/gittorrent
+gittorrent status
+```
+
+Expected: after a minute at most, `unseed` prints this without asking anything, because alice has the repo too:
+
+```
+Asking others whether they have this repo too. This can take a few minutes...
+Stopped seeding the repo, and deleted what this node stored of it. Your own git repos weren't changed.
+Copies that others have remain, because GitTorrent can't delete those.
+This node seeds the repo again only if you clone, fetch or push it again.
+The address where this node served it is gone for good. This URL has the addresses of others instead: <url of repo>
+If your own git repo still uses the old address, run this there before you fetch or push: git remote set-url origin '<url of repo>'
+```
+
+The second size is about 20 MB smaller than the first. Tor's own files are in the same folder, and can change by a few MB at any time. `status` lists only the other repo, with the same URL as before. The disk itself has more free space only once `copy` is deleted too, because git and the node shared one file (US-07).
+
+No file has the repo's ID in its name or contents, not even the key of its address:
+
+```
+find ~/.local/share/gittorrent -name '*<repo-id>*'
+grep -rlF -D skip '<repo-id>' ~/.local/share/gittorrent
+```
+
+Expected: nothing.
+
+### The working repo is unchanged
+
+As bob:
+
+```
+cd ~/copy
+git status --short
+git fsck --strict
+git log --format=%s
+```
+
+Expected: `?? draft`, no problems, and `first`.
+
+### Nobody can clone it from there
+
+As carol, with the URLs that bob's `status` showed:
+
+```
+git clone '<bob's url of repo>' failed; echo $?
+git clone '<bob's url of other>' other; echo $?
+```
+
+Expected: the first one ends within 3 minutes with `error: couldn't reach anyone who shares this repo.` and `128`. The second one works and prints `0`.
+
+Restart bob's node in a normal terminal. This also closes his terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh start bob
+```
+
+Open a new terminal as bob, and run `gittorrent status`. As carol, try to clone the repo from the same URL again. Expected: `status` still lists only the other repo, and the clone fails again.
+
+### Fetching it again resumes seeding
+
+As bob:
+
+```
+cd ~/copy
+git ls-remote origin
+gittorrent status
+git fetch
+gittorrent status
+```
+
+Expected: the first `status` doesn't list the repo, because only looking at it changes nothing. `git fetch` prints `Downloaded nothing, because this repo already has everything.` It gets the repo for bob's node again, then prints `This computer now shares the repo too, whenever it is on and connected.` The second `status` lists the repo, at another address than before. As carol, clone it from that new URL. Expected: it works.
+
+### The last copy needs a yes
+
+Bob's node must not have the newest state. In a normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh stop carol
+```
+
+As alice, with the ID of the large repo, and type `no` when it asks:
+
+```
+cd ~/repo
+gittorrent unseed <repo-id>; echo $?
+gittorrent status
+```
+
+Expected, within 3 minutes:
+
+```
+Asking others whether they have this repo too. This can take a few minutes...
+Warning: nobody else is known to have the newest state of this repo: couldn't reach anyone who shares this repo. They may be offline, or this computer may have lost its connection. Try again later.
+If nobody has it, deleting it here means that the repo is lost, and nobody can clone it any more.
+To delete it anyway, type yes: no
+error: the answer wasn't 'yes', so nothing was changed
+1
+```
+
+`status` still lists the repo. Then publish a change while bob and carol are still stopped, and start only bob's node again:
+
+```
+git commit --allow-empty -m second
+git push origin main
+```
+
+```
+scripts/dev-net.sh start bob
+```
+
+Wait a minute, so that others can reach bob's node again. Don't wait much longer, because it gets the change at its next sync. As alice:
+
+```
+gittorrent unseed <repo-id>
+```
+
+Expected: the warning now gives this reason. Type `yes`.
+
+```
+everyone who answered has only the older official state number 1, but this node has number 2.
+```
+
+It then prints the same first three lines as for bob. `gittorrent status` doesn't list the repo any more, and `git log --format=%s` in `~/repo` still prints `second` and `first`.
+
+### A wrong ID
+
+As alice:
+
+```
+gittorrent unseed repo; echo $?
+gittorrent unseed <repo-id>; echo $?
+```
+
+Expected: the first one says that `'repo' isn't a repo ID`, and the second one that `this node doesn't have the repo`. Both print `1`.
 
 ### Clean up
 
