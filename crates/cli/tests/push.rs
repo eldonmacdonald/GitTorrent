@@ -102,7 +102,7 @@ fn a_fresh_clone_has_pushed_branches_and_tags() {
     let (alice, repo, url) = shared(&network);
     alice.git(&repo, &["switch", "--quiet", "side"]);
     commit(&alice, &repo, "on side");
-    alice.git(&repo, &["tag", "--annotate", "v3", "--message=third"]);
+    alice.git_cleanly(&repo, &["tag", "--annotate", "v3", "--message=third"]);
     alice.git(&repo, &["push", "--quiet", "origin", "side"]);
     alice.git(&repo, &["push", "--quiet", "origin", "v2", "v3"]);
     // One that has nothing new in it.

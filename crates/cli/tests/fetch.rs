@@ -132,7 +132,7 @@ fn a_fetch_updates_every_remote_branch_and_a_pull_also_the_current_one() {
     let before = hash(&bob, &copy, "main");
 
     commit(&alice, &repo, "file", b"new");
-    alice.git(&repo, &["tag", "--annotate", "v3", "--message=third"]);
+    alice.git_cleanly(&repo, &["tag", "--annotate", "v3", "--message=third"]);
     let push = ["push", "--quiet", "origin", "main", "side", "v2", "v3"];
     alice.git(&repo, &push);
     bob.git(&copy, &["fetch"]);

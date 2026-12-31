@@ -118,6 +118,7 @@ check_tools() {
     need "sudo apt install nftables" nft || ok=1
     need "sudo apt install tcpdump" tcpdump || ok=1
     need "sudo apt install curl" curl || ok=1
+    need "sudo apt install git-lfs" git lfs || ok=1
     # They also type passphrases in a terminal, which this provides.
     need "sudo apt install bsdutils" script || ok=1
     need "see https://rustup.rs" cargo || return 1

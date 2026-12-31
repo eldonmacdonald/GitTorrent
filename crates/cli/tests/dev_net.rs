@@ -1,7 +1,7 @@
 //! Runs scripts/dev-net.sh with a temporary folder for the nodes' files.
 //!
 //! Many of the tests start real nodes, which needs pasta, nftables, tcpdump,
-//! curl and the internet. Those that use Tor take a few minutes.
+//! curl, Git LFS and the internet. Those that use Tor take a few minutes.
 
 mod common;
 
@@ -1247,6 +1247,307 @@ fn a_fetch_downloads_only_what_is_new_through_tor() {
     assert!(start.elapsed() < Duration::from_secs(180));
     assert_eq!(run(list).1, before);
     for node in ["alice", "bob"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+/// The command that a message tells the user to run.
+#[track_caller]
+fn advised<'a>(message: &'a str, start: &str) -> &'a str {
+    let mut commands = message.lines().filter_map(|line| line.split_once("run: "));
+    let command = commands.find_map(|(_, command)| command.starts_with(start).then_some(command));
+    command.expect(message)
+}
+
+#[test]
+fn submodules_and_lfs_files_never_bypass_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let library = net.shell("alice", &share("library"));
+    let library = urls(&library)[0];
+    // Example domains have no submodules or LFS files, but an attempt to connect to them
+    // would be recorded.
+    let create = format!(
+        "git lfs install --skip-repo && git init --quiet repo && cd repo &&
+         git lfs track '*.bin' && head -c 100000 /dev/urandom > large.bin &&
+         git config --file .lfsconfig lfs.url https://lfs.example.com/repo &&
+         commit=$(git -C ../library rev-parse main) &&
+         for name in library website; do
+             git update-index --add --cacheinfo 160000,$commit,$name
+             git config --file .gitmodules submodule.$name.path $name
+         done &&
+         git config --file .gitmodules submodule.library.url '{library}' &&
+         git config --file .gitmodules submodule.website.url https://example.com/website.git &&
+         git add .gitmodules .gitattributes .lfsconfig large.bin &&
+         git commit --quiet --message=files && gittorrent init"
+    );
+    let shared = net.shell("alice", &create);
+    let note = "The LFS files themselves are not shared";
+    assert!(shared.contains(note), "{shared}");
+    let url = urls(&shared)[0];
+
+    // Git would go on to fetch the submodules by itself.
+    net.shell("bob", "git lfs install --skip-repo");
+    let clone = |options: &str| {
+        let clone = format!("git clone {options} '{url}' copy; echo $?; ls copy");
+        let (_, output, error) = net.run(&["shell", "bob"], &clone);
+        (output, error)
+    };
+    let (output, error) = clone("--recurse-submodules");
+    assert_eq!(output, "128\n", "{error}");
+    let reason = "error: --recurse-submodules would fetch these submodules directly";
+    assert!(error.contains(reason), "{error}");
+
+    let website = "  https://example.com/website.git (in website)\n";
+    let (output, error) = clone("");
+    assert_eq!(output, "0\nlarge.bin\nlibrary\nwebsite\n", "{error}");
+    assert!(error.contains(website), "{error}");
+    assert!(
+        error.contains("  https://lfs.example.com/repo\n"),
+        "{error}"
+    );
+    let pointer = net.shell("bob", "head -n 1 copy/large.bin");
+    assert_eq!(pointer, "version https://git-lfs.github.com/spec/v1\n");
+    let command = format!("cd copy && {}", advised(&error, "git -c protocol."));
+    let (ok, _, error) = net.run(&["shell", "bob"], &command);
+    assert!(ok, "{error}");
+    let head = |node, dir| net.shell(node, &format!("git -C {dir} rev-parse HEAD"));
+    assert_eq!(head("bob", "copy/library"), head("alice", "library"));
+
+    // LFS would contact its server before it uploads anything.
+    let push =
+        "cd repo && git config --file .gitmodules submodule.docs.url ssh://docs.example.com/x &&
+        git add .gitmodules && git commit --quiet --message=docs && git push origin main";
+    let (ok, _, error) = net.run(&["shell", "alice"], push);
+    assert!(!ok);
+    assert!(error.contains("error: Git LFS is set up"), "{error}");
+    let command = advised(&error, "GIT_LFS_SKIP_PUSH=1 ");
+    assert_eq!(command, "GIT_LFS_SKIP_PUSH=1 git push origin main");
+    let (ok, _, error) = net.run(&["shell", "alice"], &format!("cd repo && {command}"));
+    assert!(ok, "{error}");
+
+    // Only the new one is worth a warning.
+    let (ok, _, error) = net.run(&["shell", "bob"], "cd copy && git pull");
+    assert!(ok, "{error}");
+    assert!(
+        error.contains("  ssh://docs.example.com/x (in docs)\n"),
+        "{error}"
+    );
+    assert!(!error.contains("website"), "{error}");
+    assert!(!error.contains("lfs.example.com"), "{error}");
+
+    // What an ordinary partial clone is missing isn't downloaded either.
+    let partial = "git init --quiet full && cd full && git config uploadpack.allowFilter true &&
+        for text in one two; do echo $text > file; git add file; git commit --quiet --message=$text; done
+        cd ~ && git clone --quiet --filter=blob:none \"file://$PWD/full\" partial && cd partial &&
+        git remote set-url origin https://example.com/full.git && gittorrent init";
+    let (ok, _, error) = net.run(&["shell", "alice"], partial);
+    assert!(!ok);
+    assert!(error.contains("cloned with --filter"), "{error}");
+
+    assert_used_only_tor(&net, "alice");
+    assert_used_only_tor(&net, "bob");
+    // This shows that LFS was able to connect, and that it would have been seen.
+    net.run(&["shell", "bob"], "cd copy && git lfs pull --exclude=");
+    let traffic = net.traffic("bob");
+    let is_direct = |line: &String| !line.starts_with("TCP yes ");
+    assert!(traffic.iter().any(is_direct), "{traffic:?}");
+}
+
+/// How many new states the test peer was offered.
+fn offers(net: &DevNet) -> usize {
+    let messages = net.dir.path().join("testpeer/messages/1");
+    let files = fs::read_dir(messages).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.ends_with("-offer.bin")).count()
+}
+
+#[test]
+fn identifying_commits_are_never_published_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    // Commits from before `init` are published as they are.
+    let real = "export TZ=Asia/Kolkata GIT_AUTHOR_NAME='Real Name' GIT_AUTHOR_EMAIL=real@example.com \
+        GIT_COMMITTER_NAME='Real Name' GIT_COMMITTER_EMAIL=real@example.com\n";
+    let shared = net.shell("alice", &format!("{real}{}", share("repo")));
+    let url = urls(&shared)[0];
+    let peer = net.test_peer(&[url]);
+    let (_, address) = peer.url.split_once("?peer=").unwrap();
+    // Alice's node gives a push to everyone in the URL that it is for.
+    let set = format!("git -C repo remote set-url origin '{url}&peer={address}'");
+    net.shell("alice", &set);
+
+    let commit = format!(
+        "{real}cd repo && git commit --quiet --allow-empty --message=revealing &&
+         git tag --annotate v1 --message=v1"
+    );
+    net.shell("alice", &commit);
+    let list =
+        "cd repo && git log --format='%H %an %ae %ad' && git rev-parse v1 && git ls-remote origin";
+    let before = net.shell("alice", list);
+    let push = "cd repo && git push origin main v1; echo $?";
+    let (_, output, error) = net.run(&["shell", "alice"], push);
+    assert_eq!(output, "1\n", "{error}");
+    let person = "(revealing): another name or email: Real Name <real@example.com>\n";
+    assert!(error.contains(person), "{error}");
+    assert!(error.contains("  tag v1 ("), "{error}");
+    let tag = "): another name or email: Real Name <real@example.com>, an exact time, the timezone +0530\n";
+    assert!(error.contains(tag), "{error}");
+    assert!(error.contains("run: gittorrent scrub"), "{error}");
+    assert_eq!(net.shell("alice", list), before);
+    assert_eq!(offers(&net), 0);
+
+    // With the same changes under her own name, it works, although the first commit still
+    // shows the other one.
+    let clean = "cd repo && git commit --quiet --amend --allow-empty --reset-author --no-edit &&
+        GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' git tag --force --annotate v1 --message=v1 >/dev/null &&
+        git push --quiet origin main v1 && git rev-parse HEAD v1";
+    let (ok, pushed, error) = net.run(&["shell", "alice"], clean);
+    assert!(ok, "{error}");
+    assert_eq!(offers(&net), 1);
+    let clone = format!(
+        "git clone --quiet '{url}' copy && cd copy && git rev-parse HEAD v1 &&
+         git log --format='%an %ae'"
+    );
+    let author = format!("Nickname {}@gittorrent.invalid", fingerprint.trim());
+    let expected = format!("{pushed}{author}\nReal Name real@example.com\n");
+    assert_eq!(net.shell("bob", &clone), expected);
+    peer.stop(&net);
+    for node in ["alice", "bob", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn scrubbed_commits_are_accepted_and_show_nothing_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    let real = "export TZ=Asia/Kolkata GIT_AUTHOR_NAME='Real Name' GIT_AUTHOR_EMAIL=real@example.com \
+        GIT_COMMITTER_NAME='Real Name' GIT_COMMITTER_EMAIL=real@example.com\n";
+    // Real details that are already published stay.
+    let shared = net.shell("alice", &format!("{real}{}", share("repo")));
+    let url = urls(&shared)[0];
+    let commit = format!(
+        "ssh-keygen -q -t ed25519 -N '' -C real-key -f ~/key
+         {real}export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
+         cd repo && git config gpg.format ssh && git config user.signingKey ~/key &&
+         git switch --quiet --create topic && echo topic > topic && git add topic &&
+         git commit --quiet -S --message=topic && git tag --sign signed --message=signed &&
+         git switch --quiet main && git merge --quiet --no-ff --message=merged signed &&
+         echo one > file && git add file && git commit --quiet --message=file"
+    );
+    net.shell("alice", &commit);
+    let push = "cd repo && git push --quiet origin main topic signed; echo $?";
+    let (_, output, error) = net.run(&["shell", "alice"], push);
+    assert_eq!(output, "1\n", "{error}");
+    assert!(error.contains("run: gittorrent scrub"), "{error}");
+
+    let look = "cd repo && git rev-parse main~2 && git status --porcelain && git diff &&
+        git log --topo-order --format=%B main && git rev-parse main^{tree}";
+    let change = "cd repo && echo two > file && echo new > staged && git add staged";
+    net.shell("alice", change);
+    let before = net.shell("alice", look);
+    let scrubbed = net.shell("alice", "cd repo && gittorrent scrub");
+    assert_eq!(net.shell("alice", look), before);
+    for title in ["(topic)", "(merged)", "(file)", "tag signed ("] {
+        assert!(scrubbed.contains(title), "{scrubbed}");
+    }
+    assert!(!scrubbed.contains("(repo)"), "{scrubbed}");
+    let again = net.shell("alice", "cd repo && gittorrent scrub");
+    assert!(again.starts_with("There is nothing to scrub"), "{again}");
+    let (_, output, error) = net.run(&["shell", "alice"], push);
+    assert_eq!(output, "0\n", "{error}");
+
+    let raw = "for name in main main~ main~^2; do git cat-file commit $name; done; git cat-file tag signed";
+    let clone = format!("git clone --quiet '{url}' copy && cd copy && {raw}");
+    let (ok, copy, error) = net.run(&["shell", "bob"], &clone);
+    assert!(ok, "{error}");
+    assert_eq!(copy, net.shell("alice", &format!("cd repo && {raw}")));
+    for secret in ["Real", "real@", "+0530", "SIGNATURE", "gpgsig", "mergetag"] {
+        assert!(!copy.contains(secret), "{secret}: {copy}");
+    }
+    let author = format!("Nickname <{}@gittorrent.invalid> ", fingerprint.trim());
+    assert_eq!(copy.matches(&author).count(), 7, "{copy}");
+    let first = net.shell("bob", "git -C copy log -1 --format='%an %ae' main~2");
+    assert_eq!(first, "Real Name real@example.com\n");
+    assert_used_only_tor(&net, "alice");
+    assert_used_only_tor(&net, "bob");
+}
+
+#[test]
+fn a_push_asks_before_it_shows_identifying_text_through_tor() {
+    let net = DevNet::started();
+    let fingerprint = net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let peer = net.test_peer(&[url]);
+    let (_, address) = peer.url.split_once("?peer=").unwrap();
+    // Alice's node gives a push to everyone in the URL that it is for.
+    let set = format!("git -C repo remote set-url origin '{url}&peer={address}'");
+    net.shell("alice", &set);
+
+    // The name of this computer is alice.
+    let ours = format!("{}@gittorrent.invalid", fingerprint.trim());
+    let user = "export USER=real-user LOGNAME=real-user\n";
+    let commit = format!(
+        "cd repo && echo 'by Nickname <{ours}>' > clean && git add clean && git commit --quiet --message=clean \\
+             --trailer='Reviewed-by: Nickname <{ours}>' &&
+         printf 'one\\nmail real@example.com\\n%s\\n' \"$HOME/file\" > file &&
+         echo 'made on alice' > real-user.txt && git add . &&
+         git commit --quiet --message=revealing --message='Ask me@example.com' \\
+             --trailer='Co-authored-by: Real Name <name@example.com>'"
+    );
+    net.shell("alice", &commit);
+    let list = format!("git ls-remote '{url}'");
+    let before = net.shell("bob", &list);
+
+    let push = "cd repo && git push origin main";
+    let without_terminal = format!("{user}export GIT_TERMINAL_PROMPT=0\n{push}; echo $?");
+    let (_, output, error) = net.run(&["shell", "alice"], &without_terminal);
+    assert_eq!(output, "1\n", "{error}");
+    assert!(error.contains("there is no terminal to ask in"), "{error}");
+    let home = net.shell("alice", "echo $HOME").to_lowercase();
+    let expected = format!(
+        " (revealing):
+    added line file:3: your home folder {}
+    filename real-user.txt: your username real-user
+    added line real-user.txt:1: this computer's name alice
+    message, line 5: the identity trailer Co-authored-by: Real Name <name@example.com>
+    message, line 3: the email address me@example.com
+    added line file:2: the email address real@example.com
+Another commit",
+        home.trim()
+    );
+    assert!(error.contains(&expected), "{error}");
+    assert!(!error.contains("(clean)"), "{error}");
+    assert_eq!(net.shell("bob", &list), before);
+
+    let answer = |answer: &str| {
+        let command = format!(
+            "{user}echo {answer} | script --quiet --return --command '{push}' /dev/null; echo $?"
+        );
+        net.shell("alice", &command)
+    };
+    let shown = answer("no").replace('\r', "");
+    assert!(shown.contains(&expected), "{shown}");
+    assert!(shown.contains("type yes: "), "{shown}");
+    assert!(shown.contains("so nothing was published"), "{shown}");
+    assert!(shown.ends_with("\n1\n"), "{shown}");
+    assert_eq!(net.shell("bob", &list), before);
+    assert_eq!(offers(&net), 0);
+
+    let shown = answer("yes");
+    assert!(
+        shown.contains("Published the official state number 2"),
+        "{shown}"
+    );
+    assert!(shown.ends_with("\n0\n"), "{shown}");
+    assert_eq!(offers(&net), 1);
+    let main = net.shell("alice", "git -C repo rev-parse main");
+    let after = net.shell("bob", &list);
+    assert!(after.contains(main.trim()), "{after}");
+    peer.stop(&net);
+    for node in ["alice", "bob", "testpeer"] {
         assert_used_only_tor(&net, node);
     }
 }

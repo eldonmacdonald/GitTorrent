@@ -6,16 +6,20 @@ pub mod daemon;
 #[cfg(feature = "test-fast")]
 mod fast;
 pub mod fetch;
+pub mod links;
 pub mod local;
 pub mod passphrase;
 pub mod progress;
 pub mod push;
+pub mod scrub;
 pub mod seed;
 pub mod stop;
 pub mod sync;
+pub mod terminal;
 #[cfg(feature = "test-transport")]
 mod test_network;
 mod unlocked;
+pub mod warnings;
 
 use std::env;
 use std::ffi::OsString;

@@ -9,6 +9,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+use tempfile::TempDir;
+
 use crate::repo::{Repo, Snapshot, command, output_of, succeeded};
 
 impl Repo {
@@ -37,41 +39,14 @@ impl Repo {
     }
 
     fn write_objects(&self, wanted: &[&str], published: &[&str], pack: &File) -> io::Result<()> {
-        let objects = self.ask(&["--path-format=absolute", "--git-path", "objects"])?;
-        let format = self.ask(&["--show-object-format"])?;
-        let format = format!("--object-format={}", String::from_utf8_lossy(&format));
-
-        // Git's settings, such as how much to compress, change what a pack looks
-        // like. An empty repo that only borrows this one's objects has none of
-        // the user's settings, which could help to recognize them.
-        let temp = tempfile::tempdir()?;
-        let git = |args: &[&str]| {
-            let mut git = command(temp.path(), args);
-            git.env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null");
-            for (name, _) in std::env::vars_os() {
-                let ours = git.get_envs().any(|(ours, _)| ours == name);
-                if name.as_bytes().starts_with(b"GIT_") && !ours {
-                    git.env_remove(name);
-                }
-            }
-            git
-        };
-        let init = ["init", "--quiet", "--bare", "--template=", &format];
-        succeeded(output_of(git(&init), b"")?)?;
-        let alternates = temp.path().join("objects/info/alternates");
-        fs::write(&alternates, [&objects[..], b"\n"].concat())?;
-
+        let borrowed = self.borrow_objects()?;
+        let git = |args: &[&str]| borrowed.git(args);
         // This repo may not have all that others published. Git can't leave out the
         // history of something that it doesn't know.
-        let list: String = published.iter().map(|hash| format!("{hash}\n")).collect();
-        let check = git(&["cat-file", "--batch-check=%(objectname)"]);
-        let known = succeeded(output_of(check, list.as_bytes())?)?;
-        let known = String::from_utf8_lossy(&known);
-        let known = known.lines().filter(|line| !line.ends_with(" missing"));
+        let known = borrowed.kinds(published)?;
 
         let mut hashes: String = wanted.iter().map(|hash| format!("{hash}\n")).collect();
-        hashes.extend(known.map(|hash| format!("^{hash}\n")));
+        hashes.extend(known.iter().map(|(hash, _)| format!("^{hash}\n")));
         let mut pack_objects = git(&[
             "pack-objects",
             "--quiet",
@@ -98,8 +73,8 @@ impl Repo {
         if published.is_empty() {
             // Nobody has any of this repo's objects yet, so the pack must have
             // everything. This doesn't save another copy.
-            fs::remove_file(alternates)?;
-            let index = temp.path().join("check.idx");
+            fs::remove_file(borrowed.alternates())?;
+            let index = borrowed.dir.path().join("check.idx");
             check = git(&["index-pack", "--strict", "-o"]);
             check.args([index.as_os_str(), OsStr::new("/dev/stdin")]);
         } else {
@@ -113,6 +88,73 @@ impl Repo {
             ))
         })?;
         Ok(())
+    }
+
+    /// Returns the commits and tags that are in the history of the objects `wanted`, but
+    /// not in that of the objects `published`. Parents come before their children, and
+    /// commits before tags. A pack made by
+    /// `write_new_pack` has no others, whatever the user's settings hide from `git log`.
+    pub fn new_commits_and_tags(
+        &self,
+        wanted: &[&str],
+        published: &[&str],
+    ) -> io::Result<Vec<Object>> {
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let borrowed = self.borrow_objects()?;
+        let mut hashes: String = wanted.iter().map(|hash| format!("{hash}\n")).collect();
+        let known = borrowed.kinds(published)?;
+        hashes.extend(known.iter().map(|(hash, _)| format!("^{hash}\n")));
+        let list = borrowed.git(&[
+            "rev-list",
+            "--reverse",
+            // Otherwise a wrong date could put a commit before its parents.
+            "--topo-order",
+            "--objects",
+            "--no-object-names",
+            // Leave out files and folders, but not tags.
+            "--filter=tree:0",
+            "--stdin",
+        ]);
+        let list = succeeded(output_of(list, hashes.as_bytes())?)?;
+        let list = String::from_utf8_lossy(&list);
+        // A tag can also be at a file or folder.
+        let mut new = borrowed.kinds(&list.lines().collect::<Vec<_>>())?;
+        new.retain(|(_, kind)| kind == "commit" || kind == "tag");
+
+        let hashes: String = new.iter().map(|(hash, _)| format!("{hash}\n")).collect();
+        let read = borrowed.git(&["cat-file", "--batch=%(objectsize)"]);
+        let contents = succeeded(output_of(read, hashes.as_bytes())?)?;
+        let mut rest = &contents[..];
+        let mut objects = Vec::new();
+        for (hash, kind) in new {
+            let content = split_object(&mut rest)
+                .ok_or_else(|| io::Error::other("git printed an object in an unknown format"))?;
+            objects.push(Object {
+                hash,
+                is_tag: kind == "tag",
+                content: content.to_owned(),
+            });
+        }
+        Ok(objects)
+    }
+
+    /// Creates an empty repo that only borrows this one's objects. Git's settings, such
+    /// as how much to compress, change what a pack looks like. This one has none of the
+    /// user's settings, which could help to recognize them. It also sees the real
+    /// history, whatever the user's repo shows instead.
+    pub(crate) fn borrow_objects(&self) -> io::Result<Borrowed> {
+        let objects = self.ask(&["--path-format=absolute", "--git-path", "objects"])?;
+        let format = self.ask(&["--show-object-format"])?;
+        let format = format!("--object-format={}", String::from_utf8_lossy(&format));
+        let borrowed = Borrowed {
+            dir: tempfile::tempdir()?,
+        };
+        let init = ["init", "--quiet", "--bare", "--template=", &format];
+        succeeded(output_of(borrowed.git(&init), b"")?)?;
+        fs::write(borrowed.alternates(), [&objects[..], b"\n"].concat())?;
+        Ok(borrowed)
     }
 
     /// Whether this repo has everything in the history of these objects. Like git,
@@ -138,6 +180,67 @@ impl Repo {
         let folder = self.ask(&["--path-format=absolute", "--git-path", "objects/pack"])?;
         let folder = PathBuf::from(OsStr::from_bytes(&folder));
         Import::start(self.dir(), folder, show)
+    }
+}
+
+/// A commit or an annotated tag.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Object {
+    pub hash: String,
+    pub is_tag: bool,
+    /// What `git cat-file commit` or `git cat-file tag` prints.
+    pub content: Vec<u8>,
+}
+
+/// Takes the first object from what `git cat-file --batch=%(objectsize)` printed.
+fn split_object<'a>(printed: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let end = printed.iter().position(|&byte| byte == b'\n')?;
+    let size: usize = std::str::from_utf8(&printed[..end]).ok()?.parse().ok()?;
+    let (content, rest) = printed[end + 1..].split_at_checked(size)?;
+    *printed = rest.strip_prefix(b"\n")?;
+    Some(content)
+}
+
+/// A temporary repo with the objects of another one.
+pub(crate) struct Borrowed {
+    dir: TempDir,
+}
+
+impl Borrowed {
+    /// Prepares to run git there, without the user's settings.
+    pub(crate) fn git(&self, args: &[&str]) -> Command {
+        let mut git = command(self.dir.path(), args);
+        git.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (name, _) in std::env::vars_os() {
+            let ours = git.get_envs().any(|(ours, _)| ours == name);
+            if name.as_bytes().starts_with(b"GIT_") && !ours {
+                git.env_remove(name);
+            }
+        }
+        git
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The file that says whose objects it borrows.
+    fn alternates(&self) -> PathBuf {
+        self.dir.path().join("objects/info/alternates")
+    }
+
+    /// Returns those of these hashes that it has, each with the kind of object.
+    fn kinds(&self, hashes: &[&str]) -> io::Result<Vec<(String, String)>> {
+        let list: String = hashes.iter().map(|hash| format!("{hash}\n")).collect();
+        let check = self.git(&["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
+        let found = succeeded(output_of(check, list.as_bytes())?)?;
+        let found = String::from_utf8_lossy(&found);
+        let found = found.lines().filter_map(|line| line.split_once(' '));
+        let found = found.filter(|(_, kind)| *kind != "missing");
+        Ok(found
+            .map(|(hash, kind)| (hash.to_owned(), kind.to_owned()))
+            .collect())
     }
 }
 
@@ -690,5 +793,105 @@ mod tests {
         import.write(&pack).unwrap();
         drop(import);
         assert_eq!(objects(copy.path()), [""; 0]);
+    }
+
+    /// Returns the last line of each commit and tag that is listed.
+    fn new_names(dir: &Path, wanted: &[&str], published: &[&str]) -> Vec<String> {
+        let hash = |name: &&str| git(dir, &["rev-parse", name]);
+        let wanted: Vec<_> = wanted.iter().map(hash).collect();
+        let published: Vec<_> = published.iter().map(hash).collect();
+        let wanted: Vec<_> = wanted.iter().map(String::as_str).collect();
+        let published: Vec<_> = published.iter().map(String::as_str).collect();
+        let objects = Repo::open(dir).unwrap();
+        let objects = objects.new_commits_and_tags(&wanted, &published).unwrap();
+        let describe = |object: Object| {
+            let kind = if object.is_tag { "tag" } else { "commit" };
+            let show = ["--no-replace-objects", "cat-file", kind, &object.hash];
+            let printed = git(dir, &show);
+            let content = String::from_utf8(object.content).unwrap();
+            assert_eq!(content.trim(), printed);
+            content.trim().lines().last().unwrap().to_owned()
+        };
+        objects.into_iter().map(describe).collect()
+    }
+
+    #[test]
+    fn lists_the_commits_and_tags_that_nobody_has_yet() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        git(
+            dir,
+            &["tag", "--annotate", "outer", "--message=outer", "new"],
+        );
+        git(dir, &["tag", "files", "side^{tree}"]);
+        git(
+            dir,
+            &["tag", "--annotate", "tree", "--message=tree", "side:"],
+        );
+
+        assert_eq!(new_names(dir, &["side"], &[]), ["one", "two", "three"]);
+        assert_eq!(new_names(dir, &["side"], &["old"]), ["two", "three"]);
+        assert_eq!(new_names(dir, &["side"], &["side"]), [""; 0]);
+        assert_eq!(new_names(dir, &["old"], &["side"]), [""; 0]);
+        assert_eq!(new_names(dir, &["files"], &[]), [""; 0]);
+        assert_eq!(new_names(dir, &["tree"], &[]), ["tree"]);
+        // A tag can be at another one.
+        let mut nested = new_names(dir, &["outer"], &["main"]);
+        nested.sort();
+        assert_eq!(nested, ["new", "outer"]);
+        assert_eq!(new_names(dir, &["outer"], &["new"]), ["outer"]);
+
+        // A repo may not have all that others published.
+        let repo = Repo::open(dir).unwrap();
+        let main = git(dir, &["rev-parse", "main"]);
+        let unknown = "1".repeat(40);
+        let new = repo.new_commits_and_tags(&[&main], &[&unknown]).unwrap();
+        assert_eq!(new.len(), 2);
+        assert!(repo.new_commits_and_tags(&[&unknown], &[]).is_err());
+        assert_eq!(repo.new_commits_and_tags(&[], &[&unknown]).unwrap(), []);
+    }
+
+    #[test]
+    fn nothing_can_hide_a_new_commit() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        let [main, side] = ["main", "side"].map(|name| git(dir, &["rev-parse", name]));
+        git(dir, &["replace", "--graft", "side"]);
+        // Git still reads this old file, which gives commits other parents.
+        std::fs::write(dir.join(".git/info/grafts"), format!("{main}\n")).unwrap();
+        std::fs::write(dir.join(".git/shallow"), format!("{side}\n")).unwrap();
+        assert_eq!(git(dir, &["rev-list", "--count", "side"]), "1");
+        assert_eq!(new_names(dir, &["side"], &[]), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn lists_new_commits_in_a_repo_with_sha256_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--object-format=sha256"]);
+        commit(dir.path(), "one");
+        git(dir.path(), &["tag", "old"]);
+        commit(dir.path(), "two");
+        assert_eq!(new_names(dir.path(), &["main"], &["old"]), ["two"]);
+    }
+
+    #[test]
+    fn parents_come_first_even_with_wrong_dates() {
+        let dir = empty_repo();
+        let dir = dir.path();
+        // Each is older than its parent.
+        for (title, year) in [("one", 2030), ("two", 2020), ("three", 2010)] {
+            let date = format!("{year}-01-01T00:00:00Z");
+            let mut commit = std::process::Command::new("git");
+            commit
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["commit", "--allow-empty", "--message", title])
+                .current_dir(dir)
+                .env("GIT_COMMITTER_DATE", &date);
+            assert!(commit.output().unwrap().status.success());
+            git(dir, &["tag", title]);
+        }
+        // Git would otherwise go through these by date.
+        let wanted = ["one", "two", "three"];
+        assert_eq!(new_names(dir, &wanted, &[]), wanted);
     }
 }

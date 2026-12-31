@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Seek};
 use std::path::Path;
 
-use gittorrent::{commits, local, passphrase, seed};
+use gittorrent::{commits, links, local, passphrase, seed};
 use gittorrent_core::chunks::Manifest;
 use gittorrent_core::files::describe;
 use gittorrent_core::records::{Genesis, State};
@@ -15,11 +15,11 @@ use gittorrent_net::protocol::{MAX_MANIFEST, MAX_RECORDS};
 pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
     let repo = Repo::open(Path::new("."))?;
     let store = Store::new(data_dir);
-    let id = if let Some(state) = find_shared(&repo, &store)? {
+    let state = if let Some(state) = find_shared(&repo, &store)? {
         let url = host(data_dir, &state)?;
         println!("This repo is already shared, so nothing was changed. It shares:");
         print_shared(&state, &url);
-        state.repo
+        state
     } else {
         let (state, url, remote) = share(data_dir, &repo, &store, all)?;
         println!("Shared this repo:");
@@ -34,12 +34,15 @@ pub fn init(data_dir: &Path, all: bool) -> Result<(), Box<dyn Error>> {
                 "What you shared is now on this computer twice. To free that space, run: git gc"
             );
         }
-        state.repo
+        state
     };
     println!("{}", commits::protect(data_dir, &repo)?);
+    if let Some(note) = links::describe_lfs(&repo, &state)? {
+        println!("{note}");
+    }
 
     println!("Connecting to Tor, so that others can reach it. This can take a minute...");
-    local::wait_until_reachable(data_dir, id).map_err(|error| {
+    local::wait_until_reachable(data_dir, state.repo).map_err(|error| {
         format!("nobody can reach this repo yet: {error}. GitTorrent keeps trying in the background. To check again, run: gittorrent init")
     })?;
     println!("Others can reach it now, whenever this computer is on and connected.");

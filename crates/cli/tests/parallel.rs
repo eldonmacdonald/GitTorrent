@@ -13,7 +13,7 @@ use common::{Network, Node, Watched, shares, url};
 use gittorrent_core::url::RepoUrl;
 use slow::{PER_CHUNK, Peer};
 
-/// A repo of 20 MB that two peers share, and someone who doesn't have it.
+/// A repo of 10 MB that two peers share, and someone who doesn't have it.
 struct Setup {
     founder: Node,
     peers: [Peer; 2],
@@ -27,7 +27,7 @@ impl Setup {
         let founder = Node::new(&network);
         let dir = founder.repo("repo");
         // This doesn't compress.
-        let mut noise = vec![0; 20_000_000];
+        let mut noise = vec![0; 10_000_000];
         getrandom::fill(&mut noise).unwrap();
         fs::write(dir.join("noise"), noise).unwrap();
         founder.git(&dir, &["add", "."]);
@@ -71,8 +71,11 @@ fn assert_complete(setup: &Setup) {
 fn a_clone_gets_chunks_from_two_peers_at_once() {
     let setup = Setup::new();
     let start = Instant::now();
-    let (ok, _, shown) = setup.clone().finish();
+    let mut clone = setup.clone();
+    // What git does after that takes long on a busy computer.
+    clone.wait_until_downloaded();
     let took = start.elapsed();
+    let (ok, _, shown) = clone.finish();
     assert!(ok, "{shown}");
     assert!(shown.contains(", from 2 peers at once"), "{shown}");
     let shares = setup.shares(&shown);

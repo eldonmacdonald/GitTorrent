@@ -1,10 +1,11 @@
 //! Stops seeding a repo, and deletes what this node stores of it.
 
 use std::error::Error;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use gittorrent::local;
+use gittorrent::terminal::confirm;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::RepoId;
 use gittorrent_core::store::Store;
@@ -30,7 +31,8 @@ pub fn unseed(data_dir: &Path, id: &str) -> Result<(), Box<dyn Error>> {
     let others = local::find_copies(data_dir, repo);
     if let Err(reason) = &others {
         println!("{}", describe_risk(&reason.to_string()));
-        if !confirm(&mut io::stdin().lock(), &mut io::stdout())? {
+        let question = "To delete it anyway, type yes: ";
+        if !confirm(&mut io::stdin().lock(), &mut io::stdout(), question)? {
             return Err("the answer wasn't 'yes', so nothing was changed".into());
         }
     }
@@ -43,19 +45,6 @@ fn describe_risk(reason: &str) -> String {
     format!(
         "Warning: nobody else is known to have the newest state of this repo: {reason}.\nIf nobody has it, deleting it here means that the repo is lost, and nobody can clone it any more."
     )
-}
-
-/// Asks whether to go on. Without an answer, that is a no.
-fn confirm(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<bool> {
-    write!(output, "To delete it anyway, type yes: ")?;
-    output.flush()?;
-    let mut answer = Vec::new();
-    input.read_until(b'\n', &mut answer)?;
-    if answer.last() != Some(&b'\n') {
-        // Otherwise, whatever comes next would be on the same line.
-        writeln!(output)?;
-    }
-    Ok(answer.trim_ascii().eq_ignore_ascii_case(b"yes"))
 }
 
 /// What the user has to know afterwards. `others` have the repo too.
@@ -77,27 +66,6 @@ This node seeds the repo again only if you clone, fetch or push it again."
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_clear_yes_counts() {
-        for (answer, expected) in [
-            ("yes\n", true),
-            (" YES \r\n", true),
-            ("yes", true),
-            ("y\n", false),
-            ("no\n", false),
-            ("\nyes\n", false),
-            ("yes, no\n", false),
-            ("", false),
-        ] {
-            let mut output = Vec::new();
-            let confirmed = confirm(&mut answer.as_bytes(), &mut output).unwrap();
-            assert_eq!(confirmed, expected, "{answer:?}");
-            let output = String::from_utf8(output).unwrap();
-            assert!(output.starts_with("To delete it anyway"), "{output}");
-            assert_eq!(output.ends_with('\n'), !answer.contains('\n'), "{answer:?}");
-        }
-    }
 
     #[test]
     fn says_what_remains_and_where_to_get_the_repo_again() {

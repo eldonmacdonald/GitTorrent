@@ -1,13 +1,15 @@
-//! Finds out what a git repo contains, and changes its remotes, settings and
-//! newest commit.
+//! Finds out what a git repo contains, and changes its remotes, settings, branches and
+//! tags.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::{fs, thread};
 
+use crate::pack::Object;
 use crate::sanitize::hide_time;
 
 pub struct Repo {
@@ -189,6 +191,81 @@ impl Repo {
         Ok(hidden.was_signed)
     }
 
+    /// Lists the local branches and tags, and `HEAD` if no branch is checked out, each
+    /// with the hash of its git object.
+    pub fn local_refs(&self) -> io::Result<BTreeMap<String, String>> {
+        let format = "--format=%(refname) %(objectname) %(symref)";
+        let args = ["for-each-ref", format, "refs/heads", "refs/tags"];
+        let mut refs: BTreeMap<_, _> = text(succeeded(self.run(&args, "")?)?)?
+            .lines()
+            // One that only points to another branch moves with that.
+            .filter_map(|line| line.strip_suffix(' ')?.split_once(' '))
+            .map(|(name, hash)| (name.to_owned(), hash.to_owned()))
+            .collect();
+        let branch = self.run(&["symbolic-ref", "--quiet", "HEAD"], "")?;
+        if branch.status.code() == Some(1) {
+            let head = self.ask(&["--verify", "HEAD"])?;
+            refs.insert("HEAD".to_owned(), text(head)?);
+        }
+        Ok(refs)
+    }
+
+    /// Whether `git rebase` or `git am` has stopped halfway, in any worktree. It goes on
+    /// from commits that it remembers by their hashes.
+    pub fn is_rebasing(&self) -> io::Result<bool> {
+        let common = self.ask(&["--path-format=absolute", "--git-common-dir"])?;
+        let common = PathBuf::from(OsStr::from_bytes(&common));
+        let mut dirs = Vec::new();
+        match fs::read_dir(common.join("worktrees")) {
+            Ok(worktrees) => {
+                for worktree in worktrees {
+                    dirs.push(worktree?.path());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        dirs.push(common);
+        let mut folders = dirs
+            .iter()
+            .flat_map(|dir| ["rebase-merge", "rebase-apply"].map(|name| dir.join(name)));
+        Ok(folders.any(|folder| folder.exists()))
+    }
+
+    /// Saves these commits and tags, then moves branches and tags. Each move has a full
+    /// name, the new hash and the old one. If anything else has changed one of them
+    /// since, none is moved. The index and the files aren't touched.
+    pub fn replace(&self, new: &[&Object], moves: &[(&str, &str, &str)]) -> io::Result<()> {
+        // One process for each of them would take minutes in a repo with a long history.
+        let folder = tempfile::tempdir()?;
+        for (kind, is_tag) in [("commit", false), ("tag", true)] {
+            let new: Vec<_> = new.iter().filter(|o| o.is_tag == is_tag).collect();
+            let mut paths = Vec::new();
+            for object in &new {
+                let path = folder.path().join(&object.hash);
+                fs::write(&path, &object.content)?;
+                paths.extend(path.as_os_str().as_bytes());
+                paths.push(b'\n');
+            }
+            let write = ["hash-object", "-t", kind, "-w", "--no-filters"];
+            let mut git = command(&self.dir, &write);
+            git.arg("--stdin-paths");
+            let saved = text(succeeded(output_of(git, &paths)?)?)?;
+            if !saved.lines().eq(new.iter().map(|object| &object.hash)) {
+                return Err(io::Error::other("git saved something else than expected"));
+            }
+        }
+
+        let mut updates = String::new();
+        for (name, new, old) in moves {
+            updates += &format!("update {name}\0{new}\0{old}\0");
+        }
+        let reason = "gittorrent: scrub";
+        let update = ["update-ref", "-m", reason, "--no-deref", "-z", "--stdin"];
+        succeeded(self.run(&update, &updates)?)?;
+        Ok(())
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -222,14 +299,56 @@ pub(crate) fn output_of(mut git: Command, input: &[u8]) -> io::Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("can't run git: {e}")))?;
-    // Every command used here reads all of its input before it prints much, so
-    // this can't get stuck. If git stops early, its own error says why.
-    let written = child.stdin.take().unwrap().write_all(input);
-    let output = child.wait_with_output()?;
+    let mut stdin = child.stdin.take().unwrap();
+    // Some commands print a lot before they have read everything.
+    let (written, output) = thread::scope(|scope| {
+        let written = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (written.join().unwrap(), output)
+    });
+    let output = output?;
+    // If git stops early, its own error says why.
     if output.status.success() {
         written?;
     }
     Ok(output)
+}
+
+/// Runs git with `input`, while `read` reads what it prints. That can be too much to keep
+/// in memory.
+pub(crate) fn read_output<T>(
+    mut git: Command,
+    input: &[u8],
+    read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut child = git
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("can't run git: {e}")))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (written, message, result) = thread::scope(|scope| {
+        let written = scope.spawn(move || stdin.write_all(input));
+        let message = scope.spawn(move || {
+            let mut message = Vec::new();
+            stderr.read_to_end(&mut message).map(|_| message)
+        });
+        let result = read(&mut stdout);
+        // If that failed early, this keeps git from waiting for it.
+        drop(stdout);
+        (written.join().unwrap(), message.join().unwrap(), result)
+    });
+    let status = child.wait()?;
+    let result = result?;
+    succeeded(Output {
+        status,
+        stdout: Vec::new(),
+        stderr: message?,
+    })?;
+    written?;
+    Ok(result)
 }
 
 /// Returns what git printed, or an error with git's message if it failed.
@@ -599,5 +718,141 @@ pub(crate) mod tests {
         repo.set("user.name", OsStr::new("three")).unwrap();
         let values = git(dir.path(), &["config", "--local", "--get-all", "user.name"]);
         assert_eq!(values, "three");
+    }
+
+    #[test]
+    fn lists_what_can_be_pushed_and_nothing_twice() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        let repo = Repo::open(dir).unwrap();
+        git(
+            dir,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+        );
+        git(dir, &["update-ref", "refs/remotes/x/main", "main"]);
+        git(dir, &["update-ref", "refs/notes/commits", "main"]);
+        let branches = ["refs/heads/main", "refs/heads/side"];
+        let tags = ["refs/tags/new", "refs/tags/old", "refs/tags/side-tag"];
+        let refs = repo.local_refs().unwrap();
+        let names: Vec<_> = refs.keys().map(String::as_str).collect();
+        assert_eq!(names, [&branches[..], &tags].concat());
+        for (name, hash) in &refs {
+            assert_eq!(*hash, git(dir, &["rev-parse", name]));
+        }
+
+        git(dir, &["switch", "--detach", "side~"]);
+        let refs = repo.local_refs().unwrap();
+        assert_eq!(refs["HEAD"], git(dir, &["rev-parse", "side~"]));
+        assert_eq!(refs.len(), 6);
+
+        let empty = empty_repo();
+        let repo = Repo::open(empty.path()).unwrap();
+        assert_eq!(repo.local_refs().unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn notices_a_rebase_in_any_worktree() {
+        let dir = repo_with_history();
+        let folder = tempfile::tempdir().unwrap();
+        let worktree = folder.path().join("worktree");
+        let add = ["worktree", "add", worktree.to_str().unwrap(), "side"];
+        git(dir.path(), &add);
+        let both = [dir.path(), &worktree].map(|dir| Repo::open(dir).unwrap());
+        let is_rebasing = || both.each_ref().map(|repo| repo.is_rebasing().unwrap());
+        for dir in [dir.path(), &worktree] {
+            assert_eq!(is_rebasing(), [false; 2]);
+            // This stops the rebase before its first commit.
+            let edit = [
+                "-c",
+                "sequence.editor=echo break >",
+                "rebase",
+                "--interactive",
+            ];
+            git(dir, &[&edit[..], &["HEAD~"]].concat());
+            assert_eq!(is_rebasing(), [true; 2]);
+            git(dir, &["rebase", "--abort"]);
+        }
+        assert_eq!(is_rebasing(), [false; 2]);
+    }
+
+    /// The newest commit on `side` and the tag `new`, each with another message.
+    fn changed(dir: &Path) -> Vec<Object> {
+        let change = |name: &str, is_tag: bool| {
+            let kind = if is_tag { "tag" } else { "commit" };
+            let old = git(dir, &["cat-file", kind, name]);
+            let content = format!("{old} changed\n").into_bytes();
+            let hash = crate::count::hash_object(is_tag, &content, false);
+            Object {
+                hash,
+                is_tag,
+                content,
+            }
+        };
+        vec![change("side", false), change("new", true)]
+    }
+
+    #[test]
+    fn replacing_moves_all_branches_and_tags_or_none() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        let repo = Repo::open(dir).unwrap();
+        git(dir, &["switch", "side"]);
+        std::fs::write(dir.join("file"), "changed").unwrap();
+        std::fs::write(dir.join("staged"), "x").unwrap();
+        git(dir, &["add", "staged"]);
+        let status = git(dir, &["status", "--porcelain"]);
+        let objects = changed(dir);
+        let new: Vec<_> = objects.iter().collect();
+        let refs = repo.local_refs().unwrap();
+        let (side, tag) = (&refs["refs/heads/side"], &refs["refs/tags/new"]);
+        let (new_side, new_tag) = (&new[0].hash, &new[1].hash);
+
+        // Something else has changed the second one.
+        let moves: [(&str, &str, &str); 2] = [
+            ("refs/heads/side", new_side, side),
+            ("refs/tags/new", new_tag, side),
+        ];
+        assert_fails(repo.replace(&new, &moves), "git says: ");
+        assert_eq!(repo.local_refs().unwrap(), refs);
+
+        let moves: [(&str, &str, &str); 2] = [
+            ("refs/heads/side", new_side, side),
+            ("refs/tags/new", new_tag, tag),
+        ];
+        repo.replace(&new, &moves).unwrap();
+        let mut expected = refs.clone();
+        expected.insert("refs/heads/side".to_owned(), new_side.clone());
+        expected.insert("refs/tags/new".to_owned(), new_tag.clone());
+        assert_eq!(repo.local_refs().unwrap(), expected);
+        assert_eq!(git(dir, &["log", "-1", "--format=%s"]), "three changed");
+        assert_eq!(git(dir, &["status", "--porcelain"]), status);
+        assert_eq!(git(dir, &["rev-parse", "side@{1}"]), *side);
+        git(dir, &["fsck", "--strict"]);
+    }
+
+    #[test]
+    fn replacing_works_without_a_branch() {
+        let dir = repo_with_history();
+        let dir = dir.path();
+        git(dir, &["switch", "--detach", "side"]);
+        let repo = Repo::open(dir).unwrap();
+        let old = git(dir, &["rev-parse", "side"]);
+        let objects = changed(dir);
+        let new = &objects[0];
+        repo.replace(&[new], &[("HEAD", &new.hash, &old)]).unwrap();
+        assert_eq!(git(dir, &["rev-parse", "HEAD"]), new.hash);
+        assert_eq!(git(dir, &["rev-parse", "side"]), old);
+    }
+
+    #[test]
+    fn git_refuses_to_save_a_damaged_commit() {
+        let dir = repo_with_history();
+        let repo = Repo::open(dir.path()).unwrap();
+        let bad = Object {
+            hash: "1".repeat(40),
+            is_tag: false,
+            content: b"no commit".to_vec(),
+        };
+        assert_fails(repo.replace(&[&bad], &[]), "git says: ");
     }
 }

@@ -11,9 +11,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gittorrent::sync::Times;
-use gittorrent::{autostart, commits, daemon, data_dir, local, passphrase, stop};
+use gittorrent::{autostart, commits, daemon, data_dir, local, passphrase, scrub, stop};
 use gittorrent_core::config::Config;
 use gittorrent_core::identity::{Identity, LockedIdentity, Nickname, Profile};
+use gittorrent_gitio::repo::Repo;
 
 #[derive(Parser)]
 #[command(version, about = "Anonymous, hostless git")]
@@ -33,6 +34,9 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Remove your real name, exact times and signatures from commits and tags that aren't
+    /// published yet
+    Scrub,
     /// Show whether everything works, your repos, and recent problems
     Status {
         /// Also show each peer's address and the Tor circuits of the last hour
@@ -110,6 +114,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Identity(IdentityCommand::Import { file }) => backup::import(&data_dir, &file),
         Command::Identity(IdentityCommand::Unlock) => unlock_identity(&data_dir),
         Command::Init { all } => init::init(&data_dir, all),
+        Command::Scrub => scrub(&data_dir),
         Command::Status { verbose } => status::show(&data_dir, verbose),
         Command::Unseed { repo_id } => unseed::unseed(&data_dir, &repo_id),
         Command::Config { setting, value } => configure(&data_dir, setting.zip(value)),
@@ -165,6 +170,13 @@ fn unlock_identity(data_dir: &Path) -> Result<(), Box<dyn Error>> {
     local::unlock(data_dir, passphrase::read("Passphrase: ")?)?;
     let minutes = Config::load(data_dir)?.unlock_minutes;
     println!("Unlocked your key for {minutes} min, or until the daemon stops.");
+    Ok(())
+}
+
+fn scrub(data_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let identity = load_identity(data_dir)?;
+    let repo = Repo::open(Path::new("."))?;
+    println!("{}", scrub::scrub(data_dir, &repo, identity.profile())?);
     Ok(())
 }
 

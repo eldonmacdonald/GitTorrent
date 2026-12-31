@@ -23,12 +23,14 @@ use slow::Peer;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
+/// The same as those of the nodes. On a busy computer, an answer can take a while, and a
+/// second attempt would add messages that these tests don't expect.
 const WAITS: Waits = Waits {
-    retry: Duration::from_secs(1),
+    retry: Duration::from_millis(1500),
     pause: Duration::from_millis(20),
-    slow: Duration::from_millis(100),
-    stall: Duration::from_secs(1),
-    give_up: Duration::from_secs(2),
+    slow: Duration::from_secs(1),
+    stall: Duration::from_secs(3),
+    give_up: Duration::from_secs(6),
 };
 
 #[derive(Clone, Default)]
@@ -577,8 +579,8 @@ fn assert_nothing_was_downloaded(peer: &TestPeer, misbehaviour: Misbehaviour) {
 fn a_clone_gets_what_a_bad_peer_corrupts_from_an_honest_one() {
     let network = Network::new();
     let alice = Node::new(&network);
-    // Its 20 chunks take the honest peer long enough that the bad one is asked too.
-    let repo = repo_with_noise(&alice, "repo", 5_000_000);
+    // Its 10 chunks take the honest peer long enough that the bad one is asked too.
+    let repo = repo_with_noise(&alice, "repo", 2_500_000);
     let shared = RepoUrl::parse(url(&alice.share(&repo, &[]))).unwrap();
     let official = alice.git(&repo, &["log", "--format=%H", "main", "v1"]);
     let bad_peers = BAD_DATA.map(|(misbehaviour, ..)| {
@@ -637,6 +639,43 @@ fn nothing_is_kept_of_what_only_a_bad_peer_sends() {
         assert!(status.contains(&dropped), "{status}");
         assert_nothing_was_downloaded(&peer, misbehaviour);
     }
+}
+
+#[test]
+fn others_hear_nothing_of_a_rejected_push() {
+    let network = Network::new();
+    let alice = Node::new(&network);
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), None).unwrap();
+    let output = peer.output();
+    let (_, address) = url(&output).split_once("?peer=").unwrap();
+    // Alice's node gives a push to everyone in the URL that it is for.
+    let both = format!("{}&peer={address}", url(&shared));
+    alice.git(&repo, &["remote", "set-url", "origin", &both]);
+
+    let before = peer.messages();
+    let commit = ["commit", "--quiet", "--allow-empty", "--message=new"];
+    let mut revealing = alice.command("git", &repo);
+    revealing.args(commit).env("GIT_AUTHOR_NAME", "Real Name");
+    assert!(revealing.status().unwrap().success());
+    let (ok, _, error) = alice.try_git(&repo, &["push", "origin", "main"]);
+    assert!(!ok);
+    assert!(
+        error.contains("another name or email: Real Name <"),
+        "{error}"
+    );
+    // On a busy computer, an answer from when it joined can still arrive.
+    let new = peer.messages().split_off(before.len());
+    let is_about_push = |name: &&str| *name == "offer" || name.starts_with("request-");
+    assert!(!names(&new).iter().any(is_about_push), "{:?}", names(&new));
+
+    // Otherwise it does hear of it.
+    alice.git(&repo, &["reset", "--quiet", "--hard", "HEAD~"]);
+    alice.git(&repo, &commit);
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    let new = peer.messages().split_off(before.len());
+    assert!(names(&new).contains(&"offer"), "{:?}", names(&new));
 }
 
 #[test]

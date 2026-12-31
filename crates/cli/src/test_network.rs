@@ -42,12 +42,13 @@ pub fn from_env(data_dir: &Path) -> Option<(Loopback, Waits)> {
         network: env::var_os("GITTORRENT_TEST_NETWORK")?.into(),
         node: data_dir.to_owned(),
     };
+    // Long enough that a busy computer doesn't look like a peer that is stuck.
     let waits = Waits {
-        retry: Duration::from_secs(1),
+        retry: Duration::from_millis(1500),
         pause: Duration::from_millis(20),
-        slow: Duration::from_millis(100),
-        stall: Duration::from_secs(1),
-        give_up: Duration::from_secs(2),
+        slow: Duration::from_secs(1),
+        stall: Duration::from_secs(3),
+        give_up: Duration::from_secs(6),
     };
     Some((network, waits))
 }

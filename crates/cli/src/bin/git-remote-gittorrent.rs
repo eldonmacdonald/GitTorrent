@@ -11,7 +11,7 @@ use gittorrent::progress::{self, Line};
 use gittorrent::push::{self, Pushed, Update};
 use gittorrent::seed::{self, Copies};
 use gittorrent::sync::Doubt;
-use gittorrent::{commits, data_dir, fetch, local};
+use gittorrent::{commits, data_dir, fetch, links, local};
 use gittorrent_core::records::{Records, State};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::pack::Show;
@@ -32,8 +32,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     // Git passes the name of the remote, then its URL.
-    let url = std::env::args()
-        .nth(2)
+    let (remote, url) = std::env::args()
+        .nth(1)
+        .zip(std::env::args().nth(2))
         .ok_or("git runs this program by itself. Use a command such as: git ls-remote <url>")?;
     let url = RepoUrl::parse(&url)?;
 
@@ -60,6 +61,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                     notice = Some(commits::protect(&data_dir()?, &repo)?);
                 }
                 let (copies, imported) = download(&url, &repo, state, &options)?;
+                // Git goes on to write files, which can make it connect elsewhere.
+                if options.cloning {
+                    let (warnings, advice) = links::check_clone(&repo, state)?;
+                    eprint!("{warnings}");
+                    notice = notice.map(|notice| format!("{advice}{notice}"));
+                } else {
+                    warn_about_new_links(&repo, state);
+                }
                 remember_state(&repo, state, records);
                 if let Some(notice) = notice.filter(|_| !options.quiet) {
                     eprintln!("{notice}");
@@ -110,7 +119,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if !options.quiet {
                         eprintln!("{NOTHING_NEW}");
                     }
-                    remember_state(&Repo::open(Path::new("."))?, state, records);
+                    let repo = Repo::open(Path::new("."))?;
+                    warn_about_new_links(&repo, state);
+                    remember_state(&repo, state, records);
                     let copies = Ok(Copies::new(&data_dir()?));
                     seed(&url, records, copies, options.quiet);
                 }
@@ -122,6 +133,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 writeln!(stdout, "{}", if known { "ok" } else { "unsupported" })?;
             }
             "list" => {
+                if line == "list for-push" {
+                    links::check_push(&Repo::open(Path::new("."))?, &remote)?;
+                }
                 if io::stderr().is_terminal() {
                     eprintln!("Connecting through Tor. This can take a minute...");
                 }
@@ -277,6 +291,17 @@ fn download(
         eprintln!("{}", progress::describe(&summary));
     }
     Ok((copies, imported))
+}
+
+/// Says which submodules and LFS files in this state would now be fetched without Tor.
+fn warn_about_new_links(repo: &Repo, state: &State) {
+    match links::check_fetch(repo, state) {
+        Ok(warnings) => eprint!("{warnings}"),
+        // The user still gets what they asked git for.
+        Err(error) => eprintln!(
+            "warning: can't check whether submodules or Git LFS would now connect without Tor: {error}"
+        ),
+    }
 }
 
 /// Lets the next fetch download only what is new since this state.

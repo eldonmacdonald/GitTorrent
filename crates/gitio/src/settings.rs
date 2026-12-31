@@ -178,7 +178,7 @@ fn quote_for_git(value: &[u8]) -> Vec<u8> {
     quoted
 }
 
-fn quote_for_shell(value: &[u8]) -> Vec<u8> {
+pub fn quote_for_shell(value: &[u8]) -> Vec<u8> {
     let mut quoted = vec![b'\''];
     for &byte in value {
         match byte {

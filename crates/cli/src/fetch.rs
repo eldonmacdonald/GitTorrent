@@ -81,7 +81,7 @@ pub fn remember(repo: &Repo, official: &State, records: &Records) -> io::Result<
 
 /// Returns the last state that was remembered. If that is damaged, there is none,
 /// because it only saves time.
-fn load(repo: &Repo, id: RepoId) -> io::Result<Option<State>> {
+pub fn load(repo: &Repo, id: RepoId) -> io::Result<Option<State>> {
     let path = path(repo, id)?;
     match fs::read(&path) {
         Ok(bytes) => {
@@ -106,13 +106,20 @@ pub fn hashes(state: &State) -> Vec<&str> {
 /// there is nothing new, git asks for the same as for `git ls-remote`, so only its
 /// own command tells.
 pub fn is_fetch() -> bool {
+    git_command("fetch").is_some()
+}
+
+/// Returns the whole command, such as `git push origin main`, if git runs this program
+/// for the `git push` or other subcommand with this name. Each part ends with a zero
+/// byte.
+pub fn git_command(name: &str) -> Option<Vec<u8>> {
     // Between that command and this program is `git remote-gittorrent`.
     let parent = std::os::unix::process::parent_id();
-    let runs_fetch = |process: u32| {
-        let command = fs::read(format!("/proc/{process}/cmdline"));
-        command.is_ok_and(|command| subcommand(&command) == Some(b"fetch"))
+    let command = |process: u32| {
+        let command = fs::read(format!("/proc/{process}/cmdline")).ok()?;
+        (subcommand(&command) == Some(name.as_bytes())).then_some(command)
     };
-    runs_fetch(parent) || parent_of(parent).is_some_and(runs_fetch)
+    command(parent).or_else(|| command(parent_of(parent)?))
 }
 
 fn parent_of(process: u32) -> Option<u32> {

@@ -19,8 +19,9 @@ use tokio::runtime::{Builder, Runtime};
 
 use crate::common::{Network, Node};
 
-/// How long a peer takes for each chunk.
-pub const PER_CHUNK: Duration = Duration::from_millis(30);
+/// How long a peer takes for each chunk. This is far longer than a busy computer needs for
+/// the rest, but four chunks still arrive before a node takes the peer for stuck.
+pub const PER_CHUNK: Duration = Duration::from_millis(150);
 
 /// Serves what someone else's node has stored.
 struct Slow {

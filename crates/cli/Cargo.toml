@@ -21,7 +21,7 @@ gittorrent-net = { path = "../net" }
 # Arti uses it too.
 humantime = "2"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-rustix = { version = "1.1.7", features = ["event", "process", "termios", "time"] }
+rustix = { version = "1.1.7", features = ["event", "process", "system", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -64,11 +64,23 @@ name = "key"
 required-features = ["test-transport"]
 
 [[test]]
+name = "links"
+required-features = ["test-transport"]
+
+[[test]]
 name = "parallel"
 required-features = ["test-transport"]
 
 [[test]]
 name = "push"
+required-features = ["test-transport"]
+
+[[test]]
+name = "sanitize"
+required-features = ["test-transport"]
+
+[[test]]
+name = "scrub"
 required-features = ["test-transport"]
 
 [[test]]
@@ -93,4 +105,8 @@ required-features = ["test-transport"]
 
 [[test]]
 name = "unseed"
+required-features = ["test-transport"]
+
+[[test]]
+name = "warnings"
 required-features = ["test-transport"]

@@ -10,7 +10,7 @@ GitTorrent runs on Linux. On Ubuntu:
 2. Install Rust 1.92 or newer, following <https://rustup.rs>.
 3. Install the lint tool: `rustup component add clippy`
 4. Install the vulnerability checker: `cargo install cargo-audit --locked`
-5. Install what the test nodes need: `sudo apt install passt nftables tcpdump curl`
+5. Install what the test nodes need: `sudo apt install passt nftables tcpdump curl git-lfs`
 
 Build GitTorrent, and let this terminal find the program:
 
@@ -3668,3 +3668,590 @@ Open [dht-experiment.md](dht-experiment.md). Expected: it has the results of a f
 ### No release contains it
 
 `scripts/check.sh --self-test` from US-42 adds the experiment to a release build of a temporary copy of the project. Expected: it prints `caught      the DHT experiment in a release build`.
+
+## US-30: Warn about links that bypass Tor
+
+These steps use alice and bob from US-43, and need `git-lfs`. The servers at `example.com` don't exist, but `scripts/dev-net.sh traffic` would still show an attempt to look them up. All of this is also tested automatically, by `submodules_and_lfs_files_never_bypass_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/links.rs`. Start with:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+### Share a repo that uses Git LFS
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. In it, turn on Git LFS and share a small repo, which the next one uses as a submodule:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git lfs install --skip-repo
+git init library
+cd library
+echo library > file
+git add file
+git commit -m library
+gittorrent init
+cd ~
+```
+
+Then create a repo with an LFS file, that submodule, and one at an ordinary URL. In the second command, replace `<library-url>` with the URL that `init` has just printed. Keep the quotes.
+
+```
+git init repo && cd repo
+git config -f .gitmodules submodule.library.url '<library-url>'
+git config -f .gitmodules submodule.library.path library
+git config -f .gitmodules submodule.website.url https://example.com/website.git
+git config -f .gitmodules submodule.website.path website
+commit=$(git -C ../library rev-parse main)
+git update-index --add --cacheinfo 160000,$commit,library --cacheinfo 160000,$commit,website
+git lfs track '*.bin'
+git config -f .lfsconfig lfs.url https://lfs.example.com/repo
+head -c 100000 /dev/urandom > large.bin
+git add .gitattributes .gitmodules .lfsconfig large.bin
+git commit -m first
+gittorrent init
+```
+
+Expected: the output of `init` contains this line:
+
+```
+This repo uses Git LFS. The LFS files themselves are not shared, only the small text pointers to them.
+```
+
+### A clone that would fetch the submodules stops
+
+In another terminal, open one as bob with `scripts/dev-net.sh shell bob`. Use the URL of alice's second repo, in quotes:
+
+```
+git lfs install --skip-repo
+git clone --recurse-submodules '<url>' copy; echo $?
+ls copy
+```
+
+Expected: this error and `128`. `ls` finds no folder `copy`.
+
+```
+error: --recurse-submodules would fetch these submodules directly, without Tor, which shows your IP address to the server:
+  https://example.com/website.git (in website)
+Clone the repo without that option instead
+```
+
+### A clone warns, and gets only pointers
+
+```
+git clone '<url>' copy; echo $?
+cat copy/large.bin
+```
+
+Expected: `0`, after output that contains these lines. The last one is the command for the next step. The library's own URL isn't in either warning.
+
+```
+warning: this repo has submodules at ordinary URLs. Git would fetch them directly, without Tor, which shows your IP address to the server:
+  https://example.com/website.git (in website)
+warning: this repo keeps files at ordinary URLs with Git LFS. It would download them directly, without Tor, which shows your IP address to the server:
+  https://lfs.example.com/repo
+LFS downloads are now off in this repo, so those files stay small text pointers. To download them anyway, run: git lfs pull --exclude=
+This repo has submodules that are shared with GitTorrent too. To fetch them, go to the new folder and run: git -c protocol.allow=never -c protocol.gittorrent.allow=always submodule update --init -- library
+```
+
+The file `large.bin` is only a pointer:
+
+```
+version https://git-lfs.github.com/spec/v1
+oid sha256:208423308b883c3da0cd3f2f2d6f3fa0aadcb146d1412f579757124c021ca0f1
+size 100000
+```
+
+### Fetch the GitTorrent submodule
+
+```
+cd copy
+git -c protocol.allow=never -c protocol.gittorrent.allow=always submodule update --init -- library; echo $?
+cat library/file
+ls website
+```
+
+Expected: git clones the library through Tor and prints `Submodule path 'library': checked out` with a hash, then `0`. The file contains `library`, and the folder `website` is empty.
+
+To see that a repo with only GitTorrent submodules causes no warning, share one as alice:
+
+```
+cd ~
+git init only && cd only
+git config -f .gitmodules submodule.library.url '<library-url>'
+git config -f .gitmodules submodule.library.path library
+git update-index --add --cacheinfo 160000,$(git -C ../library rev-parse main),library
+git add .gitmodules
+git commit -m only
+gittorrent init
+```
+
+Clone it as bob with `cd ~; git clone '<url>' only`. Expected: no line starts with `warning:`. The command to fetch the submodule ends with `submodule update --init`, and works in the folder `only`.
+
+### A push stops before LFS uploads anything
+
+In alice's terminal, add another submodule and push:
+
+```
+cd ~/repo
+git config -f .gitmodules submodule.docs.url ssh://docs.example.com/docs
+git config -f .gitmodules submodule.docs.path docs
+git add .gitmodules
+git commit -m second
+git push origin main; echo $?
+```
+
+Expected: this error, and `128`:
+
+```
+error: Git LFS is set up in this repo. It would now upload files directly, without Tor, which shows your IP address to its server. GitTorrent doesn't share LFS files, only the small text pointers to them. To push without uploading files, run: GIT_LFS_SKIP_PUSH=1 git push origin main
+```
+
+Run the command that it names:
+
+```
+GIT_LFS_SKIP_PUSH=1 git push origin main; echo $?
+```
+
+Expected: `Published the official state number 2.` and, at the end, `0`.
+
+### A fetch warns only about what is new
+
+In bob's terminal:
+
+```
+cd ~/copy
+git pull; echo $?
+git fetch; echo $?
+```
+
+Expected: `git pull` prints this warning and `0`. It doesn't repeat the older URLs. `git fetch` prints no warning.
+
+```
+warning: this repo has submodules at ordinary URLs. Git would fetch them directly, without Tor, which shows your IP address to the server:
+  ssh://docs.example.com/docs (in docs)
+```
+
+### Nothing has bypassed Tor
+
+In a normal terminal:
+
+```
+for node in alice bob; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing. To see that an attempt would have been listed, run the command from bob's warning in his terminal:
+
+```
+git lfs pull --exclude=; echo $?
+```
+
+Expected: an error, because there is no such server, and a number other than 0. `scripts/dev-net.sh traffic bob | grep -v ' TCP *yes '` now lists `10.77.0.1:53 (DNS)`.
+
+### Init never completes a partial clone
+
+In alice's terminal, make a partial clone of an ordinary repo. This connects to GitHub without Tor:
+
+```
+cd ~
+git clone --filter=blob:none https://github.com/octocat/Hello-World.git partial
+```
+
+In a normal terminal, run `scripts/dev-net.sh traffic alice | grep -v ' TCP *yes '`. Expected: at least one lookup and one connection to port 443.
+
+In alice's terminal:
+
+```
+cd partial
+gittorrent init; echo $?
+```
+
+Expected: an error that contains `If it was cloned with --filter, clone it again without that and share the new clone`, then `1`. In a normal terminal, the `traffic` command from before prints exactly the same lines again.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-21: Block identifying commits
+
+These steps use alice, bob and the test peer from US-43 and US-44. All of this is also tested automatically, by `identifying_commits_are_never_published_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/sanitize.rs`. Start with:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+### Share a repo with its original history
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. Her global settings have a real name and a signing key, and her time zone is India's:
+
+```
+export TZ=Asia/Kolkata
+ssh-keygen -q -t ed25519 -N '' -C real-key -f ~/key
+git config --global user.name 'Real Name'
+git config --global user.email real@example.com
+git config --global gpg.format ssh
+git config --global user.signingKey ~/key
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+gittorrent init
+```
+
+This publishes the first commit as it is, with the name `Real Name` and an exact time.
+
+In a normal terminal, run the test peer with the URL that `init` printed, in quotes, and leave it running:
+
+```
+scripts/dev-net.sh testpeer '<url>'
+```
+
+Alice's node gives each push to the addresses in the remote's URL. So once the test peer prints its own URL, add the address in that to alice's remote, in her terminal:
+
+```
+git remote set-url origin '<url>&peer=<address of the test peer>'
+```
+
+### Make commits that reveal something
+
+As alice, make one with another name, one with an exact time, and one that is also signed. The hook from US-20 would hide the time and remove the signature, so the last two turn it off:
+
+```
+git -c author.name='Real Name' -c author.email=real@example.com commit --allow-empty -m name
+git -c core.hooksPath=/dev/null commit --allow-empty -m time
+git -c core.hooksPath=/dev/null commit --allow-empty -S -m signature
+```
+
+Then merge a signed tag:
+
+```
+git switch -c topic
+git commit --allow-empty -m topic
+git -c committer.name='Real Name' -c committer.email=real@example.com tag -s v1 -m 'version 1'
+git switch main
+git merge --no-ff -m merge v1
+git log -1 --format=fuller
+git cat-file commit HEAD
+```
+
+Expected: `git log` shows only alice's GitTorrent name and midnight UTC for the merge. `git cat-file` also shows the whole tag, with a line such as ` tagger Real Name <real@example.com> 1798737155 +0530` and a signature.
+
+### The push is rejected, and changes nothing
+
+As alice:
+
+```
+git log --all > ~/before; git ls-remote origin >> ~/before
+git push origin main v1; echo $?
+git log --all > ~/after; git ls-remote origin >> ~/after
+cmp ~/before ~/after && echo unchanged
+```
+
+Expected, with other hashes. The commit `topic` is new too, but shows nothing, so it isn't listed. After the first error, git prints one of its own, then `1`. The last line is `unchanged`.
+
+```
+error: nothing was published, because these commits and tags show more about you than your GitTorrent name:
+  commit ca25cf727b8e (name): another name or email: Real Name <real@example.com>
+  commit 8e2df1defe5e (time): an exact time, the timezone +0530
+  commit f1216f159144 (signature): an exact time, the timezone +0530, a signature
+  commit 75b50dd9995c (merge): the signed tag that was merged
+  tag v1 (43fdc557bb3b): another name or email: Real Name <real@example.com>, an exact time, the timezone +0530, a signature
+To clean them, run: gittorrent scrub
+```
+
+US-22 tests `gittorrent scrub`. The test peer has printed nothing since its URL.
+
+### Stashes and notes are refused
+
+As alice:
+
+```
+echo two > file
+git stash
+git notes add -m note
+git push origin refs/stash; echo $?
+git push origin refs/notes/commits; echo $?
+```
+
+Expected: both pushes print `1`, after a line that starts with ` ! [remote rejected]` and ends with `(only branches and tags can be published)`. Patches are accepted from US-14 on.
+
+### New, clean commits are accepted
+
+As alice, go back to the published commit, and make a new one:
+
+```
+git reset --hard HEAD~4
+git commit --allow-empty -m clean
+git push origin main; echo $?
+```
+
+Expected: `Published the official state number 2.` and, at the end, `0`, although the first commit still has another name and an exact time. The test peer now prints `Received`, a number and `-offer:`, with `number: 2` below it. It doesn't download what it is offered, so the push also says that only this computer has the update.
+
+Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
+
+```
+git clone '<url>' copy
+git -C copy log --format='%an <%ae>, %ad: %s'
+```
+
+Expected, with alice's fingerprint and other dates:
+
+```
+Alice <rngki2mxiikz7k7bj7k32w27ikbaglqkgidyldxo6jurwb3zrlzq@gittorrent.invalid>, Thu Dec 31 00:00:00 2026 +0000: clean
+Real Name <real@example.com>, Thu Dec 31 22:41:48 2026 +0530: first
+```
+
+### Clean up
+
+Close the terminals, and stop the test peer with Ctrl+C. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-22: Scrub commits
+
+These steps use alice and bob from US-43. All of this is also tested automatically, by `scrubbed_commits_are_accepted_and_show_nothing_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/scrub.rs`. Start with:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+### Make a push that is rejected
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`. As in US-21, she has a real name, a signing key and India's time zone, and shares a repo with its original history:
+
+```
+export TZ=Asia/Kolkata
+ssh-keygen -q -t ed25519 -N '' -C real-key -f ~/key
+git config --global user.name 'Real Name'
+git config --global user.email real@example.com
+git config --global gpg.format ssh
+git config --global user.signingKey ~/key
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+gittorrent init
+gittorrent scrub
+```
+
+Expected: the last command prints `There is nothing to scrub: no unpublished commit or tag here shows more about you than your GitTorrent name.` The first commit shows a lot, but it is published already.
+
+Then make a signed commit with another name and an exact time, a clean commit on top of it, and a merge of a signed tag:
+
+```
+git switch -c topic
+echo two > topic
+git add topic
+git -c core.hooksPath=/dev/null -c author.name='Real Name' -c author.email=real@example.com commit -S -m revealing
+git commit --allow-empty -m clean
+git tag -s v1 -m 'version 1'
+git switch main
+git merge --no-ff -m merge v1
+git push origin main v1; echo $?
+```
+
+Expected: the push names the commits `revealing` and `merge` and the tag `v1`, says `To clean them, run: gittorrent scrub`, and prints `1`.
+
+### Scrub them
+
+As alice, leave some changes uncommitted. Then note how everything is now, and scrub:
+
+```
+echo three > file
+echo four > staged
+git add staged
+git rev-parse main topic v1 > ~/old
+git log --topo-order --format=%B main > ~/before; git status >> ~/before; git diff HEAD >> ~/before
+gittorrent scrub
+git log --topo-order --format=%B main > ~/after; git status >> ~/after; git diff HEAD >> ~/after
+cmp ~/before ~/after && echo unchanged
+```
+
+Expected, with other hashes. The commit `clean` is listed too, because it builds on one that changed. `first` isn't. The last line is `unchanged`, so the messages and the uncommitted changes are the same as before.
+
+```
+Cleaned these commits and tags, which have new hashes now:
+  commit 4a54c38e4b06 -> 59d2ea0f8ed9 (revealing)
+  commit 1cd4c5d63ea6 -> 7c5d2f5c2bd5 (clean)
+  commit 0f5a34ad1b6c -> 2f0f4ad25ae1 (merge)
+  tag v1 (b39a7bbe2b0f -> 5fd1ef2f9b0e)
+Their files and messages are the same. To publish them, push again.
+unchanged
+```
+
+Compare the old commits with the new ones, look at what the new ones show, and scrub again:
+
+```
+paste -d ' ' ~/old <(git rev-parse main topic v1) | while read old new; do git diff $old $new; done
+git cat-file commit main
+git cat-file commit topic~
+git cat-file tag v1
+gittorrent scrub
+```
+
+Expected: `git diff` prints nothing. The two commits and the tag show only alice's GitTorrent name and times that end in `+0000`, with no `gpgsig`, `mergetag` or `BEGIN SSH SIGNATURE`. The last command says that there is nothing to scrub.
+
+### The push is accepted
+
+As alice:
+
+```
+git push origin main v1; echo $?
+git log --format='%H %an: %s'
+```
+
+Expected: `Published the official state number 2.` and, at the end, `0`. The commit `first` still has the name `Real Name`.
+
+Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
+
+```
+git clone '<url>' copy
+git -C copy log --format='%H %an: %s'
+```
+
+Expected: the same lines as for alice.
+
+### Where it refuses
+
+As alice, in a repo that isn't shared, and in the middle of a rebase:
+
+```
+git init ~/other
+cd ~/other
+gittorrent scrub; echo $?
+cd ~/repo
+git stash
+git -c sequence.editor='echo break >' rebase -i HEAD~1
+gittorrent scrub; echo $?
+git rebase --abort
+git stash pop
+```
+
+Expected: both print an error, then `1`. The first says that this repo has no GitTorrent remote, and the second that `git rebase or git am has stopped halfway here`.
+
+### Clean up
+
+Close the terminals. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-23: Warn about identifying content
+
+These steps use alice and bob from US-43. On alice's node, both the username and the computer's name are `alice`, and the home folder is `/tmp/gittorrent-dev-net/alice/home`. All of this is also tested automatically, by `a_push_asks_before_it_shows_identifying_text_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/warnings.rs`. Start with:
+
+```
+scripts/dev-net.sh start alice
+scripts/dev-net.sh start bob
+```
+
+### Make commits that reveal something
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+git commit --allow-empty -m first
+gittorrent init
+```
+
+Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
+
+```
+git ls-remote '<url>'
+```
+
+Then, as alice, give the username and the computer's name different values, so that the warnings for them can be told apart. Make a commit with an email address, the home folder and the computer's name in added lines, the username in a filename, and an email address and a trailer in the message:
+
+```
+export USER=real-user LOGNAME=real-user
+echo 'mail real@example.com' > file
+echo "see $HOME/notes" >> file
+echo 'made on alice' >> file
+echo x > notes-of-real-user.txt
+git add .
+git commit -m revealing -m 'Ask me@example.com' --trailer 'Co-authored-by: Real Name <name@example.com>'
+```
+
+Make another one with nothing but her GitTorrent name and address:
+
+```
+us="Alice <$(git config user.email)>"
+echo "by $us" > clean
+git add clean
+git commit -m clean -m "By $us" --trailer "Reviewed-by: $us"
+```
+
+### The push asks first
+
+As alice, push, and type `no`:
+
+```
+git push origin main; echo $?
+```
+
+Expected, with another hash. The commit `clean` isn't listed. After the last error, git prints one of its own, then `1`.
+
+```
+warning: these commits and tags contain text that can show who you are:
+  commit 3f0c1f6a3a0e (revealing):
+    added line file:2: your home folder /tmp/gittorrent-dev-net/alice/home
+    filename notes-of-real-user.txt: your username real-user
+    added line file:3: this computer's name alice
+    message, line 5: the identity trailer Co-authored-by: Real Name <name@example.com>
+    message, line 3: the email address me@example.com
+    added line file:1: the email address real@example.com
+Another commit on top can't hide it, because the older ones are published too. To change the newest commit, run: git commit --amend. To change older ones, run: git rebase --interactive
+To publish all of this anyway, type yes: no
+error: the answer wasn't 'yes', so nothing was published
+```
+
+Push again and just press Enter. Expected: the same. Then push without a terminal:
+
+```
+setsid --wait git push origin main; echo $?
+```
+
+Expected: the same warning, but no question. Instead, it says `error: nothing was published, because there is no terminal to ask in whether to go on. To be asked, run this push in a terminal`. At the end is `1`.
+
+As bob, run `git ls-remote '<url>'` again. Expected: the same hashes as before.
+
+### After a yes, it is published
+
+As alice, run `git push origin main; echo $?` once more, and type `yes`. Expected: `Published the official state number 2.` and, at the end, `0`. As bob, `git ls-remote '<url>'` now prints the hash that `git rev-parse main` prints as alice.
+
+What is published causes no more warnings. As alice:
+
+```
+git commit --allow-empty -m more
+git push origin main; echo $?
+```
+
+Expected: `0`, without a warning or a question.
+
+### Clean up
+
+Close the terminals. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```

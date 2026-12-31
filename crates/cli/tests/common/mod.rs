@@ -171,8 +171,26 @@ impl Node {
         run(self.command("git", dir).args(args))
     }
 
+    /// Runs git with a name, email and date that a push accepts, also in a repo that
+    /// isn't shared yet. Without an identity, only the date is set.
+    pub fn git_cleanly(&self, dir: &Path, args: &[&str]) -> String {
+        let mut git = self.command("git", dir);
+        for role in ["AUTHOR", "COMMITTER"] {
+            git.env(format!("GIT_{role}_DATE"), "2026-01-01T00:00:00Z");
+            if self.data_dir().join("identity").exists() {
+                let email = format!("{}@gittorrent.invalid", self.fingerprint());
+                git.env(format!("GIT_{role}_NAME"), self.nickname());
+                git.env(format!("GIT_{role}_EMAIL"), email);
+            }
+        }
+        let (ok, output, error) = run(git.args(args));
+        assert!(ok, "git {args:?}: {error}");
+        output
+    }
+
     /// Creates a git repo with one commit on `main`, tagged `v1`, and a branch
-    /// `side` with one more commit, tagged `v2`. `main` is checked out.
+    /// `side` with one more commit, tagged `v2`. `main` is checked out. Only the commit
+    /// on `side` can be pushed later, because the other one has an exact time.
     pub fn repo(&self, name: &str) -> PathBuf {
         self.repo_with(name, &["init"])
     }
@@ -184,7 +202,7 @@ impl Node {
         self.git(&dir, &["commit", "--allow-empty", "--message=one"]);
         self.git(&dir, &["tag", "v1"]);
         self.git(&dir, &["switch", "--create", "side"]);
-        self.git(&dir, &["commit", "--allow-empty", "--message=two"]);
+        self.git_cleanly(&dir, &["commit", "--allow-empty", "--message=two"]);
         self.git(&dir, &["tag", "v2"]);
         self.git(&dir, &["switch", "main"]);
         dir
@@ -205,11 +223,20 @@ impl Node {
     }
 
     pub fn fingerprint(&self) -> String {
+        self.identity("Fingerprint: ")
+    }
+
+    pub fn nickname(&self) -> String {
+        self.identity("Nickname: ")
+    }
+
+    /// What follows this in the output of `gittorrent identity show`.
+    fn identity(&self, name: &str) -> String {
         let mut command = self.command(GITTORRENT, self.home.path());
         let (ok, output, error) = run(command.args(["identity", "show"]));
         assert!(ok, "{error}");
-        let fingerprint = output.lines().find_map(|l| l.strip_prefix("Fingerprint: "));
-        fingerprint.expect(&output).to_owned()
+        let value = output.lines().find_map(|line| line.strip_prefix(name));
+        value.expect(&output).trim().to_owned()
     }
 
     pub fn share(&self, dir: &Path, args: &[&str]) -> String {
@@ -276,6 +303,43 @@ impl Drop for Node {
     }
 }
 
+/// The time at which `git_as` makes something.
+const MIDNIGHT: &str = "2026-01-01T00:00:00Z";
+
+pub fn hash(node: &Node, repo: &Path, name: &str) -> String {
+    node.git(repo, &["rev-parse", name]).trim().to_owned()
+}
+
+/// Runs git without the hook that hides times, and with these variables.
+pub fn git_as(node: &Node, repo: &Path, variables: &[(&str, &str)], args: &[&str]) {
+    let mut git = node.command("git", repo);
+    git.env("GIT_AUTHOR_DATE", MIDNIGHT)
+        .env("GIT_COMMITTER_DATE", MIDNIGHT)
+        .envs(variables.iter().copied())
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args);
+    let output = git.output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+/// Makes git able to sign, but only if it is asked to.
+pub fn create_signing_key(node: &Node) {
+    let key = node.home.path().join("key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "real-key", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    for (setting, value) in [
+        ("gpg.format", "ssh"),
+        ("user.signingKey", key.to_str().unwrap()),
+    ] {
+        let set = ["config", "--global", setting, value];
+        node.git(node.home.path(), &set);
+    }
+}
+
 /// Whether nothing of a process is left but its exit status, which its parent may
 /// not have asked for yet. Until its last thread ends, it keeps its files locked
 /// and its sockets open.
@@ -317,12 +381,23 @@ impl Watched {
     /// Waits until two peers are sending chunks at once and at least 20% has arrived.
     pub fn wait_until_partway(&mut self) {
         while self.percent() < 20 || !self.shown.contains("from 2 peers at once") {
-            let mut part = [0; 1000];
-            let count = self.stderr.read(&mut part).unwrap();
-            assert!(count > 0, "it ended too early: {}", self.shown);
-            self.shown += &String::from_utf8_lossy(&part[..count]);
+            self.read_more();
         }
         assert!(self.percent() < 90, "{}", self.shown);
+    }
+
+    /// Waits until all chunks have arrived.
+    pub fn wait_until_downloaded(&mut self) {
+        while self.percent() < 100 {
+            self.read_more();
+        }
+    }
+
+    fn read_more(&mut self) {
+        let mut part = [0; 1000];
+        let count = self.stderr.read(&mut part).unwrap();
+        assert!(count > 0, "it ended too early: {}", self.shown);
+        self.shown += &String::from_utf8_lossy(&part[..count]);
     }
 
     fn percent(&self) -> usize {

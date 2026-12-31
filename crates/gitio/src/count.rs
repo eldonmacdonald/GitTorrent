@@ -1,4 +1,4 @@
-//! Counts the commits in packs, without a git repo to add them to. New packs build
+//! Counts and lists the commits in packs, without a git repo to add them to. New packs build
 //! on older ones, so git itself could read them only together with all of those.
 
 use std::collections::{HashMap, HashSet};
@@ -24,13 +24,7 @@ pub fn count_commits(
     old: &[&str],
 ) -> io::Result<usize> {
     let is_sha256 = new.iter().any(|hash| hash.len() == 64);
-    let mut objects = Objects {
-        is_sha256,
-        known: HashMap::new(),
-    };
-    for pack in packs {
-        objects.read_pack(BufReader::new(pack?))?;
-    }
+    let objects = Objects::read(packs, is_sha256)?;
 
     let mut commits = 0;
     let mut seen: HashSet<_> = old.iter().map(|&hash| hash.to_owned()).collect();
@@ -46,6 +40,15 @@ pub fn count_commits(
         }
     }
     Ok(commits)
+}
+
+/// Returns the hashes of all commits and tags in these packs. A pack can build on those
+/// before it.
+pub fn list_commits_and_tags(
+    packs: impl IntoIterator<Item = io::Result<File>>,
+    is_sha256: bool,
+) -> io::Result<HashSet<String>> {
+    Ok(Objects::read(packs, is_sha256)?.known.into_keys().collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +95,20 @@ enum Stored {
 }
 
 impl Objects {
+    fn read(
+        packs: impl IntoIterator<Item = io::Result<File>>,
+        is_sha256: bool,
+    ) -> io::Result<Self> {
+        let mut objects = Self {
+            is_sha256,
+            known: HashMap::new(),
+        };
+        for pack in packs {
+            objects.read_pack(BufReader::new(pack?))?;
+        }
+        Ok(objects)
+    }
+
     /// Reads a pack, whose format `git help format-pack` describes.
     fn read_pack(&mut self, pack: impl BufRead) -> io::Result<()> {
         let mut pack = Counted { pack, position: 0 };
@@ -133,7 +150,7 @@ impl Objects {
                 }
                 Stored::Other => unreachable!("it doesn't matter"),
             };
-            let hash = self.hash(&object);
+            let hash = hash_object(object.kind == Kind::Tag, &object.content, self.is_sha256);
             positions.insert(start, hash.clone());
             self.known.insert(hash, object);
         }
@@ -183,19 +200,17 @@ impl Objects {
         // Git writes the base first, so an unknown one is a file or folder.
         Ok((base.map_or(Stored::Other, Stored::Difference), size))
     }
+}
 
-    fn hash(&self, object: &Object) -> String {
-        let kind = match object.kind {
-            Kind::Commit => "commit",
-            Kind::Tag => "tag",
-        };
-        let header = format!("{kind} {}\0", object.content.len());
-        let parts = [header.as_bytes(), &object.content];
-        if self.is_sha256 {
-            HEXLOWER.encode(&Sha256::digest(parts.concat()))
-        } else {
-            HEXLOWER.encode(&Sha1::digest(parts.concat()))
-        }
+/// The hash that git gives a commit or tag with this content.
+pub(crate) fn hash_object(is_tag: bool, content: &[u8], is_sha256: bool) -> String {
+    let kind = if is_tag { "tag" } else { "commit" };
+    let header = format!("{kind} {}\0", content.len());
+    let parts = [header.as_bytes(), content];
+    if is_sha256 {
+        HEXLOWER.encode(&Sha256::digest(parts.concat()))
+    } else {
+        HEXLOWER.encode(&Sha1::digest(parts.concat()))
     }
 }
 
@@ -379,6 +394,32 @@ mod tests {
         assert_eq!(count(0..0, &[&first], &[&second]), 0);
         // What was dropped again doesn't count.
         assert_eq!(count(1..3, &[&second], &[&first]), 30);
+    }
+
+    #[test]
+    fn lists_everything_that_was_ever_in_the_packs() {
+        for format in ["sha1", "sha256"] {
+            let dir = TempDir::new().unwrap();
+            let dir = dir.path();
+            git(dir, &["init", "--object-format", format]);
+            commit(dir, "one");
+            let first = head(dir);
+            let mut packs = vec![new_pack(dir, &[&first], &[])];
+            commit_many(dir, 30);
+            git(dir, &["tag", "--annotate", "v1", "--message=v1"]);
+            let tag = git(dir, &["rev-parse", "v1"]);
+            packs.push(new_pack(dir, &[&tag], &[&first]));
+            assert!(differences(dir, &mut packs[1]) > 0);
+            // Nobody has this one.
+            commit(dir, "new");
+
+            let listed = list_commits_and_tags(packs.into_iter().map(Ok), format == "sha256");
+            let expected = git(dir, &["rev-list", "v1"]);
+            let mut expected: HashSet<_> = expected.lines().map(str::to_owned).collect();
+            expected.insert(tag);
+            assert_eq!(listed.unwrap(), expected);
+        }
+        assert!(list_commits_and_tags([Err(damaged())], false).is_err());
     }
 
     #[test]

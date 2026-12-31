@@ -15,8 +15,8 @@ use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::protocol::{MAX_MANIFEST, MAX_RECORDS};
 
-use crate::passphrase;
 use crate::seed::{self, Copies};
+use crate::{commits, fetch, passphrase, warnings};
 
 /// A change to one branch or tag that the user asked git for.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub fn push(
 ) -> Result<Pushed, Box<dyn Error>> {
     let id = url.repo;
     let proven = official.prove(id)?;
-    LockedIdentity::load(data_dir)?
+    let identity = LockedIdentity::load(data_dir)?
         .filter(|identity| proven.maintainers.contains(&identity.profile().key))
         .ok_or("you aren't a maintainer of this repo, so you can't change its branches and tags. To share your own version as a new repo, remove this remote, then run: gittorrent init")?;
     let store = Store::new(data_dir);
@@ -111,6 +111,14 @@ pub fn push(
             refused,
         });
     }
+    let published = fetch::hashes(&proven.state);
+    // The user's repo may not have what others already published.
+    let mut wanted: Vec<_> = refs.values().map(String::as_str).collect();
+    wanted.retain(|hash| !published.contains(hash));
+    let new = repo.new_commits_and_tags(&wanted, &published)?;
+    commits::check_new(&store, identity.profile(), &new, &proven.state)?;
+    let profile = identity.profile();
+    warnings::confirm(repo, &store, profile, &new, &proven.state, options.dry_run)?;
     if options.dry_run || refs == proven.state.refs {
         return Ok(Pushed {
             number: None,
@@ -125,10 +133,6 @@ pub fn push(
     // It has no name, so nothing is left behind if this is stopped.
     let mut pack =
         tempfile::tempfile_in(data_dir).map_err(|e| describe(e, "can't write to", data_dir))?;
-    let published: Vec<_> = proven.state.refs.values().map(String::as_str).collect();
-    // The user's repo may not have what others already published.
-    let mut wanted: Vec<_> = refs.values().map(String::as_str).collect();
-    wanted.retain(|hash| !published.contains(hash));
     let has_new = !wanted.is_empty() && repo.write_new_pack(&wanted, &published, &pack)?;
     let mut state = State {
         number: proven.state.number + 1,

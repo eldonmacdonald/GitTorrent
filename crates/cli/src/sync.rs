@@ -730,11 +730,12 @@ mod tests {
                 transport: Arc::new(loopback(dir, node)),
                 monitor: Arc::default(),
                 waits: Waits {
-                    retry: Duration::from_millis(100),
+                    retry: Duration::from_secs(1),
                     pause: Duration::from_millis(10),
-                    slow: Duration::from_millis(50),
-                    stall: Duration::from_millis(200),
-                    give_up: Duration::from_millis(500),
+                    // Long enough that a busy computer doesn't look like a peer that is stuck.
+                    slow: Duration::from_millis(500),
+                    stall: Duration::from_millis(1500),
+                    give_up: Duration::from_secs(4),
                 },
                 times: Times::NORMAL,
                 syncs: Mutex::default(),

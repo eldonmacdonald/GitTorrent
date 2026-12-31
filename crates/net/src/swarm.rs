@@ -447,11 +447,12 @@ mod tests {
     use crate::transport::{Host, Network};
 
     const WAITS: Waits = Waits {
-        retry: Duration::from_millis(500),
+        retry: Duration::from_secs(1),
         pause: Duration::from_millis(10),
-        slow: Duration::from_millis(50),
-        stall: Duration::from_millis(200),
-        give_up: Duration::from_secs(1),
+        // Long enough that a busy computer doesn't look like a peer that is stuck.
+        slow: Duration::from_millis(500),
+        stall: Duration::from_millis(1500),
+        give_up: Duration::from_secs(4),
     };
 
     #[derive(Clone)]
