@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::protocol::{self, Error};
+use crate::protocol::{self, Error, Source};
 use crate::transport::Transport;
 
 /// How long to keep trying to reach other nodes, or to be reached by them.
@@ -47,23 +47,49 @@ impl Default for Waits {
     }
 }
 
+/// How often to offer a peer the same state, if it accepts but then doesn't have it.
+const MAX_OFFERS: usize = 3;
+
+/// What `fetch_records` got.
+#[derive(Debug)]
+pub struct Fetched {
+    pub records: Records,
+    /// The state that they prove.
+    pub state: State,
+    /// Those who gave genuine records, even if they were older.
+    pub answered: Vec<OnionAddress>,
+    /// Others who share the repo, according to them.
+    pub others: Vec<OnionAddress>,
+}
+
 /// Asks every peer in the URL at once, and returns the genuine records with the
-/// highest state number, along with that state. Once one peer has answered, the
-/// others have only `waits.slow` left, since they may be offline. If there are no
-/// genuine records, it returns the reason to tell the user.
+/// highest state number. Once one peer has answered, the others have only
+/// `waits.slow` left, since they may be offline. If there are no genuine records, it
+/// returns the reason to tell the user.
 pub async fn fetch_records(
     transport: &impl Transport,
     url: &RepoUrl,
     waits: Waits,
-) -> Result<(Records, State), String> {
+) -> Result<Fetched, String> {
     let mut peers = Peers::new(url)?;
-    let wanted = WantedRecords(url.repo);
+    let wanted = WantedRecords {
+        repo: url.repo,
+        wait_for_peers: Some(waits.slow),
+    };
     let mut asking = peers.start_asking(transport, waits, &wanted);
     let mut until = Instant::now() + waits.give_up;
     let mut newest: Option<(Records, State)> = None;
+    let (mut answered, mut others) = (Vec::new(), Vec::new());
     while let Ok(Some((peer, result))) = timeout_at(until, asking.next()).await {
         match result {
-            Some(Ok((_, answer))) => {
+            Some(Ok((_, (answer, known)))) => {
+                answered.push(peer);
+                match known {
+                    Ok(known) => others.extend(known),
+                    // Its records are still good.
+                    Err(Error::Connection(_)) => {}
+                    Err(error) => transport.report(Some(peer), &error.to_string()),
+                }
                 let is_newer = |(_, newest): &(Records, State)| answer.1.number > newest.number;
                 if newest.is_none() {
                     until = until.min(Instant::now() + waits.slow);
@@ -76,7 +102,117 @@ pub async fn fetch_records(
             None => {}
         }
     }
-    newest.ok_or_else(|| peers.why_nobody_answered(transport))
+    let (records, state) = newest.ok_or_else(|| peers.why_nobody_answered(transport))?;
+    Ok(Fetched {
+        records,
+        state,
+        answered,
+        others,
+    })
+}
+
+/// Asks a peer who else shares a repo, after telling it this node's own address, if that
+/// is given. Returns `None` if the peer can't be reached.
+pub async fn find_peers(
+    transport: &impl Transport,
+    peer: OnionAddress,
+    repo: RepoId,
+    own: Option<OnionAddress>,
+    waits: Waits,
+) -> Option<Result<Vec<OnionAddress>, Error>> {
+    let wanted = WantedPeers { repo, own };
+    let asked = timeout(waits.give_up, ask(transport, peer, waits, &wanted)).await;
+    Some(asked.ok()??.map(|(_, peers)| peers))
+}
+
+/// Gives a peer the state with these records, along with everything in `source` that it
+/// needs for that. Returns whether the peer then really offers that state or a newer one
+/// to others. It never learns this node's address.
+pub async fn give(
+    transport: &impl Transport,
+    peer: OnionAddress,
+    state: &State,
+    records: &Records,
+    source: &(impl Source + Sync),
+    waits: Waits,
+) -> bool {
+    let offer = Offer {
+        repo: state.repo,
+        number: state.number,
+    };
+    let check = WantedRecords {
+        repo: state.repo,
+        wait_for_peers: None,
+    };
+    let mut until = Instant::now() + waits.give_up;
+    for _ in 0..MAX_OFFERS {
+        let offered = timeout_at(until, ask(transport, peer, waits, &offer)).await;
+        let accepted = match offered {
+            Ok(Some(Ok((mut stream, true)))) => {
+                // The peer closes the connection once it has everything. Whether that
+                // is so shows below.
+                let _ = protocol::serve(&mut stream, state.repo, source).await;
+                // This took as long as there was progress.
+                until = Instant::now() + waits.give_up.saturating_sub(waits.stall);
+                true
+            }
+            Ok(Some(Ok((_, false)))) => false,
+            Ok(Some(Err(error))) => {
+                transport.report(Some(peer), &error.to_string());
+                return false;
+            }
+            Ok(None) | Err(_) => return false,
+        };
+        let checked = timeout_at(until, ask(transport, peer, waits, &check)).await;
+        if let Ok(Some(Ok((_, ((found, newest), _))))) = checked
+            && (newest.number > state.number || found.state == records.state)
+        {
+            return true;
+        }
+        if !accepted {
+            return false;
+        }
+        sleep(waits.pause).await;
+    }
+    false
+}
+
+/// Gets packs over a connection whose other side offered them, and sends what arrives to
+/// `pieces`.
+pub async fn receive_packs<S>(
+    stream: &mut S,
+    packs: &[PackId],
+    waits: Waits,
+    pieces: &mpsc::Sender<Piece>,
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin,
+{
+    let cancelled = |_| Error::Connection(std::io::Error::other("the download was cancelled"));
+    for &pack in packs {
+        let manifest = in_time(waits, protocol::request_manifest(stream, pack)).await?;
+        if !manifest.is_empty() {
+            in_time(waits, protocol::request_chunks(stream, pack, 0)).await?;
+        }
+        for index in 0..manifest.len() {
+            let chunk = protocol::receive_chunk(stream, &manifest, index);
+            let chunk = in_time(waits, chunk).await?;
+            pieces.send(Piece::Chunk(chunk)).await.map_err(cancelled)?;
+        }
+        pieces.send(Piece::EndOfPack).await.map_err(cancelled)?;
+    }
+    Ok(())
+}
+
+/// Fails if a peer sends nothing complete for too long.
+pub async fn in_time<T>(
+    waits: Waits,
+    exchange: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    match timeout(waits.stall, exchange).await {
+        Ok(result) => result,
+        Err(elapsed) => Err(Error::Connection(elapsed.into())),
+    }
 }
 
 /// Waits until other nodes can reach the address of a `Host`. If they can't, it
@@ -130,16 +266,64 @@ trait Wanted: Sync {
         S: AsyncRead + AsyncWrite + Send + Unpin;
 }
 
-struct WantedRecords(RepoId);
+struct WantedRecords {
+    repo: RepoId,
+    /// How long to wait for the addresses of other peers after the records arrived.
+    /// Without this, it doesn't ask for them.
+    wait_for_peers: Option<Duration>,
+}
 
 impl Wanted for WantedRecords {
-    type Answer = (Records, State);
+    type Answer = ((Records, State), Result<Vec<OnionAddress>, Error>);
 
-    async fn ask<S>(&self, stream: &mut S) -> Result<(Records, State), Error>
+    async fn ask<S>(&self, stream: &mut S) -> Result<Self::Answer, Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin,
     {
-        protocol::request_records(stream, self.0).await
+        let records = protocol::request_records(stream, self.repo).await?;
+        let Some(wait) = self.wait_for_peers else {
+            return Ok((records, Ok(Vec::new())));
+        };
+        let peers = timeout(wait, protocol::request_peers(stream, self.repo)).await;
+        let peers = peers.unwrap_or_else(|elapsed| Err(Error::Connection(elapsed.into())));
+        Ok((records, peers))
+    }
+}
+
+struct WantedPeers {
+    repo: RepoId,
+    /// The address to announce first.
+    own: Option<OnionAddress>,
+}
+
+impl Wanted for WantedPeers {
+    type Answer = Vec<OnionAddress>;
+
+    async fn ask<S>(&self, stream: &mut S) -> Result<Vec<OnionAddress>, Error>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin,
+    {
+        if let Some(own) = self.own {
+            protocol::announce(stream, self.repo, own).await?;
+        }
+        protocol::request_peers(stream, self.repo).await
+    }
+}
+
+struct Offer {
+    repo: RepoId,
+    number: u64,
+}
+
+impl Wanted for Offer {
+    /// Whether the peer accepted it.
+    type Answer = bool;
+
+    async fn ask<S>(&self, stream: &mut S) -> Result<bool, Error>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin,
+    {
+        protocol::offer(stream, self.repo, self.number).await
     }
 }
 
@@ -297,6 +481,8 @@ struct Peers {
     addresses: Vec<OnionAddress>,
     /// What was wrong with the last wrong answer.
     reason: Option<String>,
+    /// Whether `gittorrent status` shows that already.
+    is_reported: bool,
 }
 
 impl Peers {
@@ -307,11 +493,16 @@ impl Peers {
         Ok(Self {
             addresses: url.peers.clone(),
             reason: None,
+            is_reported: false,
         })
     }
 
     fn drop(&mut self, transport: &impl Transport, peer: OnionAddress, error: &Error) {
-        transport.report(Some(peer), &error.to_string());
+        // A peer that is only behind did nothing wrong, and others may have the rest.
+        self.is_reported = !matches!(error, Error::UnknownPack);
+        if self.is_reported {
+            transport.report(Some(peer), &error.to_string());
+        }
         self.addresses.retain(|&address| address != peer);
         self.reason = Some(format!("couldn't get this repo from a peer: {error}"));
     }
@@ -353,8 +544,11 @@ impl Peers {
 
     /// The reason to tell the user when no peer gave a good answer.
     fn why_nobody_answered(&mut self, transport: &impl Transport) -> String {
-        // A wrong answer says more than the lack of one, and was reported.
+        // A wrong answer says more than the lack of one.
         if let Some(reason) = self.reason.take() {
+            if !self.is_reported {
+                transport.report(None, &reason);
+            }
             return reason;
         }
         let reason = transport
@@ -411,7 +605,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use gittorrent_core::chunks::CHUNK_SIZE;
     use gittorrent_core::identity::{Identity, Nickname};
@@ -538,7 +732,7 @@ mod tests {
             peers: peers.to_vec(),
         };
         let fetched = fetch_records(&node(network, "reader"), &url, WAITS).await;
-        fetched.map(|(_, state)| state)
+        fetched.map(|fetched| fetched.state)
     }
 
     #[tokio::test]
@@ -972,6 +1166,229 @@ mod tests {
         assert_eq!(activity.problems.len(), 1);
         assert_eq!(activity.problems[0].peer, None);
         assert_eq!(activity.circuits, []);
+    }
+
+    /// Knows other peers, in addition to what is in the repo.
+    #[derive(Clone)]
+    struct Naming {
+        repo: Repo,
+        peers: Vec<String>,
+        announced: std::sync::Arc<std::sync::Mutex<Vec<OnionAddress>>>,
+    }
+
+    impl Naming {
+        fn new(repo: &Repo, peers: &[&str]) -> Self {
+            Self {
+                repo: repo.clone(),
+                peers: peers.iter().map(|&peer| peer.to_owned()).collect(),
+                announced: Default::default(),
+            }
+        }
+    }
+
+    impl Source for Naming {
+        fn records(&self) -> io::Result<Records> {
+            self.repo.records()
+        }
+
+        fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
+            self.repo.manifest(id)
+        }
+
+        fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
+            self.repo.chunk(id, index)
+        }
+
+        fn peers(&self) -> Vec<String> {
+            self.peers.clone()
+        }
+
+        fn announced(&self, peer: OnionAddress) {
+            self.announced.lock().unwrap().push(peer);
+        }
+    }
+
+    #[tokio::test]
+    async fn everyone_who_answers_is_asked_for_more_peers() {
+        let network = network();
+        let repo = new_repo();
+        let id = repo.state.repo;
+        let known = OnionAddress::from_public_key([7; 32]);
+        let named = known.to_string();
+        let mut addresses = Vec::new();
+        for (name, source) in [
+            ("alice", Naming::new(&repo, &[&named])),
+            ("bad", Naming::new(&repo, &[&named, "192.0.2.1:9418"])),
+            ("liar", Naming::new(&new_repo(), &[&named])),
+        ] {
+            let host = node(network.path(), name).host(id).unwrap();
+            addresses.push(host.address);
+            serve(host, id, source);
+        }
+        let url = RepoUrl {
+            repo: id,
+            peers: addresses.clone(),
+        };
+        let fetched = fetch_records(&node(network.path(), "reader"), &url, WAITS).await;
+        let mut fetched = fetched.unwrap();
+        assert_eq!(fetched.state, repo.state);
+        // Nobody is taken for a peer because someone with the wrong records says so.
+        assert_eq!(fetched.others, [known]);
+        fetched.answered.sort_by_key(|peer| peer.to_string());
+        let mut expected = addresses[..2].to_vec();
+        expected.sort_by_key(|peer| peer.to_string());
+        assert_eq!(fetched.answered, expected);
+
+        // The IP address is reported, but the records are still good.
+        let bad = addresses[1];
+        let problems = watch(network.path(), id, &[bad]).await.problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].peer, Some(bad));
+        assert!(problems[0].reason.contains("isn't an onion address"));
+    }
+
+    #[tokio::test]
+    async fn a_node_can_announce_itself_when_it_looks_for_peers() {
+        let network = network();
+        let repo = new_repo();
+        let id = repo.state.repo;
+        let (known, own) = ([7; 32], [8; 32]);
+        let [known, own] = [known, own].map(OnionAddress::from_public_key);
+        let host = node(network.path(), "alice").host(id).unwrap();
+        let alice = host.address;
+        let source = Naming::new(&repo, &[&known.to_string()]);
+        let announced = source.announced.clone();
+        serve(host, id, source);
+        let reader = node(network.path(), "reader");
+        for own in [None, Some(own)] {
+            let found = find_peers(&reader, alice, id, own, WAITS).await;
+            assert_eq!(found.unwrap().unwrap(), [known]);
+            assert_eq!(*announced.lock().unwrap(), Vec::from_iter(own));
+        }
+        let other = new_repo().state.repo;
+        let found = find_peers(&reader, alice, other, Some(own), WAITS).await;
+        assert!(matches!(found, Some(Err(Error::UnknownRepo))), "{found:?}");
+        assert_eq!(announced.lock().unwrap().len(), 1);
+        let offline = node(network.path(), "offline").host(id).unwrap().address;
+        let found = find_peers(&reader, offline, id, None, WAITS).await;
+        assert!(found.is_none());
+    }
+
+    /// What a peer does with offers. It has the old state at first.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Taker {
+        Takes,
+        /// It fails the first time.
+        TakesLater,
+        Declines,
+        OnlyClaimsTo,
+    }
+
+    /// Offers `new` to someone who has `old`. Returns whether it was given, how often
+    /// it was offered, and what arrived.
+    async fn give_to(taker: Taker, old: &Repo, new: &Repo) -> (bool, usize, Vec<u8>) {
+        let network = network();
+        let id = new.state.repo;
+        let mut host = node(network.path(), "bob").host(id).unwrap();
+        let bob = host.address;
+        let (mut current, packs) = (old.clone(), new.state.packs.clone());
+        let (sender, mut pieces) = mpsc::channel(100);
+        let offers = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = offers.clone();
+        tokio::spawn(async move {
+            while let Some(mut stream) = host.connections.next().await {
+                let Ok(Some(_)) = protocol::serve(&mut stream, id, &current).await else {
+                    continue;
+                };
+                let earlier = count.fetch_add(1, Ordering::Relaxed);
+                let accepts = taker != Taker::Declines;
+                let answered = protocol::answer_offer(&mut stream, accepts).await;
+                answered.unwrap();
+                if taker == Taker::Takes || (taker == Taker::TakesLater && earlier > 0) {
+                    let records = protocol::request_records(&mut stream, id).await;
+                    (current.records, current.state) = records.unwrap();
+                    let received = receive_packs(&mut stream, &packs, WAITS, &sender).await;
+                    received.unwrap();
+                }
+            }
+        });
+        let alice = node(network.path(), "alice");
+        let given = give(&alice, bob, &new.state, &new.records, new, WAITS).await;
+        let mut received = Vec::new();
+        while let Ok(piece) = pieces.try_recv() {
+            if let Piece::Chunk(chunk) = piece {
+                received.extend(chunk);
+            }
+        }
+        (given, offers.load(Ordering::Relaxed), received)
+    }
+
+    #[tokio::test]
+    async fn an_update_counts_as_given_only_once_the_peer_offers_it_to_others() {
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        let old = new_repo_of(&alice);
+        let new = next(&old, &alice);
+        let all = new.packs.concat();
+        for (taker, expected) in [
+            (Taker::Takes, (true, 1, all.clone())),
+            (Taker::TakesLater, (true, 2, all)),
+            (Taker::Declines, (false, 1, Vec::new())),
+            (Taker::OnlyClaimsTo, (false, MAX_OFFERS, Vec::new())),
+        ] {
+            let given = give_to(taker, &old, &new).await;
+            assert!(given == expected, "{taker:?}: {} {}", given.0, given.1);
+        }
+        // It may have got it from someone else.
+        let given = give_to(Taker::Declines, &new, &new).await;
+        assert!(given == (true, 1, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn an_update_isnt_given_to_a_peer_that_is_offline() {
+        let network = network();
+        let repo = new_repo();
+        let id = repo.state.repo;
+        let offline = node(network.path(), "bob").host(id).unwrap().address;
+        let alice = node(network.path(), "alice");
+        let start = Instant::now();
+        assert!(!give(&alice, offline, &repo.state, &repo.records, &repo, WAITS).await);
+        assert!(start.elapsed() < WAITS.give_up);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_only_behind_isnt_reported() {
+        let network = network();
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        let new = new_repo_of(&alice);
+        let id = new.state.repo;
+        let mut behind = new.clone();
+        behind.packs.pop();
+        let monitor = std::sync::Arc::new(Monitor::default());
+        let transport = Monitored {
+            transport: std::sync::Arc::new(node(network.path(), "reader")),
+            monitor: monitor.clone(),
+            repo: id,
+            purpose: Purpose::Download,
+        };
+        let mut peers = Vec::new();
+        for (name, source) in [("behind", &behind), ("alice", &new)] {
+            let host = node(network.path(), name).host(id).unwrap();
+            peers.push(host.address);
+            serve(host, id, source.clone());
+            // At first, only the one that is behind is there.
+            let url = RepoUrl {
+                repo: id,
+                peers: peers.clone(),
+            };
+            let (sender, mut pieces) = mpsc::channel(100);
+            let result = download(&transport, &url, &new.state.packs, WAITS, &sender).await;
+            pieces.close();
+            assert_eq!(result.is_ok(), name == "alice", "{result:?}");
+            let problems = monitor.activity().problems;
+            // This is only about the download that failed, not about the peer.
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].peer, None);
+        }
     }
 
     #[test]

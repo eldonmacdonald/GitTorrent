@@ -913,7 +913,7 @@ testpeer started, with the IP address 10.77.0.14
 Saving everything that it receives in /tmp/gittorrent-dev-net/testpeer/messages/1
 Joining the repo through Tor. This can take a minute...
 Received 0001-records:
-    protocol version: 3
+    protocol version: 4
     size: 408 bytes
     genesis record:
         founder: iag7poujtgkam46e62xrbqgq65pz6pssn57uxdkqlejp6g62hhia
@@ -929,13 +929,17 @@ Received 0001-records:
         default branch: refs/heads/main
         refs/heads/main: 5eb8c74890ab316fd712334b608029b2a7f1337a
         pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
-Received 0002-manifest:
-    protocol version: 3
+Received 0002-peers:
+    protocol version: 4
+    size: 7 bytes
+    It names no other peers.
+Received 0003-manifest:
+    protocol version: 4
     size: 40 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
     hash of chunk 1: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
-Received 0003-chunk:
-    protocol version: 3
+Received 0004-chunk:
+    protocol version: 4
     size: 220 bytes
     chunk size: 212 bytes
     chunk hash: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
@@ -949,22 +953,26 @@ To clone from it, run: git clone 'gittorrent://7defd45c5136cf8bd05c445a72f764ef5
 Run that clone command in bob's terminal. Expected: it succeeds, and `git -C copy log --oneline` shows alice's commit. The test peer prints what bob asked for:
 
 ```
-Received 0004-request-for-records:
-    protocol version: 3
+Received 0005-request-for-records:
+    protocol version: 4
     size: 38 bytes
     repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
-Received 0005-request-for-manifest:
-    protocol version: 3
+Received 0006-request-for-peers:
+    protocol version: 4
+    size: 38 bytes
+    repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
+Received 0007-request-for-manifest:
+    protocol version: 4
     size: 38 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
-Received 0006-request-for-chunks:
-    protocol version: 3
+Received 0008-request-for-chunks:
+    protocol version: 4
     size: 39 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
     first chunk: 1
 ```
 
-When Tor is slow, nodes ask again, so a message can also be there twice.
+When Tor is slow, nodes ask again, so a message can also be there twice. If the test peer keeps running for a few minutes, it also gets an `announcement`, with which bob's node says at which address it shares the repo.
 
 Each message is saved in two files: one ending in `.txt` with what was printed, and one ending in `.bin` with the exact bytes that arrived. In another terminal, with the commit hash that the test peer printed after `refs/heads/main:`:
 
@@ -996,7 +1004,7 @@ LC_ALL=C grep -laP '\x0a\x4d\x00[\x0b\x0c]' */*.bin
 head -qn 1 */*.txt | sort -u
 ```
 
-Expected: only `protocol version: 3`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
+Expected: only `protocol version: 4`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
 
 Git compresses what is in commits and files, so those commands can't see it. Unpack all of it, then search that too:
 
@@ -1017,11 +1025,11 @@ Expected: only four lines, from the last command. Two are by `Made Up`, and two 
 grep -aE '^(author|committer) ' /tmp/objects/all | awk '{ print $(NF - 1) % 86400 }'
 ```
 
-To check that no message contains the clock time, repeat the first exchange. Go back to the project folder and run the test peer with the URL of alice's repo. Bob's node has this repo by now, so it would ask for less. In a new terminal, run the clone command that the test peer prints as carol. Then stop the test peer, and compare every message with those of the first exchange:
+To check that no message contains the clock time, repeat the first exchange. Go back to the project folder and run the test peer with the URL of alice's repo. Bob's node has this repo by now, so it would ask for less. In a new terminal, run the clone command that the test peer prints as carol. Then stop the test peer, and compare every message with those of the first exchange. Announcements are left out, because each one contains the address of the node that sent it:
 
 ```
 cd /tmp/gittorrent-dev-net/testpeer/messages
-for run in 1 3; do sha256sum $run/*.bin | cut -c 1-64 | sort -u > /tmp/run-$run; done
+for run in 1 3; do ls $run/*.bin | grep -v announcement | xargs sha256sum | cut -c 1-64 | sort -u > /tmp/run-$run; done
 diff /tmp/run-1 /tmp/run-3 && echo same
 ```
 
@@ -1045,6 +1053,7 @@ changed-state       US-44  a state with another commit on the default branch
 changed-manifest    US-44  a manifest with another hash for the last chunk
 changed-chunk       US-44  a last chunk with one changed byte
 forged-state        US-04  a newer state signed by someone else
+ip-address-peer     US-09  a list of other peers with an IP address in it
 ```
 
 ### Clones from a misbehaving peer fail
@@ -1058,7 +1067,7 @@ git commit --allow-empty -m first
 gittorrent init
 ```
 
-Do this once for each name in the table. Run the test peer with the URL of that repo:
+Do this once for each name in the table. The last kind of misbehaviour is tested in US-09. Run the test peer with the URL of that repo:
 
 ```
 scripts/dev-net.sh testpeer --misbehave <name> '<url>'
@@ -1189,7 +1198,7 @@ While it shows `Receiving objects`, run this as alice:
 gittorrent status --verbose
 ```
 
-Expected, among the rest. Times are in UTC. There can be more circuits, such as those with which alice's node checked its own address:
+Expected, among the rest. Times are in UTC. There can be more circuits, such as those with which alice's node checked its own address or looked for peers:
 
 ```
   Connected peers: 1
@@ -1239,7 +1248,7 @@ This lists the circuits that connect this node to others. Tor also opens some of
 Recent problems: none
 ```
 
-The repo ID and the fingerprints are the same as on alice's node. The URL has another address, because bob's node shares the repo too. The address under `Peers:` is the one in alice's URL. There can be more circuits, such as those of others who connect to bob's node. `gittorrent status` without `--verbose` leaves out the peers and the circuits. More than an hour later, `--verbose` no longer lists these circuits.
+The repo ID and the fingerprints are the same as on alice's node. The URL has another address, because bob's node shares the repo too. The address under `Peers:` is the one in alice's URL. There can be more circuits, such as those for `finding more peers`, or those of others who connect to bob's node. `gittorrent status` without `--verbose` leaves out the peers and the circuits. More than an hour later, `--verbose` no longer lists these circuits.
 
 To check that the URL works, open a terminal as carol and run `git ls-remote '<url>'` with the one that bob's `status` shows.
 
@@ -1558,10 +1567,14 @@ git push origin main
 Expected, with other hashes:
 
 ```
-Published the official state number 2. Others can get it whenever this computer is on and connected.
+Published the official state number 2.
+Giving it to others who share this repo. This can take a few minutes...
 To gittorrent://…
    3f0c1d2..9b7e4a5  main -> main
+Another computer has this update too now, so others can get it even while this one is off.
 ```
+
+The other computer is bob's. If alice pushed so soon that her node didn't know bob's yet, the last line starts with `Only this computer has this update so far` instead. US-09 tests both.
 
 As carol:
 
@@ -1729,6 +1742,12 @@ Expected: `Downloaded 20.0 MB from 1 peer.` This can take several minutes.
 
 ### Fetch and pull a small change
 
+If bob's node is online, alice's push gives it the change at once, so `git fetch` has nothing left to download. To see the download, cut bob off in a normal terminal:
+
+```
+scripts/dev-net.sh offline bob
+```
+
 As alice:
 
 ```
@@ -1738,7 +1757,7 @@ git push origin main
 git push origin main:side
 ```
 
-As bob:
+Each push takes a minute or two, because it tries to reach bob. In a normal terminal, run `scripts/dev-net.sh online bob`. As bob:
 
 ```
 git fetch
@@ -1749,7 +1768,7 @@ git log --oneline
 
 Expected: `git fetch` prints a line such as `Downloaded 260 bytes from 1 peer.`, far below 1 MB. Then it lists `main -> origin/main` and `[new branch]      side       -> origin/side`. `origin/main` and `origin/side` have the hashes that `git ls-remote` prints for `refs/heads/main` and `refs/heads/side`. `git log` shows only `first`, because a fetch doesn't change the current branch.
 
-As alice, change part of the large file and push that too:
+Run `scripts/dev-net.sh offline bob` again. As alice, change part of the large file and push that too:
 
 ```
 printf changed | dd of=noise bs=1 seek=9000000 conv=notrunc
@@ -1757,7 +1776,7 @@ git commit -am third
 git push origin main
 ```
 
-As bob:
+After `scripts/dev-net.sh online bob`, as bob:
 
 ```
 git pull
@@ -1765,7 +1784,7 @@ git log --oneline
 sha256sum noise
 ```
 
-Expected: again, far less than 1 MB was downloaded. `git log` shows all three commits, and `sha256sum noise` prints the same as alice's.
+Expected: again, far less than 1 MB was downloaded. `git log` shows all three commits, and `sha256sum noise` prints the same as alice's. If bob can't reach her right after he is back online, try again a minute later.
 
 ### Nothing is new
 
@@ -1785,10 +1804,11 @@ Downloaded nothing, because this repo already has everything.
 
 ### Nobody can be reached
 
-As alice, make something to fetch with `git commit --allow-empty -m fourth` and `git push origin main`. Then, in a normal terminal:
+In a normal terminal, run `scripts/dev-net.sh offline bob`. As alice, make something to fetch with `git commit --allow-empty -m fourth` and `git push origin main`. Then, in the normal terminal:
 
 ```
 scripts/dev-net.sh stop alice
+scripts/dev-net.sh online bob
 ```
 
 As bob:
@@ -2099,7 +2119,7 @@ git push origin main
 gittorrent status
 ```
 
-Type `secret` when the push asks. Expected: the push prints `Published the official state number 2.`, then `This computer now shares the repo too, at a new URL:` with the URL that `status` also shows. It isn't the one that alice's `init` printed. In `status`, `Founder` and `signed by` both have alice's fingerprint.
+Type `secret` when the push asks. Expected: the push prints `Published the official state number 2.`, then `This computer now shares the repo too, at a new URL:` with the URL that `status` also shows. It isn't the one that alice's `init` printed. The push also gives the update to alice's node, so it ends with `Another computer has this update too now`. In `status`, `Founder` and `signed by` both have alice's fingerprint.
 
 Now the old computer gets lost. In a normal terminal:
 
@@ -2445,7 +2465,7 @@ Expected: `fourth`, `third`, `second` and `first`. Stop the test peer with Ctrl+
 
 ### Fetch without any peer
 
-In a normal terminal, start alice again with `scripts/dev-net.sh start --fast alice`. As alice, in a new terminal:
+Carol's node has the repo too, so it must be off. In a normal terminal, run `scripts/dev-net.sh stop carol`, then start alice again with `scripts/dev-net.sh start --fast alice`. As alice, in a new terminal:
 
 ```
 cd repo
@@ -2478,6 +2498,189 @@ scripts/dev-net.sh start
 ```
 
 As alice, in a new terminal, push another commit. As bob, run `gittorrent status`. Expected: `Next sync:` is at most 20 minutes after the start. After that time, `status` shows state number 5, and the next sync is 20 to 40 minutes after the last one.
+
+### Clean up
+
+Close the terminals, then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-09: Discover more peers
+
+These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. Then:
+
+```
+scripts/dev-net.sh start
+```
+
+Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open. All of this is also tested automatically without Tor: `cargo test -p gittorrent --all-features --test discover --test test_peer`.
+
+### Find a peer that isn't in the URL
+
+As alice:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+git commit --allow-empty -m first
+gittorrent init
+```
+
+As bob, with the URL that `init` printed in quotes:
+
+```
+git clone '<url>' copy
+gittorrent status
+```
+
+Note the address in the URL that bob's `status` shows. Once others can reach it, bob's node tells alice's about it. As alice, run this until it lists that address under `Peers:`, which takes a few minutes at most:
+
+```
+gittorrent status --verbose
+```
+
+As carol, with alice's URL:
+
+```
+git clone '<url>' copy
+cd copy
+gittorrent status --verbose
+```
+
+Expected: `Peers:` lists the address in alice's URL and the one of bob's node, although nobody told carol about bob.
+
+### Shut down right after a push
+
+Carol must miss this push. In a normal terminal:
+
+```
+scripts/dev-net.sh stop carol
+```
+
+As alice:
+
+```
+git commit --allow-empty -m second
+git push origin main
+```
+
+Expected: the push ends once bob's node has the update, and prints this, with git's own lines before the last one:
+
+```
+Published the official state number 2.
+Giving it to others who share this repo. This can take a few minutes...
+Another computer has this update too now, so others can get it even while this one is off.
+```
+
+Right after that, in a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+scripts/dev-net.sh start carol
+```
+
+As carol, in a new terminal:
+
+```
+cd copy
+git fetch; echo $?
+git log -1 --format=%s origin/main
+git remote -v
+```
+
+Expected: `git fetch` prints a line such as `Downloaded 153 bytes from 1 peer.` and `0`, without a warning. `git log` prints `second`. That came from bob, although `git remote` still shows only alice's address.
+
+### An IP address is never accepted
+
+In a normal terminal, with the URL that bob's `status` shows:
+
+```
+scripts/dev-net.sh testpeer --misbehave ip-address-peer '<url of bob>'
+```
+
+Once it is ready, as carol, with the URL that the test peer printed:
+
+```
+git ls-remote '<url of the test peer>'
+gittorrent status --verbose
+gittorrent status --verbose | grep -c 192.0.2.1
+```
+
+Expected: the test peer prints `Sending a list of peers with the IP address 192.0.2.1:9418 in it`. `git ls-remote` works, because the repo's records are genuine. `status` shows the problem below, with the time and the repo ID. The last command prints `0`.
+
+```
+dropped the peer <address of the test peer>: it sent an address of another peer that isn't an onion address
+```
+
+Stop the test peer with Ctrl+C. Then:
+
+```
+scripts/dev-net.sh traffic carol | grep 192.0.2.1
+for node in bob carol testpeer; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### The peers of another repo stay secret
+
+Start alice again with `scripts/dev-net.sh start alice`. As alice, in a new terminal, share a second repo:
+
+```
+git init other
+cd other
+git commit --allow-empty -m other
+gittorrent init
+```
+
+As bob, clone that one too, with its URL in quotes:
+
+```
+git clone '<url of other>' other
+gittorrent status
+```
+
+In a normal terminal, with the two URLs that bob's `status` shows:
+
+```
+scripts/dev-net.sh testpeer --compare '<url-1>' '<url-2>'
+```
+
+Expected: in a `peers` message from each address, bob's node names alice's address for that repo. When the test peer asks each address about the other repo, it receives `unknown-repo` twice, once for its records and once for its peers. Then it prints:
+
+```
+It says that it doesn't have that one, and names nobody who does.
+```
+
+At the end, it finds alice's fingerprint in both, because she founded both repos. No address is in both.
+
+### Push while nobody else is online
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh stop carol
+```
+
+As alice, and type `secret` when asked:
+
+```
+cd ~/repo
+git commit --allow-empty -m third
+git push origin main; echo $?
+```
+
+Expected, within 3 minutes, `0` at the end, and before that, with git's own lines before the last one:
+
+```
+Published the official state number 3.
+Giving it to others who share this repo. This can take a few minutes...
+Only this computer has this update so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected.
+```
 
 ### Clean up
 
@@ -2530,7 +2733,7 @@ Wait about three minutes, so that both repos sync a few times. As bob:
 gittorrent status --verbose
 ```
 
-Expected: under `Tor circuits in the last hour:`, each of the two repos has one circuit for `downloading` and several for `getting the official state`. The first word of each line names the circuit. This prints every name that is under more than one repo:
+Expected: under `Tor circuits in the last hour:`, each of the two repos has one circuit for `downloading`, and several for `getting the official state` and `finding more peers`. The first word of each line names the circuit. This prints every name that is under more than one repo:
 
 ```
 gittorrent status --verbose | awk '/^Repo / { repo = $2 } /, opened / { print $1, repo }' | sort -u | cut -d ' ' -f 1 | uniq -d
@@ -2565,20 +2768,22 @@ In a normal terminal, with the two URLs that bob's `status` shows:
 scripts/dev-net.sh testpeer --compare '<url-1>' '<url-2>'; echo $?
 ```
 
-The test peer downloads both repos from bob's node. It also asks each address for the other repo. Then it compares every address, ID, key, signature and hash that it got, and stops. Expected, after cargo's output and the messages that it received:
+The test peer downloads both repos from bob's node. It also asks each address for the other repo and its peers. Then it compares every address, ID, key, signature and hash that it got, and stops. Expected, after cargo's output and the messages that it received:
 
 ```
 Asking <address 1> for the other repo...
-Received 0004-unknown-repo:
+Received 0005-unknown-repo:
 ...
-It says that it doesn't have that one.
+It says that it doesn't have that one, and names nobody who does.
 Asking <address 2> for the other repo...
 ...
-It says that it doesn't have that one.
-Compared 9 addresses and identifiers from the first URL with 9 from the second one.
+It says that it doesn't have that one, and names nobody who does.
+Compared 10 addresses and identifiers from the first URL with 10 from the second one.
 None of them is in both.
 0
 ```
+
+One of the ten is the address of the founder's node, which bob's node names as another peer. It does that only at the address of that founder's repo. There can be more of them if others share the repo.
 
 It compares only what can identify something. It leaves out sizes, state numbers, the protocol version and the names of branches.
 
@@ -2612,11 +2817,11 @@ Also save what other nodes ask the test peer for. In a normal terminal, run `scr
 cd /tmp/gittorrent-dev-net/testpeer/messages
 ls */*-unreadable.txt
 grep -lE '(founder|maintainer): ' */*.txt
-grep -la '\.onion' */*
+grep -la '\.onion' */* | grep -vE -- '-(peers|announcement)\.(bin|txt)$'
 cd -
 ```
 
-Expected: `ls` finds no such file, so the `.txt` files show everything that is in the messages. The first `grep` lists only files named `0001-records.txt`, or a later number if Tor was slow, because only records contain identities. The second one finds nothing, because no message contains an onion address yet.
+Expected: `ls` finds no such file, so the `.txt` files show everything that is in the messages. The first `grep` lists only files named `0001-records.txt`, or a later number if Tor was slow, because only records contain identities. The second one finds nothing, because only lists of peers and announcements contain onion addresses, and neither contains an identity.
 
 ### The normal times
 

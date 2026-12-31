@@ -20,7 +20,11 @@ pub enum Misbehaviour {
     ChangedManifest,
     ChangedChunk,
     ForgedState,
+    IpAddressPeer,
 }
+
+/// An address that is reserved for documentation, so nobody has it.
+const IP_ADDRESS: &str = "192.0.2.1:9418";
 
 /// What makes a repo differ from the genuine one.
 pub(crate) struct Change {
@@ -34,6 +38,7 @@ pub(crate) enum Part {
     Records,
     Manifest(PackId),
     Chunk(PackId, usize),
+    Peers,
 }
 
 /// Lists every kind of misbehaviour, and the story that uses it.
@@ -60,6 +65,7 @@ impl Misbehaviour {
             Self::ChangedManifest => ("US-44", "a manifest with another hash for the last chunk"),
             Self::ChangedChunk => ("US-44", "a last chunk with one changed byte"),
             Self::ForgedState => ("US-04", "a newer state signed by someone else"),
+            Self::IpAddressPeer => ("US-09", "a list of other peers with an IP address in it"),
         }
     }
 
@@ -138,6 +144,11 @@ impl Misbehaviour {
                 );
                 (Part::Chunk(pack.id, count - 1), description)
             }
+            Self::IpAddressPeer => {
+                repo.peers.push(IP_ADDRESS.to_owned());
+                let description = format!("a list of peers with the IP address {IP_ADDRESS} in it");
+                (Part::Peers, description)
+            }
         };
         Ok(Change { part, description })
     }
@@ -207,6 +218,7 @@ mod tests {
                 manifest,
                 content,
             }],
+            peers: Vec::new(),
         };
         (genesis.id(), repo)
     }
@@ -274,6 +286,16 @@ mod tests {
         assert!(change.description.contains("chunk 2 of 2 is 0x06"));
         assert!(pack.manifest.matches(0, &pack.content[..CHUNK_SIZE]));
         assert!(!pack.manifest.matches(1, &pack.content[CHUNK_SIZE..]));
+    }
+
+    #[test]
+    fn an_ip_address_is_only_in_the_list_of_peers() {
+        let (id, mut repo) = new_repo();
+        let change = Misbehaviour::IpAddressPeer.apply(&mut repo).unwrap();
+        assert_eq!(change.part, Part::Peers);
+        assert!(change.description.contains(IP_ADDRESS));
+        assert_eq!(repo.peers, [IP_ADDRESS]);
+        assert!(repo.records.verify(id).is_ok());
     }
 
     #[test]

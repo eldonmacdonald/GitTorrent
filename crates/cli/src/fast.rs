@@ -9,4 +9,5 @@ pub const TIMES: Times = Times {
     first: Duration::from_secs(30),
     min: Duration::from_secs(30),
     max: Duration::from_secs(60),
+    announces_new: true,
 };

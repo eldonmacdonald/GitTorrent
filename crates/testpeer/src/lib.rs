@@ -76,8 +76,12 @@ pub async fn run(
         while let Some(mut stream) = connections.next().await {
             let shared = shared.clone();
             tokio::spawn(async move {
-                // It is up to the other node to try again.
-                let _ = protocol::serve(&mut stream, url.repo, &*shared).await;
+                // If this fails, it is up to the other node to try again.
+                let served = protocol::serve(&mut stream, url.repo, &*shared).await;
+                if let Ok(Some(_)) = served {
+                    // It only ever serves what it downloaded at the start.
+                    let _ = protocol::answer_offer(&mut stream, false).await;
+                }
             });
         }
     });
@@ -117,6 +121,10 @@ fn known_addresses(nodes: &[PathBuf], url: &RepoUrl) -> Result<HashSet<OnionAddr
 struct Repo {
     records: Records,
     packs: Vec<Pack>,
+    /// Whom it names to those who ask for other peers. A genuine peer would name those
+    /// that it got the repo from. This one doesn't, so that a node that clones from it
+    /// can't get around it.
+    peers: Vec<String>,
 }
 
 struct Pack {
@@ -127,7 +135,8 @@ struct Pack {
 
 /// Gets a whole repo and checks it, like any other peer.
 async fn download(transport: &impl Transport, url: &RepoUrl, waits: Waits) -> Result<Repo, String> {
-    let (records, state) = swarm::fetch_records(transport, url, waits).await?;
+    let fetched = swarm::fetch_records(transport, url, waits).await?;
+    let (records, state) = (fetched.records, fetched.state);
     let (sender, mut pieces) = mpsc::channel(1);
     let download = async {
         let result = swarm::download(transport, url, &state.packs, waits, &sender).await;
@@ -158,7 +167,11 @@ async fn download(transport: &impl Transport, url: &RepoUrl, waits: Waits) -> Re
     let packs = packs
         .collect::<io::Result<_>>()
         .map_err(|e| e.to_string())?;
-    Ok(Repo { records, packs })
+    Ok(Repo {
+        records,
+        packs,
+        peers: Vec::new(),
+    })
 }
 
 /// What it serves.
@@ -201,5 +214,10 @@ impl Source for Shared {
             .pack(id)
             .and_then(|pack| pack.content.chunks(CHUNK_SIZE).nth(index));
         Ok(chunk.map(<[u8]>::to_owned))
+    }
+
+    fn peers(&self) -> Vec<String> {
+        self.announce(Part::Peers);
+        self.repo.peers.clone()
     }
 }

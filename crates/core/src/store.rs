@@ -20,6 +20,9 @@ const ADDRESS_FILE: &str = "address";
 /// Lists those that this node got the repo from. It is empty or missing if this
 /// node publishes the repo.
 const PEERS_FILE: &str = "peers";
+/// Lists others who may share the repo. Each line says whether that one ever answered
+/// this node, or whether it only heard of them. It is missing if there was nobody yet.
+const KNOWN_PEERS_FILE: &str = "known-peers";
 /// Has the last state that git got from this node, while the stored one is newer.
 /// It is missing if git got that one too.
 const FETCHED_FILE: &str = "fetched";
@@ -256,6 +259,27 @@ impl Store {
         Ok(())
     }
 
+    /// Lists others who share a repo, as far as this node remembers. Unlike `peers`,
+    /// this says nothing about where the repo came from.
+    pub fn known_peers(&self, id: RepoId) -> io::Result<Vec<KnownPeer>> {
+        let path = self.dir(id).join(KNOWN_PEERS_FILE);
+        let peers = if_found(fs::read(&path), &path)?.unwrap_or_default();
+        let peers = std::str::from_utf8(&peers).ok();
+        peers
+            .and_then(|peers| peers.lines().map(KnownPeer::parse).collect())
+            .ok_or_else(|| self.damaged(id))
+    }
+
+    /// Changes nothing if this node doesn't have the repo.
+    pub fn set_known_peers(&self, id: RepoId, peers: &[KnownPeer]) -> io::Result<()> {
+        let path = self.dir(id).join(KNOWN_PEERS_FILE);
+        let lines: String = peers.iter().map(KnownPeer::line).collect();
+        match write_private(&path, lines.as_bytes()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result.map_err(|e| describe(e, "can't write", &path)),
+        }
+    }
+
     /// Lists the repos that this node has.
     pub fn repos(&self) -> io::Result<Vec<RepoId>> {
         let describe = |e| describe(e, "can't read", &self.repos);
@@ -401,6 +425,39 @@ impl Store {
 fn encode_peers(peers: &[OnionAddress]) -> Vec<u8> {
     let lines = peers.iter().map(|peer| format!("{peer}\n"));
     lines.collect::<String>().into_bytes()
+}
+
+/// Someone else who may share a repo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownPeer {
+    pub address: OnionAddress,
+    /// Whether it ever answered this node. If not, others only claim that it is there.
+    pub has_answered: bool,
+}
+
+impl KnownPeer {
+    fn line(&self) -> String {
+        let how = if self.has_answered {
+            "answered"
+        } else {
+            "heard-of"
+        };
+        format!("{how} {}\n", self.address)
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let (how, address) = line.split_once(' ')?;
+        let has_answered = match how {
+            "answered" => true,
+            "heard-of" => false,
+            _ => return None,
+        };
+        let address = OnionAddress::parse(address)?;
+        Some(Self {
+            address,
+            has_answered,
+        })
+    }
 }
 
 /// Copies a pack into the folder `packs`, even if it is already there.
@@ -805,6 +862,36 @@ mod tests {
         fs::remove_file(own.dir(id).join(PEERS_FILE)).unwrap();
         assert_eq!(own.peers(id).unwrap(), []);
         own.set_published(id).unwrap();
+    }
+
+    #[test]
+    fn remembers_who_else_shares_a_repo() {
+        let (_data_dir, store, state) = store_with_repo();
+        let id = state.repo;
+        assert_eq!(store.known_peers(id).unwrap(), []);
+        let known = |number, has_answered| KnownPeer {
+            address: peer(number),
+            has_answered,
+        };
+        let (first, second) = (known(1, true), known(2, false));
+        for known in [&[first, second][..], &[second], &[]] {
+            store.set_known_peers(id, known).unwrap();
+            assert_eq!(store.known_peers(id).unwrap(), known);
+            // The repo still doesn't come from any of them.
+            assert_eq!(store.peers(id).unwrap(), []);
+        }
+        let path = store.dir(id).join(KNOWN_PEERS_FILE);
+        for bad in ["answered 192.0.2.1\n".to_owned(), format!("{}\n", peer(1))] {
+            fs::write(&path, bad).unwrap();
+            let error = store.known_peers(id).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+
+        // This doesn't bring back a repo that was removed.
+        store.remove(id).unwrap();
+        store.set_known_peers(id, &[first]).unwrap();
+        assert_eq!(store.known_peers(id).unwrap(), []);
+        assert_eq!(store.repos().unwrap(), []);
     }
 
     #[test]

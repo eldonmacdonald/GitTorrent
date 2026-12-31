@@ -228,8 +228,10 @@ fn status_shows_when_the_last_and_next_sync_are_and_why_one_failed() {
     assert_eq!(state_number(&status), "1");
     start_daemon(&alice);
     push_after_restart(&alice, &repo);
-    let status = wait_until(&bob, |status| state_number(status) == "2");
-    assert!(!status.contains("failed"), "{status}");
+    // Alice may already have given it to bob before his next sync.
+    wait_until(&bob, |status| {
+        state_number(status) == "2" && !status.contains("failed")
+    });
 
     // Alice has nobody to ask.
     let status = alice.status(&[]);

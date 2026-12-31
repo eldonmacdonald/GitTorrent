@@ -725,6 +725,19 @@ fn status_shows_the_connection_to_tor_and_the_circuits_used() {
     assert!(stopped.ends_with("when it stops\n"), "{stopped}");
 }
 
+/// Leaves out the random part of each onion address, which could contain a short name
+/// by chance.
+fn without_onion_addresses(message: &[u8]) -> Vec<u8> {
+    let mut left = Vec::new();
+    for &byte in message {
+        left.push(byte);
+        if left.ends_with(b".onion") && left.len() >= 62 {
+            left.truncate(left.len() - 62);
+        }
+    }
+    left
+}
+
 /// Checks that nothing that the test peer saved tells which node or computer it
 /// came from, or when. The fingerprints are of those who made commits.
 fn assert_says_nothing_about_nodes(net: &DevNet, fingerprints: &[String]) {
@@ -772,6 +785,7 @@ fn assert_says_nothing_about_nodes(net: &DevNet, fingerprints: &[String]) {
     messages.push(("git objects".to_owned(), objects.into_bytes()));
 
     for (name, message) in &messages {
+        let message = without_onion_addresses(message);
         for secret in &secrets {
             let found = message.windows(secret.len()).any(|part| part == secret);
             assert!(!found, "{name}: {}", String::from_utf8_lossy(secret));
@@ -803,9 +817,11 @@ fn the_test_peer_shows_what_nodes_send_through_tor_and_misbehaves() {
         let printed = peer.stop(&net);
         for name in [
             "records",
+            "peers",
             "manifest",
             "chunk",
             "request-for-records",
+            "request-for-peers",
             "request-for-manifest",
             "request-for-chunks",
         ] {
@@ -982,9 +998,12 @@ fn a_fetch_downloads_only_what_is_new_through_tor() {
     let shared = net.shell("alice", files);
     let clone = format!("git clone --quiet '{}' copy", urls(&shared)[0]);
     net.shell("bob", &clone);
+    // Otherwise, his node can get it from alice's before he fetches.
+    net.succeed(&["stop", "bob"]);
     let push = "cd repo && echo new > new && git add . && git commit --quiet --message=new &&
         git push --quiet origin main && git rev-parse main";
     let pushed = net.shell("alice", push);
+    net.succeed(&["start", "bob"]);
 
     let run = |commands: &str| net.run(&["shell", "bob"], &format!("cd copy && {commands}"));
     let (ok, output, error) = run("git pull && git rev-parse main origin/main");
@@ -1066,13 +1085,9 @@ fn a_node_gets_new_commits_by_itself_through_tor() {
     let gap = time("Next sync").duration_since(time("Last sync")).unwrap();
     assert!((29..=61).contains(&gap.as_secs()), "{status}");
 
-    // Now others get it from bob, and he needs nobody else for it either.
+    // Now bob needs nobody else to fetch it, and others get it from him.
     net.succeed(&["stop", "alice"]);
-    let clone = format!(
-        "git clone --quiet '{}' copy && git -C copy rev-parse HEAD",
-        field(&status, "URL")
-    );
-    assert_eq!(net.shell("carol", &clone), pushed);
+    let url = field(&status, "URL").to_owned();
     let fetch = "cd copy && git fetch && git rev-parse origin/main";
     let (ok, fetched, error) = net.run(&["shell", "bob"], fetch);
     assert!(ok, "{error}");
@@ -1083,7 +1098,77 @@ fn a_node_gets_new_commits_by_itself_through_tor() {
     );
     let status = wait_until(&|status| field(status, "Last sync").contains("failed"));
     assert!(status.contains("couldn't reach anyone"), "{status}");
+    let clone = format!("git clone --quiet '{url}' copy && git -C copy rev-parse HEAD");
+    assert_eq!(net.shell("carol", &clone), pushed);
     for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn nodes_find_each_other_and_a_push_reaches_one_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let clone = format!("git clone --quiet '{url}' copy");
+    let status = |node| net.shell(node, "gittorrent status --verbose");
+    net.shell("bob", &clone);
+    let bobs = status("bob");
+    let (_, at_bob) = field(&bobs, "URL").split_once("?peer=").unwrap();
+    // His node tells hers, once others can reach it.
+    let start = Instant::now();
+    while !status("alice").contains(at_bob) {
+        assert!(start.elapsed() < Duration::from_secs(300), "{bobs}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    net.shell("carol", &clone);
+    let carols = status("carol");
+    assert!(carols.contains(&format!("    {at_bob}  ")), "{carols}");
+
+    // Alice leaves right after the push, and carol comes back only then.
+    net.succeed(&["stop", "carol"]);
+    let push = "cd repo && git commit --quiet --allow-empty --message=new &&
+        git push origin main && git rev-parse main";
+    let (ok, pushed, error) = net.run(&["shell", "alice"], push);
+    net.succeed(&["stop", "alice"]);
+    assert!(ok, "{error}");
+    let elsewhere = "Another computer has this update too now";
+    assert!(error.contains(elsewhere), "{error}");
+    net.succeed(&["start", "carol"]);
+    let fetch = "cd copy && git fetch && git rev-parse origin/main";
+    let (ok, fetched, error) = net.run(&["shell", "carol"], fetch);
+    assert!(ok, "{error}");
+    assert_eq!(fetched, pushed);
+    assert!(!error.contains("warning"), "{error}");
+
+    // Bob's node is the only one that the test peer can join now.
+    let peer = net.test_peer(&["--misbehave", "ip-address-peer", field(&bobs, "URL")]);
+    let (_, address) = peer.url.split_once("?peer=").unwrap();
+    net.shell("carol", &format!("git ls-remote '{}'", peer.url));
+    let carols = status("carol");
+    let reason = format!(
+        "dropped the peer {address}: it sent an address of another peer that isn't an onion address"
+    );
+    assert!(carols.contains(&reason), "{carols}");
+    assert!(!carols.contains("192.0.2.1"), "{carols}");
+    let printed = peer.stop(&net);
+    let sent = "Sending a list of peers with the IP address 192.0.2.1:9418 in it";
+    assert!(printed.contains(sent), "{printed}");
+    let traffic = net.traffic("carol").join("\n");
+    assert!(!traffic.contains("192.0.2.1"), "{traffic}");
+
+    // With nobody else online, the push still works.
+    net.succeed(&["stop", "bob"]);
+    net.succeed(&["stop", "carol"]);
+    net.succeed(&["start", "alice"]);
+    let push = "echo secret | gittorrent identity unlock && cd repo &&
+        git commit --quiet --allow-empty --message=alone && git push origin main";
+    let (ok, _, error) = net.run(&["shell", "alice"], push);
+    assert!(ok, "{error}");
+    let only_here = "Only this computer has this update so far";
+    assert!(error.contains(only_here), "{error}");
+    for node in ["alice", "bob", "carol", "testpeer"] {
         assert_used_only_tor(&net, node);
     }
 }
@@ -1146,6 +1231,13 @@ fn repos_on_one_node_cant_be_linked_through_tor() {
     let (ok, output, error) = net.run(&["testpeer", "--compare", seeded[0], seeded[1]], "");
     assert!(ok, "{output}{error}");
     assert!(output.ends_with("\nNone of them is in both.\n"), "{output}");
+    // Bob names each founder's address, but only where he shares that repo.
+    for url in &shared {
+        let founder = format!("peer: {}", url.split_once("?peer=").unwrap().1);
+        assert_eq!(output.matches(&founder).count(), 1, "{output}");
+    }
+    let refused = "It says that it doesn't have that one, and names nobody who does.";
+    assert_eq!(output.matches(refused).count(), 2, "{output}");
     for node in ["alice", "bob", "carol", "testpeer"] {
         assert_used_only_tor(&net, node);
     }

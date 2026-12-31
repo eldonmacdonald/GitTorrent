@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use gittorrent_core::chunks::{Manifest, PackId};
+use gittorrent_core::chunks::PackId;
 use gittorrent_core::files::{create_private_dir, describe};
 use gittorrent_core::identity::Identity;
 use gittorrent_core::onion::OnionAddress;
@@ -19,19 +19,20 @@ use gittorrent_core::records::{Records, RepoId};
 use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::{Monitor, Monitored, Purpose};
-use gittorrent_net::protocol::{self, Source};
+use gittorrent_net::pex::Contacts;
+use gittorrent_net::protocol;
 use gittorrent_net::swarm::{self, Piece, Summary, Waits};
 use gittorrent_net::tor::Tor;
 use gittorrent_net::transport::{Host, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::local::{self, Answer, Files, Request, Status};
-use crate::sync::{Syncer, Times};
+use crate::sync::{MAX_CHECKS, MAX_TAKEN, Served, Syncer, Times};
 use crate::unlocked::Key;
 
 /// How many connections from peers each repo has at once. Others wait.
@@ -113,7 +114,7 @@ async fn serve(
         }
     });
     for repo in daemon.store.repos()? {
-        if let Err(error) = daemon.host(repo, times.after_start()) {
+        if let Err(error) = daemon.host(repo, times.after_start(), false) {
             eprintln!("can't serve the repo {repo}: {error}");
             let reason = format!("this node can't serve the repo: {error}");
             daemon.monitor.report(repo, None, &reason);
@@ -167,6 +168,9 @@ impl<T: Transport> Daemon<T> {
             waits,
             times,
             syncs: Mutex::default(),
+            contacts: Arc::new(Contacts::new(store.clone())),
+            checks: Semaphore::new(MAX_CHECKS),
+            taking: Semaphore::new(MAX_TAKEN),
         });
         Self {
             store,
@@ -248,7 +252,7 @@ impl<T: Transport> Daemon<T> {
             return Ok(Summary::default());
         }
         let transport = self.transport(url.repo, Purpose::Download);
-        let url = without_self(&self.store, url);
+        let url = self.syncer.with_contacts(&without_self(&self.store, url));
         swarm::download(&transport, &url, &missing, self.waits, pieces).await
     }
 
@@ -273,8 +277,14 @@ impl<T: Transport> Daemon<T> {
             Ok(Some(stored)) if !can_ask => return Ok(Answer::Records(stored)),
             stored => stored.map_err(error)?,
         };
-        let transport = self.transport(url.repo, Purpose::GetState);
-        let newest = swarm::fetch_records(&transport, &url, self.waits).await;
+        // The URL has to name someone, or this wouldn't be what the user asked for.
+        let newest = if url.peers.is_empty() {
+            let transport = self.transport(url.repo, Purpose::GetState);
+            let newest = swarm::fetch_records(&transport, &url, self.waits).await;
+            newest.map(|newest| (newest.records, newest.state))
+        } else {
+            self.syncer.fetch_records(&url).await
+        };
         let (records, state) = match (newest, stored.as_ref()) {
             (Ok(newest), _) => newest,
             (Err(reason), Some(stored)) => {
@@ -321,8 +331,13 @@ impl<T: Transport> Daemon<T> {
             Request::Host(repo) => {
                 // Its state is new, unless it is already being served.
                 let first_sync = self.syncer.times.after_sync();
-                let address = self.host(repo, first_sync).map_err(|e| e.to_string())?;
-                Ok(Answer::Address(address))
+                let introduces = self.syncer.times.announces_new;
+                let address = self.host(repo, first_sync, introduces);
+                Ok(Answer::Address(address.map_err(|e| e.to_string())?))
+            }
+            Request::Spread(repo, peers) => {
+                let spread = self.syncer.spread(&RepoUrl { repo, peers }).await;
+                spread.map(Answer::Spread)
             }
             Request::WaitUntilReachable(repo) => {
                 self.wait_until_reachable(repo).await?;
@@ -352,11 +367,15 @@ impl<T: Transport> Daemon<T> {
                 let syncs = self.syncer.syncs.lock().unwrap().clone();
                 let hosted = self.hosted.lock().unwrap();
                 let served = hosted.iter().map(|(&repo, hosted)| (repo, hosted.address));
+                let known = hosted
+                    .keys()
+                    .map(|&repo| (repo, self.syncer.contacts.all(repo)));
                 Ok(Answer::Status(Status {
                     network,
                     served: served.collect(),
                     activity: self.monitor.activity(),
                     syncs: syncs.into_iter().collect(),
+                    known: known.collect(),
                 }))
             }
         }
@@ -368,12 +387,19 @@ impl<T: Transport> Daemon<T> {
     }
 
     /// Serves a stored repo and keeps it up to date, unless that is already
-    /// happening. The first sync takes place after the time `first_sync`.
-    fn host(&self, repo: RepoId, first_sync: Duration) -> io::Result<OnionAddress> {
+    /// happening. The first sync takes place after the time `first_sync`. If it
+    /// `introduces` itself, it tells others where it serves the repo before that.
+    fn host(
+        &self,
+        repo: RepoId,
+        first_sync: Duration,
+        introduces: bool,
+    ) -> io::Result<OnionAddress> {
         let mut hosted = self.hosted.lock().unwrap();
         if let Some(hosted) = hosted.get(&repo) {
             // The repo may have been deleted and cloned again since.
             self.store.set_address(repo, hosted.address)?;
+            self.syncer.contacts.save(repo);
             return Ok(hosted.address);
         }
         if self.store.state(repo)?.is_none() {
@@ -382,15 +408,24 @@ impl<T: Transport> Daemon<T> {
         let host = self.transport(repo, Purpose::Serve).host(repo)?;
         let (address, reachable) = (host.address, host.reachable.clone());
         self.store.set_address(repo, address)?;
-        let (store, monitor) = (self.store.clone(), self.monitor.clone());
+        // Some peers could already be known from when the repo was downloaded.
+        self.syncer.contacts.save(repo);
+        let (syncer, monitor) = (self.syncer.clone(), self.monitor.clone());
         let serve = tokio::spawn(async move {
-            serve_peers(store, repo, host).await;
+            serve_peers(syncer, repo, host).await;
             let reason = "stopped serving the repo, because its address was closed";
             eprintln!("{reason}: {repo}");
             monitor.report(repo, None, reason);
         });
-        let syncer = self.syncer.clone();
-        let sync = tokio::spawn(async move { syncer.run(repo, first_sync).await });
+        let (syncer, others_can_reach) = (self.syncer.clone(), reachable.clone());
+        let sync = tokio::spawn(async move {
+            let introduce = async {
+                if introduces {
+                    syncer.introduce(repo, address, others_can_reach).await;
+                }
+            };
+            tokio::join!(introduce, syncer.run(repo, first_sync));
+        });
         let new = Hosted {
             address,
             reachable,
@@ -422,6 +457,7 @@ impl<T: Transport> Daemon<T> {
             }
         }
         self.syncer.syncs.lock().unwrap().remove(&repo);
+        self.syncer.contacts.forget(repo);
         self.store.remove(repo)
     }
 }
@@ -435,33 +471,12 @@ pub(crate) fn without_self(store: &Store, url: &RepoUrl) -> RepoUrl {
     url
 }
 
-/// A repo in the store.
-struct Stored {
-    store: Arc<Store>,
-    repo: RepoId,
-}
-
-impl Source for Stored {
-    fn records(&self) -> io::Result<Records> {
-        let records = self.store.records(self.repo)?;
-        records.ok_or_else(|| ErrorKind::NotFound.into())
-    }
-
-    fn manifest(&self, pack: PackId) -> io::Result<Option<Manifest>> {
-        self.store.manifest(self.repo, pack)
-    }
-
-    fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
-        self.store.chunk(self.repo, pack, index)
-    }
-}
-
 /// Answers the nodes that connect to a repo's address.
-async fn serve_peers<S>(store: Arc<Store>, repo: RepoId, mut host: Host<S>)
+async fn serve_peers<S>(syncer: Arc<Syncer<impl Transport>>, repo: RepoId, mut host: Host<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let source = Arc::new(Stored { store, repo });
+    let source = Arc::new(Served { syncer, repo });
     let mut peers = JoinSet::new();
     loop {
         tokio::select! {
@@ -469,8 +484,11 @@ where
                 let Some(mut stream) = stream else { break };
                 let source = source.clone();
                 peers.spawn(async move {
-                    // It is up to the peer to try again.
-                    let _ = protocol::serve(&mut stream, repo, &*source).await;
+                    // If this fails, it is up to the peer to try again.
+                    let served = protocol::serve(&mut stream, repo, &*source).await;
+                    if let Ok(Some(number)) = served {
+                        source.syncer.take(&mut stream, repo, number).await;
+                    }
                 });
             }
             Some(_) = peers.join_next() => {}
@@ -480,6 +498,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -495,13 +516,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), pid);
 
         drop(first);
-        assert!(lock(&path).unwrap().is_some());
+        // Other tests start git at the same time. Until a new process runs its program, it
+        // has a copy of every open file, which keeps this one locked for a moment.
+        let start = Instant::now();
+        while lock(&path).unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[cfg(feature = "test-transport")]
     mod reachability {
         use std::collections::BTreeMap;
 
+        use gittorrent_core::chunks::Manifest;
         use gittorrent_core::identity::Nickname;
         use gittorrent_core::records::{Genesis, State};
         use gittorrent_net::loopback::Loopback;
@@ -572,7 +600,7 @@ mod tests {
             let daemon = Daemon::new(&data_dir, transport, waits, Times::NORMAL, MINUTE);
 
             assert!(daemon.wait_until_reachable(repo).await.is_err());
-            daemon.host(repo, MINUTE).unwrap();
+            daemon.host(repo, MINUTE, false).unwrap();
             assert_eq!(daemon.wait_until_reachable(repo).await, Ok(()));
 
             fs::remove_dir_all(network).unwrap();

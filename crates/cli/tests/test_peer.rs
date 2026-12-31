@@ -148,7 +148,7 @@ fn it_joins_a_repo_and_shows_everything_that_it_receives() {
     let repo = large_repo(&alice, "repo");
     let shared = alice.share(&repo, &[]);
     let peer = TestPeer::join(&network, &[&alice], url(&shared), None).unwrap();
-    let received = ["records", "manifest", "chunk", "chunk", "chunk"];
+    let received = ["records", "peers", "manifest", "chunk", "chunk", "chunk"];
     assert_eq!(names(&peer.messages()), received);
 
     // Now only the test peer has the repo.
@@ -161,6 +161,7 @@ fn it_joins_a_repo_and_shows_everything_that_it_receives() {
     let messages = peer.messages();
     let requests = [
         "request-for-records",
+        "request-for-peers",
         "request-for-manifest",
         "request-for-chunks",
     ];
@@ -286,7 +287,7 @@ fn a_node_that_seeds_a_repo_doesnt_say_whose_it_is() {
     alice.stop_daemon();
     let peer = TestPeer::join(&network, &[&bob], seeded, None).unwrap();
     let mut messages = peer.messages();
-    let received = ["records", "manifest", "chunk", "manifest", "chunk"];
+    let received = ["records", "peers", "manifest", "chunk", "manifest", "chunk"];
     assert_eq!(names(&messages), received);
     let chunks = messages.iter().filter(|(name, _)| name == "chunk");
     let objects = git_objects(chunks.map(|(_, message)| &message[..]));
@@ -376,7 +377,7 @@ fn repos_that_one_node_seeds_cant_be_linked() {
     let (result, output) = compare_repos(&network, &nodes, seeded, dir.path());
     assert_eq!(result, Ok(()), "{output}");
     assert!(output.ends_with("\nNone of them is in both.\n"), "{output}");
-    let refused = output.matches("It says that it doesn't have that one.");
+    let refused = output.matches("It says that it doesn't have that one, and names nobody");
     assert_eq!(refused.count(), 2, "{output}");
 
     // This finds something if it is there: one founder signs both of these.
@@ -520,6 +521,87 @@ fn a_clone_is_refused_whatever_it_changes() {
 }
 
 #[test]
+fn an_ip_address_is_never_taken_for_a_peer() {
+    let network = Network::new();
+    let (alice, mut bob) = (Node::new(&network), Node::without_identity(&network));
+    let shared = alice.share(&alice.repo("repo"), &[]);
+    let misbehaviour = Some(Misbehaviour::IpAddressPeer);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), misbehaviour).unwrap();
+    let from_peer = peer.output();
+    let from_peer = url(&from_peer);
+    let (_, address) = from_peer.split_once("?peer=").unwrap();
+    bob.sync = Some(300);
+
+    // The repo itself is genuine, so bob gets it.
+    let copy = clone(&bob, from_peer, "copy");
+    bob.git(&copy, &["fsck", "--strict"]);
+    let sent = "Sending a list of peers with the IP address 192.0.2.1:9418 in it";
+    assert!(peer.output().contains(sent), "{}", peer.output());
+    wait_for_sync(&bob);
+    let status = bob.status(&["--verbose"]);
+    assert!(status.contains(address), "{status}");
+    assert!(!status.contains("192.0.2.1"), "{status}");
+    let reason = format!(
+        "dropped the peer {address}: it sent an address of another peer that isn't an onion address"
+    );
+    assert!(status.contains(&reason), "{status}");
+    let mut files = vec![bob.data_dir()];
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            let entries = fs::read_dir(&path).unwrap();
+            files.extend(entries.map(|entry| entry.unwrap().path()));
+        } else if path.is_file() {
+            let content = fs::read(&path).unwrap();
+            let mut parts = content.windows(9);
+            assert!(!parts.any(|part| part == b"192.0.2.1"), "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn the_peers_of_one_repo_arent_named_at_the_address_of_another() {
+    let network = Network::new();
+    let (mut alice, mut bob) = (Node::new(&network), Node::without_identity(&network));
+    let urls = ["one", "two"].map(|name| share_unique(&alice, name));
+    alice.stop_daemon();
+    // Now they tell each other about new repos.
+    alice.sync = Some(1_000_000);
+    bob.sync = Some(1_000_000);
+    alice.git(&alice.home.path().join("one"), &["ls-remote", "origin"]);
+    for (url, name) in urls.iter().zip(["one", "two"]) {
+        clone(&bob, url, name);
+    }
+    let addresses = urls.each_ref().map(|url| {
+        let own = url_on(&bob, url);
+        own.split_once("?peer=").unwrap().1.to_owned()
+    });
+    let start = Instant::now();
+    loop {
+        let status = alice.status(&["--verbose"]);
+        if addresses.iter().all(|address| status.contains(address)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let compared = urls.each_ref().map(String::as_str);
+    let (_, output) = compare_repos(&network, &[&alice, &bob], compared, dir.path());
+    // Each address names bob's for its own repo, and nobody for the other one.
+    for address in &addresses {
+        let line = format!("peer: {address}");
+        assert_eq!(output.matches(&line).count(), 1, "{output}");
+    }
+    let refused = output.matches("It says that it doesn't have that one, and names nobody");
+    assert_eq!(refused.count(), 2, "{output}");
+    // Alice founded both, but nothing else links them.
+    let founder = format!("Found in both: {}\n", alice.fingerprint());
+    assert!(output.contains(&founder), "{output}");
+    assert_eq!(output.matches("Found in both: ").count(), 1, "{output}");
+}
+
+#[test]
 fn status_shows_that_a_state_was_rejected_and_why() {
     let network = Network::new();
     let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
@@ -537,6 +619,8 @@ fn status_shows_that_a_state_was_rejected_and_why() {
     };
     let before = official(&bob.status(&[]));
     assert!(before.contains("number 1, signed by "), "{before}");
+    // Otherwise, bob would get it from her, since he knows her address.
+    alice.stop_daemon();
     let (ok, _) = try_clone(&bob, url(&from_peer), "failed");
     assert!(!ok);
 
@@ -603,11 +687,14 @@ fn a_forged_or_changed_state_doesnt_change_what_others_list() {
         assert_eq!(official(&status), state);
 
         // Without anyone honest, there is an error instead of a wrong answer.
+        alice.stop_daemon();
         let alone = common::url(&output);
         let (ok, listed, error) = bob.try_git(&copy, &["ls-remote", alone]);
         assert!(!ok && listed.is_empty(), "{listed}");
         assert!(error.contains("the state isn't a valid one"), "{error}");
         assert_eq!(official(&bob.status(&[])), state);
+        // This starts her daemon again.
+        alice.git(&repo, &["ls-remote", "origin"]);
     }
 }
 

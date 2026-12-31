@@ -80,9 +80,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let data_dir = data_dir()?;
                 let pushed = push::push(&data_dir, &repo, &url, records, &updates, &options.push)?;
                 if let Some(number) = pushed.number.filter(|_| !options.quiet) {
-                    eprintln!(
-                        "Published the official state number {number}. Others can get it whenever this computer is on and connected."
-                    );
+                    eprintln!("Published the official state number {number}.");
                     if let Some(url) = &pushed.new_url {
                         eprintln!("{}", describe_new_url(url));
                     }
@@ -93,6 +91,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 stdout.flush()?;
                 if let Some(pack) = pushed.new_pack {
                     let _ = seed::share_new_pack(&data_dir, &repo, url.repo, pack);
+                }
+                if pushed.number.is_some() {
+                    spread(&data_dir, &url, options.quiet);
                 }
             }
             "" => {
@@ -290,10 +291,32 @@ fn seed(url: &RepoUrl, records: &Records, copies: io::Result<Copies>, quiet: boo
     }
 }
 
+/// Gives what was pushed to someone else who shares the repo, so that this computer isn't
+/// needed any more.
+fn spread(data_dir: &Path, url: &RepoUrl, quiet: bool) {
+    if io::stderr().is_terminal() && !quiet {
+        eprintln!("Giving it to others who share this repo. This can take a few minutes...");
+    }
+    match local::spread(data_dir, url.clone()) {
+        Ok(has_other) if !quiet => eprintln!("{}", describe_spread(has_other)),
+        Ok(_) => {}
+        // It is still published.
+        Err(error) => eprintln!("warning: only this computer has this update so far: {error}"),
+    }
+}
+
+fn describe_spread(has_other: bool) -> &'static str {
+    if has_other {
+        "Another computer has this update too now, so others can get it even while this one is off."
+    } else {
+        "Only this computer has this update so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected."
+    }
+}
+
 /// What a user has to know after pushing from another computer than before.
 fn describe_new_url(url: &RepoUrl) -> String {
     format!(
-        "This computer now shares the repo too, at a new URL: {url}\nThe old URL doesn't have these changes yet. From now on, push only from this computer, because the two don't update each other."
+        "This computer now shares the repo too, at a new URL: {url}\nFrom now on, push only from this computer. The other one misses what you push while it is off."
     )
 }
 

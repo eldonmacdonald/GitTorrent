@@ -55,6 +55,12 @@ fn describe_request(request: &Request) -> (&'static str, String) {
             let text = format!("pack: {pack}\nfirst chunk: {first}\n");
             ("request-for-chunks", text)
         }
+        Request::Peers(repo) => ("request-for-peers", format!("repo: {repo}\n")),
+        Request::Announce(repo, peer) => {
+            let text = format!("repo: {repo}\n{}", describe_peer(peer));
+            ("announcement", text)
+        }
+        Request::Offer(repo, number) => ("offer", format!("repo: {repo}\nnumber: {number}\n")),
     }
 }
 
@@ -72,7 +78,22 @@ fn describe_answer(answer: &Answer) -> (&'static str, String) {
             ("chunk", text)
         }
         Answer::UnknownPack => ("unknown-pack", String::new()),
+        Answer::Peers(peers) if peers.is_empty() => {
+            ("peers", "It names no other peers.\n".to_owned())
+        }
+        Answer::Peers(peers) => {
+            let peers = peers.iter().map(|peer| describe_peer(peer));
+            ("peers", peers.collect())
+        }
+        Answer::Noted => ("noted", String::new()),
+        Answer::Accepted => ("accepted", String::new()),
+        Answer::Declined => ("declined", String::new()),
     }
+}
+
+/// Anything could be sent as an address, even what changes the terminal display.
+fn describe_peer(peer: &str) -> String {
+    format!("peer: {}\n", peer.escape_debug())
 }
 
 fn describe_records(records: &Records) -> String {
@@ -173,6 +194,7 @@ mod tests {
 
     use gittorrent_core::chunks::Manifest;
     use gittorrent_core::identity::{Identity, Nickname};
+    use gittorrent_core::records::RepoId;
     use serde::Serialize;
 
     use super::*;
@@ -245,9 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn shows_requests_manifests_and_chunks() {
+    fn shows_every_field_of_other_messages() {
         let manifest = Manifest::of(&b"x"[..]).unwrap();
         let (pack, hash) = (manifest.id(), blake3::hash(b"x"));
+        let repo = RepoId::parse(&"ab".repeat(32)).unwrap();
         let request = |request| describe(&message(&request), Kind::Request);
         let answer = |answer| describe(&message(&answer), Kind::Answer);
         for (readable, name, line) in [
@@ -270,6 +293,26 @@ mod tests {
                 answer(Answer::Chunk(b"x".to_vec())),
                 "chunk",
                 format!("chunk size: 1 bytes\nchunk hash: {hash}\n"),
+            ),
+            (
+                request(Request::Peers(repo)),
+                "request-for-peers",
+                format!("repo: {repo}\n"),
+            ),
+            (
+                request(Request::Announce(repo, "a.onion".to_owned())),
+                "announcement",
+                format!("repo: {repo}\npeer: a.onion\n"),
+            ),
+            (
+                request(Request::Offer(repo, 7)),
+                "offer",
+                format!("repo: {repo}\nnumber: 7\n"),
+            ),
+            (
+                answer(Answer::Peers(vec!["a".to_owned(), "\u{1b}".to_owned()])),
+                "peers",
+                "peer: a\npeer: \\u{1b}\n".to_owned(),
             ),
         ] {
             assert_eq!(readable.name, name);

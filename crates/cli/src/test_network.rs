@@ -17,8 +17,9 @@ pub fn minute() -> Option<Duration> {
 }
 
 /// Syncs take place after one to two times as many milliseconds as
-/// `GITTORRENT_TEST_SYNC` says. If that isn't set, there are none, since they could
-/// otherwise change what a test sees at any moment.
+/// `GITTORRENT_TEST_SYNC` says. If that isn't set, there are none, and nodes don't tell
+/// each other about new repos either, since both could change what a test sees at any
+/// moment.
 pub fn times() -> Times {
     let min = milliseconds("GITTORRENT_TEST_SYNC");
     let never = Duration::from_secs(1_000_000);
@@ -26,6 +27,7 @@ pub fn times() -> Times {
         first: min.unwrap_or(never),
         min: min.unwrap_or(never),
         max: min.unwrap_or(never) * 2,
+        announces_new: min.is_some(),
     }
 }
 

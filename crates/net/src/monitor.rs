@@ -33,6 +33,10 @@ pub enum Purpose {
     Download,
     /// Finding out whether others can reach this node's own address.
     CheckAddress,
+    /// Asking who else shares the repo, and telling this node's own address.
+    FindPeers,
+    /// Giving others what was pushed here.
+    SendUpdate,
     /// Another node opened it.
     Serve,
 }

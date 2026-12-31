@@ -50,6 +50,9 @@ pub enum Request {
     SignNewRepo(Genesis, State),
     /// Sign the next state of a repo.
     Sign(State),
+    /// Give a repo's newest state to those who share it, including the given peers, until
+    /// one of them has it.
+    Spread(RepoId, Vec<OnionAddress>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +69,8 @@ pub enum Answer {
     Signed(Vec<u8>),
     /// It can't sign without the passphrase.
     Locked,
+    /// Whether another node has the state too.
+    Spread(bool),
 }
 
 /// What only the daemon knows.
@@ -77,6 +82,8 @@ pub struct Status {
     pub activity: Activity,
     /// The syncs of each repo that it serves.
     pub syncs: Vec<(RepoId, Syncs)>,
+    /// Who else may share each of these repos.
+    pub known: Vec<(RepoId, Vec<OnionAddress>)>,
 }
 
 /// What the daemon sends: the length of the answer or error, then itself.
@@ -130,6 +137,15 @@ pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<String>
     match ask(data_dir, &Request::Records(url.repo, url.peers))? {
         Answer::Records(records) => Ok((records, None)),
         Answer::OnlyStored(records, reason) => Ok((records, Some(reason))),
+        answer => Err(unexpected(&answer)),
+    }
+}
+
+/// Gives the newest state of the repo at a URL to others who share it. Returns whether one
+/// of them has it. This waits until one does, or none can be reached.
+pub fn spread(data_dir: &Path, url: RepoUrl) -> Result<bool, Box<dyn Error>> {
+    match ask(data_dir, &Request::Spread(url.repo, url.peers))? {
+        Answer::Spread(has_other) => Ok(has_other),
         answer => Err(unexpected(&answer)),
     }
 }

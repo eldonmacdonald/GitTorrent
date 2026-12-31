@@ -44,6 +44,10 @@ name = "commits"
 required-features = ["test-transport"]
 
 [[test]]
+name = "discover"
+required-features = ["test-transport"]
+
+[[test]]
 name = "fetch"
 required-features = ["test-transport"]
 

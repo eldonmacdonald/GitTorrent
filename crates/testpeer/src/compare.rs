@@ -110,7 +110,7 @@ async fn compare_known(
                 log.say("It has that one too, so both repos are on the same node.");
                 is_linked = true;
             } else {
-                log.say("It says that it doesn't have that one.");
+                log.say("It says that it doesn't have that one, and names nobody who does.");
             }
         }
     }
@@ -187,6 +187,10 @@ impl Wanted<'_> {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         if is_given(protocol::request_records(stream, self.url.repo).await)? {
+            return Ok(true);
+        }
+        // Knowing who has it would show that this node is interested in it.
+        if is_given(protocol::request_peers(stream, self.url.repo).await)? {
             return Ok(true);
         }
         for pack in &self.repo.packs {
@@ -328,8 +332,12 @@ mod tests {
             packs: vec![pack.id],
         };
         let records = Records::new(&genesis, &state, founder);
-        let packs = vec![pack];
-        (genesis.id(), Repo { records, packs })
+        let repo = Repo {
+            records,
+            packs: vec![pack],
+            peers: Vec::new(),
+        };
+        (genesis.id(), repo)
     }
 
     /// Serves one repo at each address.
@@ -420,7 +428,7 @@ mod tests {
         let (result, output, dir) = run(repos, usize::MAX, None).await;
         assert_eq!(result, Ok(()), "{output}");
         assert!(output.ends_with("\nNone of them is in both.\n"), "{output}");
-        let refused = output.matches("It says that it doesn't have that one.");
+        let refused = output.matches("It says that it doesn't have that one, and names nobody");
         assert_eq!(refused.count(), 2, "{output}");
         // The address, repo, founder, random value, two signatures, commit, pack and
         // the hash of its chunk.
@@ -437,11 +445,13 @@ mod tests {
             names.sort();
             let expected = [
                 "0001-records.txt",
-                "0002-manifest.txt",
-                "0003-chunk.txt",
-                "0004-unknown-repo.txt",
-                "0005-unknown-pack.txt",
-                "0006-unknown-pack.txt",
+                "0002-peers.txt",
+                "0003-manifest.txt",
+                "0004-chunk.txt",
+                "0005-unknown-repo.txt",
+                "0006-unknown-repo.txt",
+                "0007-unknown-pack.txt",
+                "0008-unknown-pack.txt",
             ];
             assert_eq!(names, expected);
         }
@@ -476,8 +486,21 @@ mod tests {
         assert!(result.unwrap_err().contains("can link these repos"));
         let same_node = "It has that one too, so both repos are on the same node.";
         assert_eq!(output.matches(same_node).count(), 1, "{output}");
-        let place = "second URL: pack in 0005-manifest";
+        let place = "second URL: pack in 0007-manifest";
         assert!(output.contains(place), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_named_for_both_repos_is_found() {
+        let mut repos = [repo(&identity(), b"one"), repo(&identity(), b"two")];
+        let peer = OnionAddress::from_public_key([9; 32]);
+        for (_, repo) in &mut repos {
+            repo.peers.push(peer.to_string());
+        }
+        let (result, output, _dir) = run(repos, usize::MAX, None).await;
+        assert!(result.unwrap_err().contains("can link these repos"));
+        let expected = format!("Found in both: {peer}\n    first URL: peer in 0002-peers\n");
+        assert!(output.contains(&expected), "{output}");
     }
 
     #[tokio::test]

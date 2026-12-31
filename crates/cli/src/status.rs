@@ -37,6 +37,8 @@ struct Details {
     address: Option<OnionAddress>,
     /// Whom this node got it from. There are none if it publishes the repo itself.
     peers: Vec<OnionAddress>,
+    /// Others who shared it when this node last heard of them.
+    known: Vec<OnionAddress>,
     /// How many commits it has that git didn't get yet, or why it can't count them.
     new_commits: io::Result<usize>,
 }
@@ -48,7 +50,9 @@ fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
         Some(records) => {
             let (address, peers) = (store.address(id)?, store.peers(id)?);
             let new_commits = new_commits(&store, &records, id);
-            details(&records, id, address, peers, new_commits).map(Some)
+            let known = store.known_peers(id)?;
+            let known = known.into_iter().map(|peer| peer.address).collect();
+            details(&records, id, address, peers, known, new_commits).map(Some)
         }
         // It was removed in the meantime.
         None => Ok(None),
@@ -78,6 +82,7 @@ fn details(
     id: RepoId,
     address: Option<OnionAddress>,
     peers: Vec<OnionAddress>,
+    known: Vec<OnionAddress>,
     new_commits: io::Result<usize>,
 ) -> io::Result<Details> {
     let proven = records.prove(id).map_err(io::Error::other)?;
@@ -85,6 +90,7 @@ fn details(
         proven,
         address,
         peers,
+        known,
         new_commits,
     })
 }
@@ -197,7 +203,10 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
     text += &describe_syncs(syncs, details);
     text += &format!("  Connected peers: {connected}\n");
     if verbose {
-        text += &describe_peers(activity, id, &details.peers);
+        // The daemon also knows those that it only heard of.
+        let known = daemon.and_then(|daemon| daemon.known.iter().find(|(repo, _)| *repo == id));
+        let known = known.map_or(&details.known, |(_, known)| known);
+        text += &describe_peers(activity, id, &[&details.peers[..], known].concat());
     }
     text + &format!("  URL: {url}\n  Note: {note}\n")
 }
@@ -272,6 +281,8 @@ fn describe_circuits(circuits: &[Circuit], id: RepoId) -> String {
             Purpose::GetState => "getting the official state",
             Purpose::Download => "downloading",
             Purpose::CheckAddress => "checking whether others can reach this node",
+            Purpose::FindPeers => "finding more peers",
+            Purpose::SendUpdate => "giving others what was pushed here",
             Purpose::Serve => "answering a peer",
         };
         let closed = match circuit.closed {
@@ -345,7 +356,7 @@ mod tests {
             membership: membership.sign(&founder),
             state: state.sign(&maintainer),
         };
-        let details = details(&records, id, address, peers.to_vec(), Ok(0));
+        let details = details(&records, id, address, peers.to_vec(), Vec::new(), Ok(0));
         let repo = Repo { id, details };
         (
             repo,
@@ -360,6 +371,7 @@ mod tests {
             served: served.to_vec(),
             activity,
             syncs: Vec::new(),
+            known: Vec::new(),
         }
     }
 
@@ -543,6 +555,30 @@ mod tests {
         for (section, circuits) in [(first, 1), (second, 1), (unknown, 1)] {
             assert_eq!(section.matches(opened).count(), circuits, "{section}");
         }
+    }
+
+    #[test]
+    fn verbose_also_lists_peers_that_others_told_about() {
+        let (mut repo, ..) = repo(Some(address(1)), &[address(2)]);
+        let id = repo.id;
+        repo.details.as_mut().unwrap().known = vec![address(2), address(3)];
+        let repos = [repo];
+        let line = |byte| format!("    {}  not connected now", address(byte));
+
+        // Without the daemon, those that it saved are known.
+        let stopped = describe(None, &repos, true);
+        assert_has(&stopped, &line(2));
+        assert_has(&stopped, &line(3));
+        assert_eq!(stopped.matches("not connected now").count(), 2);
+
+        let mut daemon = daemon(&[(id, address(1))], Activity::default());
+        daemon.known = vec![(id, vec![address(4), address(2)])];
+        let running = describe(Some(&daemon), &repos, true);
+        assert_has(&running, &line(2));
+        assert_has(&running, &line(4));
+        assert_eq!(running.matches("not connected now").count(), 2);
+        let short = describe(Some(&daemon), &repos, false);
+        assert!(!short.contains(&address(4).to_string()), "{short}");
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::io;
 use std::time::Duration;
 
 use gittorrent_core::chunks::{CHUNK_SIZE, Manifest, PackId};
+use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::{BadRecord, Records, RepoId, State};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -15,12 +16,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Comes first in every message, before the length and the content.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 
 const MAX_REQUEST: u32 = 1024;
 const MAX_ANSWER: u32 = 16 * 1024 * 1024;
 
 const MAX_CHUNK_ANSWER: u32 = CHUNK_SIZE as u32 + 1024;
+
+/// The most addresses of other peers in one answer.
+pub const MAX_PEERS: usize = 50;
+/// Each address has 62 characters.
+const MAX_PEERS_ANSWER: u32 = MAX_PEERS as u32 * 64;
 
 /// The most that a repo's records can take up, so that they fit in an answer.
 pub const MAX_RECORDS: usize = MAX_ANSWER as usize - 1024;
@@ -41,6 +47,16 @@ pub enum Request {
     /// Asks for all of a pack's chunks from this one on, counted from 0. Each
     /// comes in its own answer.
     Chunks(PackId, u32),
+    /// Asks for the addresses of others who share the repo.
+    Peers(RepoId),
+    /// Tells that the repo can also be found at this address, which is usually the
+    /// sender's own. Tor doesn't tell who opened a connection.
+    Announce(RepoId, String),
+    /// Offers the state with this number, which is newer than the one that the other
+    /// side may have. If it accepts, the two change roles: from then on, it sends the
+    /// requests over this connection, until it has everything and closes it. So the
+    /// one who offers something never has to say where it can be found.
+    Offer(RepoId, u64),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +67,14 @@ pub enum Answer {
     Manifest(Vec<u8>),
     Chunk(Vec<u8>),
     UnknownPack,
+    /// Written as text, as in a URL. Nothing but onion addresses may be in it.
+    Peers(Vec<String>),
+    /// The answer to an announcement.
+    Noted,
+    /// Now the one who accepted an offer sends requests.
+    Accepted,
+    /// The offer isn't needed, or not now.
+    Declined,
 }
 
 /// Where a node gets what it serves for one repo.
@@ -63,6 +87,16 @@ pub trait Source {
     /// Returns `None` after the pack's last chunk, or if the repo has no such
     /// pack.
     fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>>;
+
+    /// The addresses of others who share the repo, of which at most `MAX_PEERS` are
+    /// sent.
+    fn peers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Gets told that the repo can also be found at this address. Anyone can claim
+    /// that.
+    fn announced(&self, _peer: OnionAddress) {}
 }
 
 /// Why a peer didn't give a usable answer.
@@ -78,6 +112,7 @@ pub enum Error {
     BadRecord(BadRecord),
     BadManifest,
     BadChunk,
+    BadPeer,
 }
 
 impl fmt::Display for Error {
@@ -98,6 +133,10 @@ impl fmt::Display for Error {
             Self::BadRecord(record) => write!(f, "{record}"),
             Self::BadManifest => write!(f, "a manifest doesn't match the repo's state"),
             Self::BadChunk => write!(f, "a chunk doesn't match its manifest"),
+            Self::BadPeer => write!(
+                f,
+                "it sent an address of another peer that isn't an onion address"
+            ),
         }
     }
 }
@@ -164,6 +203,63 @@ where
     }
 }
 
+/// Asks a peer for the addresses of others who share the repo. If one of them isn't an
+/// onion address, all are refused, because no honest peer sends that.
+pub async fn request_peers<S>(stream: &mut S, repo: RepoId) -> Result<Vec<OnionAddress>, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(stream, &Request::Peers(repo)).await?;
+    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
+        Answer::Peers(peers) if peers.len() > MAX_PEERS => Err(Error::TooLong),
+        Answer::Peers(peers) => {
+            let peers = peers.iter().map(|peer| OnionAddress::parse(peer));
+            peers.collect::<Option<_>>().ok_or(Error::BadPeer)
+        }
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Tells a peer where else the repo can be found.
+pub async fn announce<S>(stream: &mut S, repo: RepoId, peer: OnionAddress) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(stream, &Request::Announce(repo, peer.to_string())).await?;
+    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
+        Answer::Noted => Ok(()),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Offers a peer the state with this number. If this returns true, the peer wants it,
+/// so `serve` has to answer its requests over the same connection.
+pub async fn offer<S>(stream: &mut S, repo: RepoId, number: u64) -> Result<bool, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(stream, &Request::Offer(repo, number)).await?;
+    match receive_answer(stream, MAX_PEERS_ANSWER).await? {
+        Answer::Accepted => Ok(true),
+        Answer::Declined => Ok(false),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Answers the offer that `serve` returned. After accepting it, this side sends the
+/// requests.
+pub async fn answer_offer<S>(stream: &mut S, accept: bool) -> Result<(), Error>
+where
+    S: AsyncWrite + Unpin,
+{
+    let answer = if accept {
+        Answer::Accepted
+    } else {
+        Answer::Declined
+    };
+    send_in_time(stream, &answer).await
+}
+
 async fn receive_answer<S>(stream: &mut S, max_length: u32) -> Result<Answer, Error>
 where
     S: AsyncRead + Unpin,
@@ -177,20 +273,25 @@ where
 }
 
 /// Answers a peer that connected to the address of `repo`, until it closes the
-/// connection. It learns nothing about this node's other repos.
-pub async fn serve<S>(stream: &mut S, repo: RepoId, source: &impl Source) -> Result<(), Error>
+/// connection. It learns nothing about this node's other repos. If the peer offers a
+/// state, this returns its number, and `answer_offer` has to follow.
+pub async fn serve<S>(
+    stream: &mut S,
+    repo: RepoId,
+    source: &impl Source,
+) -> Result<Option<u64>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
         let request = match in_time(receive(stream, MAX_REQUEST)).await {
             Ok(Some(request)) => request,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(None),
             Err(Error::OtherVersion) => {
                 // This is all that nodes with any other version understand.
                 stream.write_all(&[VERSION]).await?;
                 stream.flush().await?;
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
@@ -212,6 +313,21 @@ where
                 }
                 Answer::UnknownPack
             }
+            Request::Peers(wanted) | Request::Announce(wanted, _) | Request::Offer(wanted, _)
+                if wanted != repo =>
+            {
+                Answer::UnknownRepo
+            }
+            Request::Peers(_) => {
+                let mut peers = source.peers();
+                peers.truncate(MAX_PEERS);
+                Answer::Peers(peers)
+            }
+            Request::Announce(_, peer) => {
+                source.announced(OnionAddress::parse(&peer).ok_or(Error::BadPeer)?);
+                Answer::Noted
+            }
+            Request::Offer(_, number) => return Ok(Some(number)),
         };
         send_in_time(stream, &answer).await?;
     }
@@ -276,6 +392,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     use gittorrent_core::identity::{Identity, Nickname};
     use gittorrent_core::records::Genesis;
@@ -341,7 +458,7 @@ mod tests {
     }
 
     /// Sends `message` to a node that serves a repo, and returns all it answers.
-    async fn answer_to(message: &[u8]) -> (Result<(), Error>, Vec<u8>) {
+    async fn answer_to(message: &[u8]) -> (Result<Option<u64>, Error>, Vec<u8>) {
         let (state, records) = new_repo();
         let (mut client, mut server) = duplex(1 << 20);
         client.write_all(message).await.unwrap();
@@ -519,6 +636,163 @@ mod tests {
         assert!(matches!(error, Error::Malformed), "{error:?}");
     }
 
+    /// Knows peers, and remembers what was announced.
+    #[derive(Default)]
+    struct Known {
+        peers: Vec<String>,
+        announced: Mutex<Vec<OnionAddress>>,
+    }
+
+    impl Source for Known {
+        fn records(&self) -> io::Result<Records> {
+            unreachable!()
+        }
+
+        fn manifest(&self, _: PackId) -> io::Result<Option<Manifest>> {
+            unreachable!()
+        }
+
+        fn chunk(&self, _: PackId, _: usize) -> io::Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+
+        fn peers(&self) -> Vec<String> {
+            self.peers.clone()
+        }
+
+        fn announced(&self, peer: OnionAddress) {
+            self.announced.lock().unwrap().push(peer);
+        }
+    }
+
+    fn address(number: usize) -> OnionAddress {
+        OnionAddress::from_public_key([u8::try_from(number).unwrap(); 32])
+    }
+
+    fn repo(name: &str) -> RepoId {
+        RepoId::parse(&name.repeat(32)).unwrap()
+    }
+
+    /// Asks for the peers of `wanted` at the address of the repo `aa`.
+    async fn peers_of(wanted: &str, known: &Known) -> Result<Vec<OnionAddress>, Error> {
+        let (mut client, mut server) = duplex(64);
+        let serving = async {
+            let result = serve(&mut server, repo("aa"), known).await;
+            drop(server);
+            result
+        };
+        let asking = async {
+            let result = request_peers(&mut client, repo(wanted)).await;
+            drop(client);
+            result
+        };
+        let (served, answer) = tokio::join!(serving, asking);
+        assert_eq!(served.unwrap(), None);
+        answer
+    }
+
+    #[tokio::test]
+    async fn peers_are_given_only_for_the_repo_at_that_address() {
+        let addresses: Vec<_> = (0..=MAX_PEERS).map(address).collect();
+        let known = |count| Known {
+            peers: addresses[..count].iter().map(|a| a.to_string()).collect(),
+            ..Known::default()
+        };
+        for count in [0, 1, MAX_PEERS] {
+            let answer = peers_of("aa", &known(count)).await.unwrap();
+            assert_eq!(answer, addresses[..count]);
+        }
+        // The rest is left out, since the answer would be refused.
+        let answer = peers_of("aa", &known(MAX_PEERS + 1)).await.unwrap();
+        assert_eq!(answer, addresses[..MAX_PEERS]);
+
+        let answer = peers_of("bb", &known(2)).await;
+        assert!(matches!(answer, Err(Error::UnknownRepo)), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_isnt_an_onion_address_is_never_accepted() {
+        for bad in [
+            "192.0.2.1:9418",
+            "192.0.2.1",
+            "[2001:db8::1]:443",
+            "a.b",
+            "",
+        ] {
+            let known = Known {
+                peers: vec![address(1).to_string(), bad.to_owned()],
+                ..Known::default()
+            };
+            let answer = peers_of("aa", &known).await;
+            assert!(matches!(answer, Err(Error::BadPeer)), "{bad}: {answer:?}");
+
+            let (mut client, mut server) = duplex(1024);
+            let announcement = Request::Announce(repo("aa"), bad.to_owned());
+            client.write_all(&message(&announcement)).await.unwrap();
+            let served = serve(&mut server, repo("aa"), &known).await;
+            assert!(matches!(served, Err(Error::BadPeer)), "{bad}: {served:?}");
+            assert_eq!(*known.announced.lock().unwrap(), []);
+        }
+
+        // Neither are too many of them.
+        let peers = vec![String::new(); MAX_PEERS + 1];
+        let (mut client, mut server) = duplex(1 << 20);
+        let answer = message(&Answer::Peers(peers));
+        server.write_all(&answer).await.unwrap();
+        let answer = request_peers(&mut client, repo("aa")).await;
+        assert!(matches!(answer, Err(Error::TooLong)), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn an_announcement_counts_only_for_the_repo_at_that_address() {
+        let known = Known::default();
+        let (mut client, mut server) = duplex(64);
+        let asking = async {
+            announce(&mut client, repo("aa"), address(1)).await.unwrap();
+            let other = announce(&mut client, repo("bb"), address(2)).await;
+            assert!(matches!(other, Err(Error::UnknownRepo)), "{other:?}");
+            drop(client);
+        };
+        let (served, ()) = tokio::join!(serve(&mut server, repo("aa"), &known), asking);
+        assert_eq!(served.unwrap(), None);
+        assert_eq!(*known.announced.lock().unwrap(), [address(1)]);
+    }
+
+    #[tokio::test]
+    async fn after_an_offer_is_accepted_the_other_side_asks() {
+        let (state, records) = new_repo();
+        let id = state.repo;
+        for accepts in [true, false] {
+            let (mut offering, mut receiving) = duplex(10_000);
+            let offer = async {
+                let accepted = offer(&mut offering, id, state.number).await.unwrap();
+                assert_eq!(accepted, accepts);
+                if accepted {
+                    let served = serve(&mut offering, id, &records).await;
+                    assert_eq!(served.unwrap(), None);
+                }
+            };
+            let receive = async {
+                let number = serve(&mut receiving, id, &Known::default()).await;
+                assert_eq!(number.unwrap(), Some(state.number));
+                answer_offer(&mut receiving, accepts).await.unwrap();
+                if accepts {
+                    let received = request_records(&mut receiving, id).await.unwrap();
+                    assert_eq!(received, (records.clone(), state.clone()));
+                    let manifest = request_manifest(&mut receiving, state.packs[0]).await;
+                    assert_eq!(manifest.unwrap().len(), 2);
+                }
+                drop(receiving);
+            };
+            tokio::join!(offer, receive);
+        }
+
+        // At the address of another repo, it isn't even considered.
+        let (served, answer) = answer_to(&message(&Request::Offer(repo("bb"), 9))).await;
+        assert_eq!(served.unwrap(), None);
+        assert_eq!(answer, message(&Answer::UnknownRepo));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_peer_cant_keep_a_connection_open_forever() {
         let (state, records) = new_repo();
@@ -540,6 +814,13 @@ mod tests {
         let manifest = Answer::Manifest(vec![0; MAX_MANIFEST]);
         let content = postcard::to_allocvec(&manifest).unwrap();
         assert!(content.len() <= MAX_ANSWER as usize);
+
+        let peers = Answer::Peers(vec![address(1).to_string(); MAX_PEERS]);
+        let content = postcard::to_allocvec(&peers).unwrap();
+        assert!(content.len() <= MAX_PEERS_ANSWER as usize);
+        let announcement = Request::Announce(repo("aa"), address(1).to_string());
+        let content = postcard::to_allocvec(&announcement).unwrap();
+        assert!(content.len() <= MAX_REQUEST as usize);
 
         let chunk = Answer::Chunk(vec![0; CHUNK_SIZE]);
         let content = postcard::to_allocvec(&chunk).unwrap();
