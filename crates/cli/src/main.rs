@@ -11,7 +11,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gittorrent::sync::Times;
-use gittorrent::{autostart, commits, daemon, data_dir, local, passphrase, scrub, stop};
+use gittorrent::{
+    autostart, commits, daemon, data_dir, local, passphrase, review, scrub, sending, stop,
+};
 use gittorrent_core::config::Config;
 use gittorrent_core::identity::{Identity, LockedIdentity, Nickname, Profile};
 use gittorrent_gitio::repo::Repo;
@@ -37,6 +39,9 @@ enum Command {
     /// Remove your real name, exact times and signatures from commits and tags that aren't
     /// published yet
     Scrub,
+    /// Work with patches that you or others submitted
+    #[command(subcommand)]
+    Patch(PatchCommand),
     /// Show whether everything works, your repos, and recent problems
     Status {
         /// Also show each peer's address and the Tor circuits of the last hour
@@ -74,6 +79,17 @@ enum IdentityCommand {
     Import { file: PathBuf },
     /// Enter your passphrase now, such as for an editor that can't ask for it
     Unlock,
+}
+
+#[derive(Subcommand)]
+enum PatchCommand {
+    /// List this git repo's patches that aren't merged, with their titles and who submitted them
+    List,
+    /// Send a patch that you submitted now, instead of after a random time
+    Send {
+        /// The patch's ID, which the push printed
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -115,6 +131,11 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Identity(IdentityCommand::Unlock) => unlock_identity(&data_dir),
         Command::Init { all } => init::init(&data_dir, all),
         Command::Scrub => scrub(&data_dir),
+        Command::Patch(PatchCommand::List) => list_patches(&data_dir),
+        Command::Patch(PatchCommand::Send { id }) => {
+            println!("{}", sending::send_now(&data_dir, &id)?);
+            Ok(())
+        }
         Command::Status { verbose } => status::show(&data_dir, verbose),
         Command::Unseed { repo_id } => unseed::unseed(&data_dir, &repo_id),
         Command::Config { setting, value } => configure(&data_dir, setting.zip(value)),
@@ -177,6 +198,12 @@ fn scrub(data_dir: &Path) -> Result<(), Box<dyn Error>> {
     let identity = load_identity(data_dir)?;
     let repo = Repo::open(Path::new("."))?;
     println!("{}", scrub::scrub(data_dir, &repo, identity.profile())?);
+    Ok(())
+}
+
+fn list_patches(data_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let repo = Repo::open(Path::new("."))?;
+    println!("{}", review::list(data_dir, &repo)?);
     Ok(())
 }
 

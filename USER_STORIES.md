@@ -353,13 +353,14 @@ As a maintainer, I want to list submitted patches with their title and author fi
 
 ### US-29: Hide when and where I publish
 
-As a contributor, I want patches sent over fresh circuits after a random, skippable delay, so that they are harder to match to my node or online times.
+As a contributor or maintainer, I want what I publish sent over fresh circuits, and patches also after a random, skippable delay, so that it is harder to match to my node or online times.
 
 **AC:**
 - The push says when the patch will be sent, 5 to 60 minutes later, and that `gittorrent patch send <id>` sends it now. After a `git fetch` on another node, `gittorrent patch list` there shows the patch only once it has been sent.
+- A push to an official branch is sent at once, without a delay, and says that others can see when it was published.
 - `gittorrent status --verbose` shows that each patch, and each push to an official branch, used its own new Tor circuit that isn't shared with seeding or syncing.
 - What the test peer saves when it receives a patch doesn't contain the sender's onion address.
-- When the test peer asks the sender's node directly, the node doesn't offer its own new patch or official update until another peer has offered it back.
+- When the test peer asks the sender's node directly, the node doesn't offer its own new patch or official update until another peer has offered it back. If no other peer can be reached, it offers an official update anyway, because nobody could get it otherwise, but a patch waits.
 - If the daemon is stopped or no peer is reachable when the patch is due, it is sent once that changes.
 
 ### US-16: Review and merge a patch
@@ -438,6 +439,7 @@ As a founder, I want to add a maintainer by identity, so that official updates d
 **AC:**
 - After `gittorrent maintainer add <identity>`, `gittorrent status` on other nodes lists that identity as a maintainer. That person can push to official branches, and other nodes get the commits with `git fetch`.
 - The new maintainer can publish while the founder is offline.
+- A maintainer who has pushed before still gets what another maintainer pushed while their node was off, as long as some node that has it is online. Once their node is back, a push without those commits is refused, and `git fetch` gets them. After a merge, the push is accepted. This works for the founder too.
 - Only the founder can add a maintainer. For anyone else, the command is refused. When the test peer sends a membership change signed by someone else, the maintainers that other nodes list don't change.
 
 ### US-32: Remove a maintainer
@@ -507,7 +509,7 @@ As a new user, I want a README and threat model that state what is and isn't pro
 **AC:**
 - The README says what is protected and what isn't, links to the threat model and doesn't promise absolute anonymity.
 - It says that Arti is younger than C Tor and that all contributions under one identity are publicly linked.
-- The threat model covers writing style, identifying file contents, observers who can match Tor traffic or online times, and seized computers. It also covers what a URL gives away: its first address usually belongs to whoever shared it, and anyone can see when that node is online. It says that DHT nodes can see which repo IDs are announced and looked up, but not by whom.
+- The threat model covers writing style, identifying file contents, observers who can match Tor traffic or online times, and seized computers. It also covers what a URL gives away: its first address usually belongs to whoever shared it, and anyone can see when that node is online. It says that the time of a push to an official branch isn't hidden, which matters most for maintainers whose address isn't in the URL. It says that DHT nodes can see which repo IDs are announced and looked up, but not by whom.
 - Following the README on a clean Linux computer is enough to install GitTorrent and clone a repo, both from a full URL and from a bare repo ID.
 
 ### US-35: Verify the protocol

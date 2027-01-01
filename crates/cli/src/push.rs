@@ -165,7 +165,7 @@ pub fn push(
             peers: vec![seeded.address],
         });
     }
-    if !store.update(id, official, signed, &mut new_packs)? {
+    if !store.publish(id, official, signed, &mut new_packs)? {
         return Err("another push changed this repo in the meantime, so nothing was published. Run git fetch, then push again".into());
     }
     if let Err(error) = store.set_published(id) {

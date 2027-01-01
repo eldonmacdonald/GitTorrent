@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::RepoId;
+use gittorrent_core::records::{PatchId, RepoId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -35,12 +35,12 @@ pub enum Purpose {
     CheckAddress,
     /// Asking who else shares the repo, and telling this node's own address.
     FindPeers,
-    /// Giving others what was pushed here.
-    SendUpdate,
+    /// Giving others the official state with this number, which was pushed here.
+    SendUpdate(u64),
     /// Getting the patches that others have.
     GetPatches,
-    /// Giving others a patch that was submitted here.
-    SendPatch,
+    /// Giving others this patch, which was submitted here.
+    SendPatch(PatchId),
     /// Another node opened it.
     Serve,
 }

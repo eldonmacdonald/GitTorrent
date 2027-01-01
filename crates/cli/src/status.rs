@@ -8,9 +8,10 @@ use std::time::SystemTime;
 
 use gittorrent::fetch;
 use gittorrent::local::{self, Status};
+use gittorrent::sending::describe_time;
 use gittorrent::sync::Syncs;
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{Proven, Records, RepoId};
+use gittorrent_core::records::{PatchId, Proven, Records, RepoId};
 use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::count::count_commits;
@@ -43,6 +44,10 @@ struct Details {
     new_commits: io::Result<usize>,
     /// How many patches it has, whoever submitted them.
     patches: usize,
+    /// Those of them that were submitted here and not sent yet, and when they are due.
+    unsent: Vec<(PatchId, SystemTime)>,
+    /// The number of the state that it offers to others while it holds back a newer one.
+    offered: Option<u64>,
 }
 
 /// Reads what is stored, which works without the daemon.
@@ -55,13 +60,17 @@ fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
             let known = store.known_peers(id)?;
             let known = known.into_iter().map(|peer| peer.address).collect();
             let proven = records.prove(id).map_err(io::Error::other)?;
+            let unsent = store.unsent_patches(id)?;
+            let offered = store.held_back(id)?.map(|(_, state)| state.number);
             Ok(Some(Details {
                 proven,
                 address,
                 peers,
                 known,
                 new_commits,
-                patches: store.patches(id)?.len(),
+                patches: store.patches(id)?.len() + unsent.len(),
+                unsent,
+                offered,
             }))
         }
         // It was removed in the meantime.
@@ -188,12 +197,21 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
         "  Founder:         {}\n  Official state:  number {}, signed by {}\n",
         proven.founder, proven.state.number, proven.signer
     );
+    if let Some(offered) = details.offered {
+        text += &format!(
+            "  Offered state:   number {offered}, until someone else offers number {}\n",
+            proven.state.number
+        );
+    }
     let syncs = daemon.map(|daemon| {
         let syncs = daemon.syncs.iter().find(|(repo, _)| *repo == id);
         syncs.map(|(_, syncs)| syncs)
     });
     text += &describe_syncs(syncs, details);
     text += &format!("  Stored patches:  {}\n", details.patches);
+    for (patch, due) in &details.unsent {
+        text += &format!("  Waiting patch:   {patch}, due {}\n", describe_time(*due));
+    }
     text += &format!("  Connected peers: {connected}\n");
     if verbose {
         // The daemon also knows those that it only heard of.
@@ -271,14 +289,18 @@ fn describe_circuits(circuits: &[Circuit], id: RepoId) -> String {
     let mut text = String::new();
     for circuit in circuits.iter().filter(|circuit| circuit.repo == id) {
         let purpose = match circuit.purpose {
-            Purpose::GetState => "getting the official state",
-            Purpose::Download => "downloading",
-            Purpose::CheckAddress => "checking whether others can reach this node",
-            Purpose::FindPeers => "finding more peers",
-            Purpose::SendUpdate => "giving others what was pushed here",
-            Purpose::GetPatches => "getting patches",
-            Purpose::SendPatch => "giving others a patch that was submitted here",
-            Purpose::Serve => "answering a peer",
+            Purpose::GetState => "getting the official state".to_owned(),
+            Purpose::Download => "downloading".to_owned(),
+            Purpose::CheckAddress => "checking whether others can reach this node".to_owned(),
+            Purpose::FindPeers => "finding more peers".to_owned(),
+            Purpose::SendUpdate(number) => {
+                format!("giving others the official state number {number}, which was pushed here")
+            }
+            Purpose::GetPatches => "getting patches".to_owned(),
+            Purpose::SendPatch(patch) => {
+                format!("giving others the patch {patch}, which was submitted here")
+            }
+            Purpose::Serve => "answering a peer".to_owned(),
         };
         let closed = match circuit.closed {
             Some(time) => format!("last used {}", describe_time(time)),
@@ -300,12 +322,6 @@ fn describe_problem(problem: &Problem) -> String {
         None => problem.reason.clone(),
     };
     format!("  {time}  repo {}: {what}\n", problem.repo)
-}
-
-/// Not in the local timezone, so that sharing the output doesn't give it away.
-fn describe_time(time: SystemTime) -> String {
-    let time = humantime::format_rfc3339_seconds(time).to_string();
-    time.replace('T', " ").replace('Z', " UTC")
 }
 
 #[cfg(test)]
@@ -358,6 +374,8 @@ mod tests {
             known: Vec::new(),
             new_commits: Ok(0),
             patches: 3,
+            unsent: Vec::new(),
+            offered: None,
         };
         let details = Ok(details);
         let repo = Repo { id, details };
@@ -430,6 +448,27 @@ mod tests {
         // Only --verbose shows these.
         assert!(!text.contains(&address(9).to_string()), "{text}");
         assert!(!text.contains("circuits"), "{text}");
+    }
+
+    #[test]
+    fn what_waits_to_be_sent_is_shown() {
+        let (mut repo, _, signer) = repo(Some(address(1)), &[]);
+        let patch = |byte: &str| PatchId::parse(&byte.repeat(32)).unwrap();
+        let details = repo.details.as_mut().unwrap();
+        let later = time() + Duration::from_secs(60);
+        details.unsent = vec![(patch("ab"), time()), (patch("cd"), later)];
+        details.offered = Some(5);
+        let text = describe(None, &[repo], false);
+        let state = format!(
+            "  Official state:  number 7, signed by {signer}\n  Offered state:   number 5, until someone else offers number 7\n"
+        );
+        assert!(text.contains(&state), "{text}");
+        let patches = format!(
+            "  Stored patches:  3\n  Waiting patch:   {}, due 2026-12-29 21:30:05 UTC\n  Waiting patch:   {}, due 2026-12-29 21:31:05 UTC\n",
+            patch("ab"),
+            patch("cd")
+        );
+        assert!(text.contains(&patches), "{text}");
     }
 
     #[test]
@@ -526,12 +565,15 @@ mod tests {
             address,
         };
         let end = Some(time() + Duration::from_secs(60));
+        let patch = PatchId::parse(&"ab".repeat(32)).unwrap();
         let activity = Activity {
             peers: vec![peer(&first, Some(address(1))), peer(&second, None)],
             circuits: vec![
                 circuit("1.1", &first, Purpose::Download, None),
                 circuit("1.2", &second, Purpose::Serve, end),
                 circuit("1.3", &unknown, Purpose::GetState, end),
+                circuit("1.4", &first, Purpose::SendUpdate(8), end),
+                circuit("1.5", &first, Purpose::SendPatch(patch), end),
             ],
             problems: Vec::new(),
         };
@@ -556,7 +598,20 @@ mod tests {
         assert_has(&second, &line);
         let line = format!("    1.3  getting the official state, {opened}, {closed}");
         assert_has(&unknown, &line);
-        for (section, circuits) in [(first, 1), (second, 1), (unknown, 1)] {
+        // Each update and patch is named, so that one can see that it had its own circuit.
+        for (id, purpose) in [
+            (
+                "1.4",
+                "giving others the official state number 8, which was pushed here".to_owned(),
+            ),
+            (
+                "1.5",
+                format!("giving others the patch {patch}, which was submitted here"),
+            ),
+        ] {
+            assert_has(&first, &format!("    {id}  {purpose}, {opened}, {closed}"));
+        }
+        for (section, circuits) in [(first, 3), (second, 1), (unknown, 1)] {
             assert_eq!(section.matches(opened).count(), circuits, "{section}");
         }
     }

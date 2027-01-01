@@ -8,7 +8,7 @@ use gittorrent_core::records::{Genesis, Membership, Patch, PatchId, State};
 use serde::Serialize;
 
 use crate::Repo;
-use crate::patch::{self, REVEALING};
+use crate::patch::{self, REVEALING, TITLE};
 use crate::readable::{decode, split_signed};
 
 /// Each of these changes one thing about what the test peer serves. It can't sign
@@ -28,10 +28,17 @@ pub enum Misbehaviour {
     OldState,
     ChangedPatch,
     RevealingPatch,
+    ConfusingPatch,
+    KeptOffers,
 }
 
 /// An address that is reserved for documentation, so nobody has it.
 const IP_ADDRESS: &str = "192.0.2.1:9418";
+
+/// Nobody can choose this nickname with GitTorrent itself. In a terminal, this and the title
+/// would change colors, ring, clear the screen, and replace or reorder text.
+const CONFUSING_NICKNAME: &str = "\u{1b}[31mAlice\u{7}\u{1b}[0m";
+const CONFUSING_TITLE: &str = "Hidden\r\u{1b}[2J\u{1b}[HShown\u{202e}txet";
 
 /// Twice as much as other nodes accept.
 const OVERSIZED_MANIFEST: u32 = 32 * 1024 * 1024;
@@ -64,6 +71,8 @@ pub(crate) enum Part {
     Chunk(PackId, usize),
     Peers,
     Patch(PatchId),
+    /// What is wrong is that nobody gets it, whatever they ask for.
+    Nothing,
     /// Whichever one is asked for. With an honest peer around, nobody may ask this one for
     /// a certain manifest or chunk.
     AnyManifest,
@@ -101,6 +110,11 @@ impl Misbehaviour {
             Self::OldState => ("US-12", "the state from when it started, even if it is old"),
             Self::ChangedPatch => ("US-14", "a patch with another title than its author signed"),
             Self::RevealingPatch => ("US-14", "a patch that shows a name, email and exact time"),
+            Self::ConfusingPatch => ("US-15", "control characters in a nickname and title"),
+            Self::KeptOffers => (
+                "US-29",
+                "nothing of the updates and patches that it was given",
+            ),
         }
     }
 
@@ -222,8 +236,8 @@ impl Misbehaviour {
             // Without the change, others would accept this one.
             Self::ChangedPatch => {
                 let author = stranger()?;
-                let stamp = patch::stamp(&author);
-                let mut signed = patch::add(repo, &author, &stamp)?;
+                let stamp = patch::stamp(&author, STRANGER);
+                let mut signed = patch::add(repo, &author, STRANGER, &stamp, TITLE)?;
                 let mut old = String::new();
                 change_signed(&mut signed, |patch: &mut Patch| {
                     old = std::mem::replace(&mut patch.title, "Changed".to_owned());
@@ -236,12 +250,26 @@ impl Misbehaviour {
                 (Part::Patch(id), description)
             }
             Self::RevealingPatch => {
-                let signed = patch::add(repo, &stranger()?, REVEALING)?;
+                let signed = patch::add(repo, &stranger()?, STRANGER, REVEALING, TITLE)?;
                 let id = add_patch(repo, signed)?;
                 let description =
                     format!("a patch with a revealing commit: {id} is by {REVEALING}");
                 (Part::Patch(id), description)
             }
+            // Its signature and its commit are good, so other nodes store it.
+            Self::ConfusingPatch => {
+                let author = stranger()?;
+                let (nickname, title) = (CONFUSING_NICKNAME, CONFUSING_TITLE);
+                let stamp = patch::stamp(&author, nickname);
+                let signed = patch::add(repo, &author, nickname, &stamp, title)?;
+                let id = add_patch(repo, signed)?;
+                let description = format!(
+                    "a patch with control characters: {id} has the nickname {nickname:?} and the title {title:?}"
+                );
+                (Part::Patch(id), description)
+            }
+            // `Shared::take` does this, and says so.
+            Self::KeptOffers => (Part::Nothing, String::new()),
         };
         Ok(Change {
             part,
@@ -255,13 +283,15 @@ impl Misbehaviour {
 fn add_patch(repo: &mut Repo, signed: Vec<u8>) -> Result<PatchId, String> {
     let (_, patch): (_, Patch) = split_signed(&signed).ok_or("can't read the patch")?;
     let id = patch.id();
-    repo.patch = Some((id, signed));
+    repo.patches.push((id, signed));
     Ok(id)
 }
 
+const STRANGER: &str = "stranger";
+
 /// Someone who has nothing to do with the repo.
 fn stranger() -> Result<Identity, String> {
-    let nickname = Nickname::parse("stranger").map_err(|e| e.to_string())?;
+    let nickname = Nickname::parse(STRANGER).map_err(|e| e.to_string())?;
     Identity::generate(nickname).map_err(|e| e.to_string())
 }
 
@@ -324,7 +354,7 @@ mod tests {
                 content,
             }],
             peers: Vec::new(),
-            patch: None,
+            patches: Vec::new(),
         };
         (genesis.id(), repo)
     }
@@ -413,7 +443,7 @@ mod tests {
             let (id, mut repo) = new_git_repo(format);
             let records = repo.records.clone();
             let change = Misbehaviour::ChangedPatch.apply(&mut repo).unwrap();
-            let (patch_id, signed) = repo.patch.clone().unwrap();
+            let (patch_id, signed) = repo.patches[0].clone();
             assert_eq!(change.part, Part::Patch(patch_id));
             assert_eq!(Patch::verify(&signed, id), None);
             let (signature, mut patch): (_, Patch) = split_signed(&signed).unwrap();
@@ -434,12 +464,27 @@ mod tests {
     fn a_revealing_patch_is_really_signed() {
         let (id, mut repo) = new_git_repo("sha1");
         let change = Misbehaviour::RevealingPatch.apply(&mut repo).unwrap();
-        let (patch_id, signed) = repo.patch.clone().unwrap();
+        let (patch_id, signed) = repo.patches[0].clone();
         assert_eq!(change.part, Part::Patch(patch_id));
         let patch = Patch::verify(&signed, id).unwrap();
         assert_eq!(patch.id(), patch_id);
         assert_eq!(patch.nickname, "stranger");
         assert!(change.description.contains(REVEALING));
+    }
+
+    #[test]
+    fn a_confusing_patch_is_valid_and_described_as_plain_text() {
+        let (id, mut repo) = new_git_repo("sha1");
+        let change = Misbehaviour::ConfusingPatch.apply(&mut repo).unwrap();
+        let (patch_id, signed) = repo.patches[0].clone();
+        assert_eq!(change.part, Part::Patch(patch_id));
+        let patch = Patch::verify(&signed, id).unwrap();
+        assert_eq!(patch.nickname, CONFUSING_NICKNAME);
+        assert_eq!(patch.title, CONFUSING_TITLE);
+        assert!(Nickname::parse(&patch.nickname).is_err());
+        let is_harmless = |c: char| c == ' ' || c.is_ascii_graphic();
+        let description = change.description;
+        assert!(description.chars().all(is_harmless), "{description:?}");
     }
 
     #[test]

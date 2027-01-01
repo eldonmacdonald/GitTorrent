@@ -2,7 +2,7 @@
 # Runs three separate nodes on this computer, for trying things by hand.
 #
 #   scripts/dev-net.sh start [<node>]      build GitTorrent, start alice, bob and carol, or one of them
-#   scripts/dev-net.sh start --fast [<node>]  the same, but with less time between syncs
+#   scripts/dev-net.sh start --fast [<node>]  the same, but with shorter waits
 #   scripts/dev-net.sh stop [<node>]       stop all of them or one, but keep their files
 #   scripts/dev-net.sh shell <node>        open a terminal as that node
 #   scripts/dev-net.sh offline <node>      cut its internet connection
@@ -12,6 +12,7 @@
 #   scripts/dev-net.sh traffic <node>      list what it contacted since it started
 #   scripts/dev-net.sh testpeer <url>      join a repo as a peer that shows all it receives
 #   scripts/dev-net.sh testpeer --misbehave <name> <url>  the same, but misbehave
+#   scripts/dev-net.sh testpeer --ask <url>  list the state and patches that the node there offers
 #   scripts/dev-net.sh testpeer --compare <url-1> <url-2>  look for anything that links two repos on one node
 #   scripts/dev-net.sh testpeer --list     list the ways in which it can misbehave
 #

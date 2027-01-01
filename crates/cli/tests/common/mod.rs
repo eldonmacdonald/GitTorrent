@@ -1,13 +1,14 @@
 //! Nodes for tests, which connect to each other without Tor.
 #![allow(dead_code, reason = "each test program uses only some of this")]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gittorrent_net::protocol::Answer;
 use tempfile::TempDir;
@@ -46,6 +47,9 @@ pub struct Node {
     /// The shortest time between two syncs, in milliseconds. Without it, there are
     /// none.
     pub sync: Option<u32>,
+    /// The shortest time until a patch is sent, in milliseconds. Without it, patches wait as
+    /// long as in a release.
+    pub patch: Option<u32>,
 }
 
 impl Node {
@@ -54,6 +58,7 @@ impl Node {
             home: tempfile::tempdir().unwrap(),
             network: network.clone(),
             sync: None,
+            patch: None,
         };
         for (setting, value) in [
             ("user.name", "Test"),
@@ -156,6 +161,9 @@ impl Node {
             .stdin(Stdio::null());
         if let Some(sync) = self.sync {
             command.env("GITTORRENT_TEST_SYNC", sync.to_string());
+        }
+        if let Some(patch) = self.patch {
+            command.env("GITTORRENT_TEST_PATCH", patch.to_string());
         }
         command
     }
@@ -512,4 +520,150 @@ pub fn assert_times_are_hidden(objects: &str) {
 pub fn url(output: &str) -> &str {
     let url = output.lines().find_map(|line| line.strip_prefix("URL: "));
     url.expect(output)
+}
+
+pub const NEW: &str = "HEAD:refs/patches/new";
+
+pub fn clone(node: &Node, url: &str, folder: &str) -> PathBuf {
+    node.git(node.home.path(), &["clone", "--quiet", url, folder]);
+    node.home.path().join(folder)
+}
+
+pub fn commit(node: &Node, repo: &Path, contents: &str) {
+    fs::write(repo.join("file"), contents).unwrap();
+    node.git(repo, &["add", "file"]);
+    node.git(repo, &["commit", "--quiet", "--message", contents]);
+}
+
+/// The URL of a node's only repo, with the node's own address.
+pub fn url_on(node: &Node) -> String {
+    let status = node.status(&[]);
+    let mut lines = status.lines();
+    let url = lines.find_map(|line| line.strip_prefix("  URL: "));
+    url.expect(&status).to_owned()
+}
+
+/// Waits until `node` knows that `other` shares the repo too.
+#[track_caller]
+pub fn wait_until_known(node: &Node, other: &Node) {
+    let url = url_on(other);
+    let (_, address) = url.split_once("?peer=").unwrap();
+    let start = Instant::now();
+    while !node.status(&["--verbose"]).contains(address) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{address}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Starts a daemon that stops before the test ends.
+pub fn start_daemon(node: &Node) {
+    let mut daemon = node.start_daemon();
+    while !node.status(&[]).starts_with("Daemon: running") {
+        assert!(daemon.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::spawn(move || daemon.wait());
+}
+
+/// Submits the current commit, and returns the ID that this prints. Until it is sent, no other
+/// node has it.
+#[track_caller]
+pub fn submit_later(node: &Node, repo: &Path) -> String {
+    let (ok, output, error) = node.try_git(repo, &["push", "origin", NEW]);
+    assert!(ok, "{output}{error}");
+    assert!(error.contains("HEAD -> refs/patches/new"), "{error}");
+    submitted(&error).to_owned()
+}
+
+/// Submits the current commit and sends it at once, which someone else must take.
+#[track_caller]
+pub fn submit(node: &Node, repo: &Path) -> String {
+    let id = submit_later(node, repo);
+    send_now(node, &id);
+    id
+}
+
+/// The ID of the patch that a push submitted.
+#[track_caller]
+pub fn submitted(error: &str) -> &str {
+    let id = error.lines().find_map(|line| {
+        let line = line.strip_prefix("Submitted the patch ")?;
+        line.strip_suffix('.')
+    });
+    id.expect(error)
+}
+
+/// Runs `gittorrent patch send`. Returns whether it succeeded, then what it printed to stdout
+/// and stderr.
+pub fn try_send(node: &Node, id: &str) -> (bool, String, String) {
+    node.gittorrent(&["patch", "send", id], "")
+}
+
+#[track_caller]
+pub fn send_now(node: &Node, id: &str) {
+    let (ok, output, error) = try_send(node, id);
+    assert!(ok && error.is_empty(), "{error}{}", node.status(&[]));
+    let elsewhere = "Another computer has this patch too now";
+    assert!(output.starts_with(elsewhere), "{output}");
+}
+
+/// Runs `gittorrent patch list`. Returns whether it succeeded, then what it printed to
+/// stdout and stderr.
+pub fn try_list(node: &Node, dir: &Path) -> (bool, String, String) {
+    let mut list = node.command(GITTORRENT, dir);
+    let output = list.args(["patch", "list"]).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let (printed, error) = (text(output.stdout), text(output.stderr));
+    (output.status.success(), printed, error)
+}
+
+#[track_caller]
+pub fn list(node: &Node, dir: &Path) -> String {
+    let (ok, listed, error) = try_list(node, dir);
+    assert!(ok && error.is_empty(), "{error}");
+    listed
+}
+
+/// How a patch with this ID is listed.
+pub fn entry(id: &str, title: &str, author: &Node) -> String {
+    format!(
+        "Patch {id}\n  Title:       {title}\n  Nickname:    {}\n  Fingerprint: {}\n",
+        author.nickname(),
+        author.fingerprint()
+    )
+}
+
+pub const NO_PATCHES: &str =
+    "There are no unmerged patches. To look for new ones, run: git fetch\n";
+
+/// How many patches this node says that it has for its only repo.
+pub fn stored(node: &Node) -> usize {
+    let status = node.status(&[]);
+    let mut lines = status.lines();
+    let count = lines.find_map(|line| line.strip_prefix("  Stored patches:  "));
+    count.expect(&status).parse().unwrap()
+}
+
+#[track_caller]
+pub fn wait_until_stored(node: &Node, count: usize) {
+    let start = Instant::now();
+    while stored(node) != count {
+        let status = node.status(&[]);
+        assert!(start.elapsed() < Duration::from_secs(20), "{status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Everything that a node has saved for the patches of its only repo.
+pub fn files(node: &Node) -> BTreeMap<String, Vec<u8>> {
+    let repo = fs::read_dir(node.data_dir().join("repos")).unwrap().next();
+    let Ok(files) = fs::read_dir(repo.unwrap().unwrap().path().join("patches")) else {
+        return BTreeMap::new();
+    };
+    let files = files.map(|file| file.unwrap());
+    let read = files.map(|file| {
+        let name = file.file_name().into_string().unwrap();
+        (name, fs::read(file.path()).unwrap())
+    });
+    read.collect()
 }

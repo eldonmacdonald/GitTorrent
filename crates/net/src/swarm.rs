@@ -170,36 +170,53 @@ impl Gift {
         Offer(self.repo(), offered)
     }
 
-    /// Whether a peer now offers this to others, or a newer state.
-    async fn is_at(&self, transport: &impl Transport, peer: OnionAddress, waits: Waits) -> bool {
+    /// Whether a peer now offers this to others, or a newer state. Returns `None` if the peer
+    /// doesn't answer.
+    async fn is_at(
+        &self,
+        transport: &impl Transport,
+        peer: OnionAddress,
+        waits: Waits,
+    ) -> Option<bool> {
         match self {
             Self::State(state, records) => {
                 let check = WantedRecords {
                     repo: state.repo,
                     wait_for_peers: None,
                 };
-                let answer = ask(transport, peer, waits, &check).await;
-                matches!(answer, Some(Ok((_, ((found, newest), _))))
-                    if newest.number > state.number || found.state == records.state)
+                let (_, ((found, newest), _)) = ask(transport, peer, waits, &check).await?.ok()?;
+                Some(newest.number > state.number || found.state == records.state)
             }
             Self::Patch(repo, patch) => {
-                let answer = ask(transport, peer, waits, &WantedPatches(*repo)).await;
-                matches!(answer, Some(Ok((_, patches))) if patches.contains(patch))
+                let wanted = WantedPatches(*repo);
+                let (_, patches) = ask(transport, peer, waits, &wanted).await?.ok()?;
+                Some(patches.contains(patch))
             }
         }
     }
 }
 
+/// What came of giving something to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given {
+    /// The peer really offers it to others now.
+    Has,
+    /// The peer can be reached, but doesn't offer it, or doesn't answer any more when it is
+    /// asked about that. Otherwise, a bad peer could look like one that is offline.
+    Refused,
+    /// The peer can't be reached, or doesn't share the repo.
+    Failed,
+}
+
 /// Gives something to a peer, along with everything in `source` that it needs for that.
-/// Returns whether the peer then really offers it to others. It never learns this node's
-/// address.
+/// It never learns this node's address.
 pub async fn give(
     transport: &impl Transport,
     peer: OnionAddress,
     gift: &Gift,
     source: &(impl Source + Sync),
     waits: Waits,
-) -> bool {
+) -> Given {
     let offer = gift.offer();
     let mut until = Instant::now() + waits.give_up;
     for _ in 0..MAX_OFFERS {
@@ -216,19 +233,21 @@ pub async fn give(
             Ok(Some(Ok((_, false)))) => false,
             Ok(Some(Err(error))) => {
                 transport.report(Some(peer), &error.to_string());
-                return false;
+                return Given::Failed;
             }
-            Ok(None) | Err(_) => return false,
+            Ok(None) | Err(_) => return Given::Failed,
         };
-        if let Ok(true) = timeout_at(until, gift.is_at(transport, peer, waits)).await {
-            return true;
+        match timeout_at(until, gift.is_at(transport, peer, waits)).await {
+            Ok(Some(true)) => return Given::Has,
+            Ok(Some(false)) => {}
+            Ok(None) | Err(_) => return Given::Refused,
         }
         if !accepted {
-            return false;
+            break;
         }
         sleep(waits.pause).await;
     }
-    false
+    Given::Refused
 }
 
 /// Fails if a peer sends nothing complete for too long.
@@ -1430,15 +1449,17 @@ mod tests {
         TakesLater,
         Declines,
         OnlyClaimsTo,
+        /// It can't be reached any more once it has accepted.
+        Vanishes,
     }
 
     fn gift(repo: &Repo) -> Gift {
         Gift::State(repo.state.clone(), repo.records.clone())
     }
 
-    /// Offers `new` to someone who has `old`. Returns whether it was given, how often
-    /// it was offered, and what arrived.
-    async fn give_to(taker: Taker, old: &Repo, new: &Repo) -> (bool, usize, Vec<u8>) {
+    /// Offers `new` to someone who has `old`. Returns what came of it, how often it was
+    /// offered, and what arrived.
+    async fn give_to(taker: Taker, old: &Repo, new: &Repo) -> (Given, usize, Vec<u8>) {
         let network = network();
         let id = new.state.repo;
         let mut host = node(network.path(), "bob").host(id).unwrap();
@@ -1456,6 +1477,9 @@ mod tests {
                 let accepts = taker != Taker::Declines;
                 let answered = protocol::answer_offer(&mut stream, accepts).await;
                 answered.unwrap();
+                if taker == Taker::Vanishes {
+                    break;
+                }
                 if taker == Taker::Takes || (taker == Taker::TakesLater && earlier > 0) {
                     let records = protocol::request_records(&mut stream, id).await;
                     (current.records, current.state) = records.unwrap();
@@ -1482,17 +1506,21 @@ mod tests {
         let new = next(&old, &alice);
         let all = new.packs.concat();
         for (taker, expected) in [
-            (Taker::Takes, (true, 1, all.clone())),
-            (Taker::TakesLater, (true, 2, all)),
-            (Taker::Declines, (false, 1, Vec::new())),
-            (Taker::OnlyClaimsTo, (false, MAX_OFFERS, Vec::new())),
+            (Taker::Takes, (Given::Has, 1, all.clone())),
+            (Taker::TakesLater, (Given::Has, 2, all)),
+            (Taker::Declines, (Given::Refused, 1, Vec::new())),
+            (
+                Taker::OnlyClaimsTo,
+                (Given::Refused, MAX_OFFERS, Vec::new()),
+            ),
+            (Taker::Vanishes, (Given::Refused, 1, Vec::new())),
         ] {
             let given = give_to(taker, &old, &new).await;
-            assert!(given == expected, "{taker:?}: {} {}", given.0, given.1);
+            assert!(given == expected, "{taker:?}: {:?} {}", given.0, given.1);
         }
         // It may have got it from someone else.
         let given = give_to(Taker::Declines, &new, &new).await;
-        assert!(given == (true, 1, Vec::new()));
+        assert!(given == (Given::Has, 1, Vec::new()));
     }
 
     #[tokio::test]
@@ -1503,8 +1531,19 @@ mod tests {
         let offline = node(network.path(), "bob").host(id).unwrap().address;
         let alice = node(network.path(), "alice");
         let start = Instant::now();
-        assert!(!give(&alice, offline, &gift(&repo), &repo, WAITS).await);
+        let given = give(&alice, offline, &gift(&repo), &repo, WAITS).await;
+        assert_eq!(given, Given::Failed);
         assert!(start.elapsed() < WAITS.give_up);
+
+        // Someone who has only another repo can't take it either.
+        let other = new_repo();
+        let host = node(network.path(), "carol")
+            .host(other.state.repo)
+            .unwrap();
+        let carol = host.address;
+        serve(host, other.state.repo, other.clone());
+        let given = give(&alice, carol, &gift(&repo), &repo, WAITS).await;
+        assert_eq!(given, Given::Failed);
     }
 
     #[tokio::test]
@@ -1582,10 +1621,10 @@ mod tests {
         let [patch, other] = ["ab", "cd"].map(|x| PatchId::parse(&x.repeat(32)).unwrap());
         // The peer accepts and then has it, or never has it, or already had it.
         for (accepts, before, after, expected) in [
-            (true, vec![other], vec![other, patch], (true, 1)),
-            (true, vec![other], vec![other], (false, MAX_OFFERS)),
-            (false, vec![patch], vec![patch], (true, 1)),
-            (false, vec![other], vec![other], (false, 1)),
+            (true, vec![other], vec![other, patch], (Given::Has, 1)),
+            (true, vec![other], vec![other], (Given::Refused, MAX_OFFERS)),
+            (false, vec![patch], vec![patch], (Given::Has, 1)),
+            (false, vec![other], vec![other], (Given::Refused, 1)),
         ] {
             let network = network();
             let mut host = node(network.path(), "bob").host(id).unwrap();

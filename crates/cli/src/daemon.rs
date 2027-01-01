@@ -75,7 +75,7 @@ async fn connect_and_serve(data_dir: &Path, files: &Files) -> Result<(), Box<dyn
     #[cfg(feature = "test-transport")]
     if let Some((network, waits)) = crate::test_network::from_env(data_dir) {
         let minute = crate::test_network::minute().unwrap_or(MINUTE);
-        let times = crate::test_network::times();
+        let times = Times::current();
         return Ok(serve(data_dir, files, network, waits, times, minute).await?);
     }
     let tor = Tor::new(&data_dir.join("tor")).await?;
@@ -186,8 +186,8 @@ struct Daemon<T> {
 struct Hosted {
     address: OnionAddress,
     reachable: watch::Receiver<bool>,
-    /// Those that serve it and keep it up to date.
-    tasks: [JoinHandle<()>; 2],
+    /// Those that serve it, keep it up to date, and send what is published here.
+    tasks: [JoinHandle<()>; 3],
 }
 
 impl<T: Transport> Daemon<T> {
@@ -206,6 +206,7 @@ impl<T: Transport> Daemon<T> {
             contacts: Arc::new(Contacts::new(store.clone())),
             checks: Semaphore::new(MAX_CHECKS),
             taking: Semaphore::new(MAX_TAKEN),
+            sending: Mutex::default(),
         });
         Self {
             store,
@@ -387,8 +388,19 @@ impl<T: Transport> Daemon<T> {
                 let address = self.host(repo, first_sync, introduces);
                 Ok(Answer::Address(address.map_err(|e| e.to_string())?))
             }
-            Request::Spread(repo, peers, patch) => {
-                let spread = self.syncer.spread(&RepoUrl { repo, peers }, patch).await;
+            Request::Spread(repo, peers) => {
+                let url = RepoUrl { repo, peers };
+                // If nobody takes it now, this node has to know whom to ask later.
+                self.syncer.contacts.learn(repo, &url.peers);
+                let spread = self.syncer.spread_update(&url).await;
+                spread.map(Answer::Spread)
+            }
+            Request::WaitToSend(repo, peers) => {
+                self.syncer.wait_to_send(&RepoUrl { repo, peers });
+                Ok(Answer::Done)
+            }
+            Request::SendPatch(repo, patch) => {
+                let spread = self.syncer.send_patch(repo, patch).await;
                 spread.map(Answer::Spread)
             }
             Request::GetPatches(repo, peers) => {
@@ -504,10 +516,12 @@ impl<T: Transport> Daemon<T> {
             };
             tokio::join!(introduce, syncer.run(repo, first_sync));
         });
+        let syncer = self.syncer.clone();
+        let send = tokio::spawn(async move { syncer.send_all(repo).await });
         let new = Hosted {
             address,
             reachable,
-            tasks: [serve, sync],
+            tasks: [serve, sync, send],
         };
         hosted.insert(repo, new);
         Ok(address)
@@ -539,6 +553,7 @@ impl<T: Transport> Daemon<T> {
             }
         }
         self.syncer.syncs.lock().unwrap().remove(&repo);
+        self.syncer.sending.lock().unwrap().remove(&repo);
         self.syncer.contacts.forget(repo);
         self.monitor.forget(repo);
         self.finish_removal(repo).await.map_err(|error| {

@@ -18,7 +18,7 @@ use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::{Monitor, Monitored, Purpose};
 use gittorrent_net::pex::Contacts;
 use gittorrent_net::protocol::{self, Error, Source};
-use gittorrent_net::swarm::{self, Gift, Piece, Waits};
+use gittorrent_net::swarm::{self, Piece, Waits};
 use gittorrent_net::transport::Transport;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -29,16 +29,15 @@ use tokio::time::sleep;
 use crate::daemon::without_self;
 use crate::fetch;
 use crate::seed::Copies;
+use crate::sending::Sending;
 use crate::unlocked::now;
 
 /// How often to check whether a wait is over. Timers stop while the computer
 /// sleeps.
-const CHECK: Duration = Duration::from_secs(60);
+pub(crate) const CHECK: Duration = Duration::from_secs(60);
 
 /// How many known peers to ask at once, in addition to those that the user named.
 pub(crate) const MAX_ASKED: usize = 8;
-/// How many peers to give a push or patch to. One of them is enough for others to get it.
-const MAX_GIVEN: usize = 16;
 
 /// How many announced addresses this node tries at once, and how many offers it accepts
 /// at once. Others can wait for the next time.
@@ -54,6 +53,13 @@ pub struct Times {
     /// The shortest and longest ones after a sync.
     pub min: Duration,
     pub max: Duration,
+    /// The shortest and longest time between submitting a patch and sending it, so that nobody
+    /// can match it to when its author is online.
+    pub patch_min: Duration,
+    pub patch_max: Duration,
+    /// The longest wait before this node sends what it couldn't send in time. The shortest one
+    /// is `patch_min` too.
+    pub late_max: Duration,
     /// Whether a node tells others at once that it has a new repo, instead of only when
     /// it syncs. Only tests turn this off.
     pub announces_new: bool,
@@ -64,11 +70,18 @@ impl Times {
         first: Duration::from_secs(20 * 60),
         min: Duration::from_secs(20 * 60),
         max: Duration::from_secs(40 * 60),
+        patch_min: Duration::from_secs(5 * 60),
+        patch_max: Duration::from_secs(60 * 60),
+        late_max: Duration::from_secs(20 * 60),
         announces_new: true,
     };
 
     /// Those that this program uses.
     pub fn current() -> Self {
+        #[cfg(feature = "test-transport")]
+        if crate::test_network::is_used() {
+            return crate::test_network::times();
+        }
         #[cfg(feature = "test-fast")]
         return crate::fast::TIMES;
         #[cfg(not(feature = "test-fast"))]
@@ -82,16 +95,26 @@ impl Times {
     pub(crate) fn after_sync(&self) -> Duration {
         random(self.min, self.max)
     }
+
+    pub(crate) fn after_submission(&self) -> Duration {
+        random(self.patch_min, self.patch_max)
+    }
+
+    pub(crate) fn late(&self) -> Duration {
+        random(self.patch_min, self.late_max)
+    }
 }
 
 impl fmt::Display for Times {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Each repo syncs up to {} after the daemon starts, then {} to {} after each sync.",
+            "Each repo syncs up to {} after the daemon starts, then {} to {} after each sync.\nA patch is sent {} to {} after it is submitted.",
             humantime::format_duration(self.first),
             humantime::format_duration(self.min),
             humantime::format_duration(self.max),
+            humantime::format_duration(self.patch_min),
+            humantime::format_duration(self.patch_max),
         )
     }
 }
@@ -153,6 +176,8 @@ pub(crate) struct Syncer<T> {
     /// These limit what others can make this node do at the same time.
     pub checks: Semaphore,
     pub taking: Semaphore,
+    /// What this node's user publishes.
+    pub sending: Mutex<HashMap<RepoId, Arc<Sending>>>,
 }
 
 /// Where the packs of a new state come from.
@@ -211,12 +236,12 @@ impl<T: Transport> Syncer<T> {
                 let ended = SystemTime::now();
                 self.change(repo, |syncs| syncs.last = Some(Sync { ended, result }));
             }
-            // A peer that is slow must not delay the next sync.
+            // A peer that is slow must not delay the next sync. Nor must one that is offline
+            // delay the patches that others have.
             let meet = async {
-                self.meet_peers(repo).await;
-                let peers = Vec::new();
-                self.get_patches(&RepoUrl { repo, peers }, &Notify::new())
-                    .await;
+                let (peers, answered) = (Vec::new(), Notify::new());
+                let url = RepoUrl { repo, peers };
+                tokio::join!(self.meet_peers(repo), self.get_patches(&url, &answered));
                 std::future::pending().await
             };
             tokio::select! {
@@ -468,13 +493,19 @@ impl<T: Transport> Syncer<T> {
     }
 
     /// Takes the state with this number from a peer that offered it over this connection,
-    /// unless this node has it already. Nobody learns who the peer is.
+    /// unless this node has it already. Nobody learns who the peer is. What this node holds
+    /// back is taken like by any other node, or an offer would show that it is here.
     pub async fn take<S>(&self, stream: &mut S, repo: RepoId, number: u64)
     where
         S: AsyncRead + AsyncWrite + Send + Unpin,
     {
         let permit = self.taking.try_acquire();
-        let (stored, seen) = (self.store.state(repo), self.store.newest_seen(repo));
+        let held_back = self.store.held_back(repo).ok().flatten();
+        let stored = match &held_back {
+            Some((_, offered)) => Ok(Some(offered.clone())),
+            None => self.store.state(repo),
+        };
+        let seen = self.store.newest_seen(repo);
         let is_newer = matches!(stored, Ok(Some(stored)) if stored.number < number);
         let is_older = !matches!(seen, Ok(Some(seen)) if seen.number <= number);
         let accept = is_newer && !is_older && permit.is_ok();
@@ -491,7 +522,12 @@ impl<T: Transport> Syncer<T> {
                         waits: self.waits,
                         error: None,
                     };
-                    let result = self.store_newer(&records, &state, &mut packs).await;
+                    let result = match held_back {
+                        Some((_, offered)) if self.has_all(&state) => {
+                            self.take_own(&records, &state, &offered, &mut packs).await
+                        }
+                        _ => self.store_newer(&records, &state, &mut packs).await,
+                    };
                     (result, matches!(packs.error, Some(Error::Connection(_))))
                 }
                 Err(doubt) => (Err(doubt.reason()), false),
@@ -510,6 +546,30 @@ impl<T: Transport> Syncer<T> {
         }
     }
 
+    /// Whether this node has the packs of this state, and the state or a newer one.
+    fn has_all(&self, state: &State) -> bool {
+        let stored = self.store.state(state.repo);
+        let has = |&pack: &PackId| matches!(self.store.manifest(state.repo, pack), Ok(Some(_)));
+        matches!(stored, Ok(Some(stored)) if stored.number >= state.number)
+            && state.packs.iter().all(has)
+    }
+
+    /// Takes a state that this node has held back, and offers it to others from now on. This
+    /// downloads what nobody else knows to be here, and then doesn't need it.
+    async fn take_own(
+        &self,
+        records: &Records,
+        state: &State,
+        offered: &State,
+        from: &mut (impl Packs + Send),
+    ) -> Result<(), String> {
+        let mut packs = fetch::new_packs(state, None);
+        packs.retain(|pack| !offered.packs.contains(pack));
+        self.collect(&packs, from).await?;
+        let released = self.store.release(state.repo, records);
+        released.map_err(|e| e.to_string())
+    }
+
     pub(crate) fn transport(&self, repo: RepoId, purpose: Purpose) -> Monitored<T> {
         Monitored {
             transport: self.transport.clone(),
@@ -520,79 +580,50 @@ impl<T: Transport> Syncer<T> {
     }
 }
 
-impl<T: Transport> Syncer<T> {
-    /// Gives the newest state of a repo, or else this patch, to its peers, including those
-    /// in the URL. Returns whether at least one of them has it. The others can still be
-    /// getting it then.
-    pub async fn spread(
-        self: &Arc<Self>,
-        url: &RepoUrl,
-        patch: Option<PatchId>,
-    ) -> Result<bool, String> {
-        let repo = url.repo;
-        let records = self.store.records(repo).map_err(|e| e.to_string())?;
-        let records = records.ok_or("this node doesn't have that repo")?;
-        let state = records.verify(repo).map_err(|e| e.to_string())?;
-        let (gift, purpose) = match patch {
-            Some(patch) => (Gift::Patch(repo, patch), Purpose::SendPatch),
-            None => (Gift::State(state, records), Purpose::SendUpdate),
-        };
-        let mut peers = self.contacts.all(repo);
-        for peer in without_self(&self.store, url).peers {
-            if !peers.contains(&peer) {
-                peers.push(peer);
-            }
-        }
-        peers.truncate(MAX_GIVEN);
-        let (sender, mut results) = mpsc::channel(peers.len().max(1));
-        for peer in peers {
-            let (syncer, sender, gift) = (self.clone(), sender.clone(), gift.clone());
-            tokio::spawn(async move {
-                let transport = syncer.transport(repo, purpose);
-                let store = syncer.store.clone();
-                let source = Stored { store, repo };
-                let given = swarm::give(&transport, peer, &gift, &source, syncer.waits).await;
-                if given {
-                    syncer.contacts.answered(repo, peer);
-                }
-                // Nobody waits for it any more if another peer was faster.
-                let _ = sender.send(given).await;
-            });
-        }
-        drop(sender);
-        while let Some(given) = results.recv().await {
-            if given {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
 /// Tells when others can reach an address, as in `Host`.
 pub(crate) type Reachable = tokio::sync::watch::Receiver<bool>;
 
-/// A repo in the store.
+/// What this node offers of a repo in the store.
 struct Stored {
     store: Arc<Store>,
     repo: RepoId,
 }
 
+impl Stored {
+    /// Whether a pack is only in a state that this node doesn't offer yet. Someone who got that
+    /// state could otherwise find out who made it.
+    fn is_held_back(&self, pack: PackId) -> io::Result<bool> {
+        let held_back = self.store.held_back(self.repo)?;
+        Ok(held_back.is_some_and(|(_, offered)| !offered.packs.contains(&pack)))
+    }
+}
+
 impl Source for Stored {
     fn records(&self) -> io::Result<Records> {
+        if let Some((offered, _)) = self.store.held_back(self.repo)? {
+            return Ok(offered);
+        }
         let records = self.store.records(self.repo)?;
         records.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     fn manifest(&self, pack: PackId) -> io::Result<Option<Manifest>> {
-        match self.store.manifest(self.repo, pack)? {
+        let official = match self.is_held_back(pack)? {
+            true => None,
+            false => self.store.manifest(self.repo, pack)?,
+        };
+        match official {
             None => self.store.patch_manifest(self.repo, pack),
             manifest => Ok(manifest),
         }
     }
 
     fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
-        match self.store.chunk(self.repo, pack, index)? {
+        let official = match self.is_held_back(pack)? {
+            true => None,
+            false => self.store.chunk(self.repo, pack, index)?,
+        };
+        match official {
             None => self.store.patch_chunk(self.repo, pack, index),
             chunk => Ok(chunk),
         }
@@ -655,16 +686,23 @@ impl<T: Transport> Source for Served<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn syncs_are_about_half_an_hour_apart_and_never_at_a_fixed_time() {
+    fn nothing_ever_happens_at_a_fixed_time() {
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         let times = Times::NORMAL;
         let after_sync: Vec<_> = (0..1000).map(|_| times.after_sync()).collect();
         let after_start: Vec<_> = (0..1000).map(|_| times.after_start()).collect();
-        for (waits, min, max) in [(after_sync, 20, 40), (after_start, 0, 20)] {
+        let submitted: Vec<_> = (0..1000).map(|_| times.after_submission()).collect();
+        let late: Vec<_> = (0..1000).map(|_| times.late()).collect();
+        for (waits, min, max) in [
+            (after_sync, 20, 40),
+            (after_start, 0, 20),
+            (submitted, 5, 60),
+            (late, 5, 20),
+        ] {
             let (min, max) = (minutes(min), minutes(max));
             assert!(waits.iter().all(|wait| (min..=max).contains(wait)));
             // They are spread over the whole range.
@@ -673,12 +711,12 @@ mod tests {
         }
         assert_eq!(
             times.to_string(),
-            "Each repo syncs up to 20m after the daemon starts, then 20m to 40m after each sync."
+            "Each repo syncs up to 20m after the daemon starts, then 20m to 40m after each sync.\nA patch is sent 5m to 1h after it is submitted."
         );
     }
 
     #[cfg(feature = "test-transport")]
-    mod between_nodes {
+    pub(crate) mod between_nodes {
         use std::collections::BTreeMap;
         use std::fs::File;
         use std::io::Write;
@@ -693,6 +731,7 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::sending::Spread;
 
         /// Offers a repo to others.
         struct Peer {
@@ -715,10 +754,10 @@ mod tests {
         }
 
         /// Alice and Bob, who both have the first state of her repo.
-        struct Nodes {
-            dir: TempDir,
-            alice: Identity,
-            state: State,
+        pub(crate) struct Nodes {
+            pub dir: TempDir,
+            pub alice: Identity,
+            pub state: State,
             bob: Syncer<Loopback>,
         }
 
@@ -755,7 +794,7 @@ mod tests {
             state
         }
 
-        fn syncer(dir: &Path, node: &str) -> Syncer<Loopback> {
+        pub(crate) fn syncer(dir: &Path, node: &str) -> Syncer<Loopback> {
             let data_dir = dir.join(node);
             let store = Arc::new(Store::new(&data_dir));
             Syncer {
@@ -776,11 +815,12 @@ mod tests {
                 syncs: Mutex::default(),
                 checks: Semaphore::new(MAX_CHECKS),
                 taking: Semaphore::new(MAX_TAKEN),
+                sending: Mutex::default(),
             }
         }
 
         /// Serves a repo as the daemon does. Returns its address.
-        fn serve(syncer: &Arc<Syncer<Loopback>>, repo: RepoId) -> OnionAddress {
+        pub(crate) fn serve(syncer: &Arc<Syncer<Loopback>>, repo: RepoId) -> OnionAddress {
             let mut host = syncer.transport.host(repo).unwrap();
             let address = host.address;
             if syncer.store.state(repo).unwrap().is_some() {
@@ -806,7 +846,7 @@ mod tests {
         }
 
         impl Nodes {
-            fn new() -> Self {
+            pub fn new() -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
                 let state = share(dir.path(), &alice);
@@ -823,15 +863,23 @@ mod tests {
                 Store::new(&self.dir.path().join("alice"))
             }
 
-            /// Publishes a new state with one more pack.
-            fn publish(&mut self, contents: &[u8]) {
+            /// Publishes a new state with one more pack, and offers it to others.
+            pub fn publish(&mut self, contents: &[u8]) {
+                self.push(contents);
+                let store = self.alices_store();
+                let records = store.records(self.state.repo).unwrap().unwrap();
+                store.release(self.state.repo, &records).unwrap();
+            }
+
+            /// Publishes one that her node holds back.
+            pub fn push(&mut self, contents: &[u8]) {
                 let mut packs = [pack(contents)];
                 self.state.number += 1;
                 self.state.packs.push(packs[0].0.id());
                 let store = self.alices_store();
                 let old = store.records(self.state.repo).unwrap().unwrap();
                 let signed = self.state.sign(&self.alice);
-                let updated = store.update(self.state.repo, &old, signed, &mut packs);
+                let updated = store.publish(self.state.repo, &old, signed, &mut packs);
                 assert!(updated.unwrap());
             }
 
@@ -874,7 +922,7 @@ mod tests {
                 std::fs::write(self.alices_file(&format!("packs/{pack}.pack")), contents).unwrap();
             }
 
-            fn bobs_number(&self) -> u64 {
+            pub fn bobs_number(&self) -> u64 {
                 let state = self.bob.store.state(self.state.repo).unwrap();
                 state.unwrap().number
             }
@@ -1032,27 +1080,29 @@ mod tests {
                 peers: peers.to_vec(),
             };
             // Nobody is known, and then nobody is online.
-            assert_eq!(alice.spread(&url(&[]), None).await, Ok(false));
+            let nobody = Ok(Spread::NobodyThere);
+            assert_eq!(alice.spread_update(&url(&[])).await, nobody);
             let offline = loopback(nodes.dir.path(), "carol").host(repo).unwrap();
             let offline = offline.address;
             alice.contacts.answered(repo, offline);
-            assert_eq!(alice.spread(&url(&[]), None).await, Ok(false));
+            assert_eq!(alice.spread_update(&url(&[])).await, nobody);
             assert_eq!(nodes.bobs_number(), 1);
 
             let address = serve(&bob, repo);
             alice.contacts.answered(repo, address);
-            assert_eq!(alice.spread(&url(&[]), None).await, Ok(true));
+            let elsewhere = Ok(Spread::Elsewhere);
+            assert_eq!(alice.spread_update(&url(&[])).await, elsewhere);
             assert_eq!(nodes.bobs_number(), 2);
             let chunk = bob.store.chunk(repo, nodes.state.packs[1], 0).unwrap();
             assert_eq!(chunk.unwrap(), b"second");
             // Bob connected to nobody for this, and there is nothing left to give.
             assert!(bob.monitor.activity().circuits.is_empty());
-            assert_eq!(alice.spread(&url(&[]), None).await, Ok(true));
+            assert_eq!(alice.spread_update(&url(&[])).await, elsewhere);
 
             // An address in the URL is enough.
             nodes.publish(b"third");
             alice.contacts.remove(repo, address);
-            assert_eq!(alice.spread(&url(&[address]), None).await, Ok(true));
+            assert_eq!(alice.spread_update(&url(&[address])).await, elsewhere);
             assert_eq!(nodes.bobs_number(), 3);
             assert!(bob.monitor.activity().problems.is_empty());
             // No part of a download is left.
@@ -1163,8 +1213,96 @@ mod tests {
             assert_eq!(bob.data_dir.read_dir().unwrap().count(), 1);
         }
 
+        #[tokio::test]
+        async fn a_state_that_is_held_back_is_never_shown_to_others() {
+            let mut nodes = Nodes::new();
+            let repo = nodes.state.repo;
+            let first = nodes.state.clone();
+            nodes.push(b"second");
+            let alice = Arc::new(syncer(nodes.dir.path(), "alice"));
+            let served = Served {
+                syncer: alice.clone(),
+                repo,
+            };
+            let offered = || served.records().unwrap().verify(repo).unwrap();
+            let has = |pack: PackId| {
+                let found = served.manifest(pack).unwrap().is_some();
+                assert_eq!(served.chunk(pack, 0).unwrap().is_some(), found);
+                found
+            };
+            let new = nodes.state.packs[1];
+            assert_eq!(offered(), first);
+            assert!(has(first.packs[0]) && !has(new));
+
+            // An offer isn't answered in another way than by someone who doesn't have it.
+            let address = serve(&alice, repo);
+            let mallory = loopback(nodes.dir.path(), "mallory");
+            let offer = async |number| {
+                let mut stream = mallory.connect(address).await.unwrap();
+                let offered = Offered::State(number);
+                let accepted = protocol::offer(&mut stream, repo, offered).await;
+                (stream, accepted.unwrap())
+            };
+            assert!(!offer(1).await.1);
+            let (stream, accepted) = offer(2).await;
+            assert!(accepted);
+            drop(stream);
+
+            // It even downloads the pack, and then others can know that it has it.
+            let bob = Arc::new(syncer(nodes.dir.path(), "bob"));
+            let old = bob.store.records(repo).unwrap().unwrap();
+            let records = alice.store.records(repo).unwrap().unwrap();
+            let mut packs = [pack(b"second")];
+            let signed = records.state.clone();
+            assert!(bob.store.update(repo, &old, signed, &mut packs).unwrap());
+            let (mut stream, accepted) = offer(2).await;
+            assert!(accepted);
+            let asked = Mutex::new(Vec::new());
+            let source = Counted {
+                peer: Peer {
+                    store: Store::new(&bob.data_dir),
+                    repo,
+                },
+                asked: &asked,
+            };
+            let _ = protocol::serve(&mut stream, repo, &source).await;
+            let start = Instant::now();
+            while offered().number != 2 {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(has(new));
+            assert_eq!(*asked.lock().unwrap(), [new]);
+            assert!(!offer(2).await.1);
+        }
+
+        /// Remembers the packs of which it was asked for a chunk.
+        struct Counted<'a> {
+            peer: Peer,
+            asked: &'a Mutex<Vec<PackId>>,
+        }
+
+        impl Source for Counted<'_> {
+            fn records(&self) -> io::Result<Records> {
+                self.peer.records()
+            }
+
+            fn manifest(&self, pack: PackId) -> io::Result<Option<Manifest>> {
+                self.peer.manifest(pack)
+            }
+
+            fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
+                self.asked.lock().unwrap().push(pack);
+                self.peer.chunk(pack, index)
+            }
+        }
+
         /// Signs a patch of someone who isn't a maintainer, with this as its pack.
-        fn sign_patch(repo: RepoId, base: &[String], pack: PackId) -> (PatchId, Vec<u8>) {
+        pub(crate) fn sign_patch(
+            repo: RepoId,
+            base: &[String],
+            pack: PackId,
+        ) -> (PatchId, Vec<u8>) {
             let carol = Identity::generate(Nickname::parse("carol").unwrap()).unwrap();
             let patch = Patch {
                 repo,
@@ -1485,7 +1623,7 @@ mod tests {
                 first: max,
                 min,
                 max,
-                announces_new: true,
+                ..Times::NORMAL
             };
             let bob = Arc::new(nodes.bob);
             // Both begin at the same moment, as after a restart.

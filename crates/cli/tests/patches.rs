@@ -3,27 +3,17 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{MADE_UP, Network, Node, PASSPHRASE, git_as, hash, url};
+use common::{
+    MADE_UP, NEW, NO_PATCHES, Network, Node, PASSPHRASE, clone, commit, entry, files, git_as, hash,
+    list, send_now, start_daemon, stored, submit, submit_later, submitted, try_list, url, url_on,
+    wait_until_known, wait_until_stored,
+};
 use gittorrent_core::records::{Patch, RepoId};
-
-const NEW: &str = "HEAD:refs/patches/new";
-
-fn clone(node: &Node, url: &str, folder: &str) -> PathBuf {
-    node.git(node.home.path(), &["clone", "--quiet", url, folder]);
-    node.home.path().join(folder)
-}
-
-fn commit(node: &Node, repo: &Path, contents: &str) {
-    fs::write(repo.join("file"), contents).unwrap();
-    node.git(repo, &["add", "file"]);
-    node.git(repo, &["commit", "--quiet", "--message", contents]);
-}
 
 /// Alice with her shared repo, its URL, and Bob with a clone of it.
 fn shared(network: &Network) -> (Node, PathBuf, String, Node, PathBuf) {
@@ -35,62 +25,6 @@ fn shared(network: &Network) -> (Node, PathBuf, String, Node, PathBuf) {
     bob.unlock();
     let copy = clone(&bob, &url, "copy");
     (alice, repo, url, bob, copy)
-}
-
-/// Starts a daemon that stops before the test ends.
-fn start_daemon(node: &Node) {
-    let mut daemon = node.start_daemon();
-    while !node.status(&[]).starts_with("Daemon: running") {
-        assert!(daemon.try_wait().unwrap().is_none());
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::spawn(move || daemon.wait());
-}
-
-/// Submits the current commit, and returns the ID that this prints.
-#[track_caller]
-fn submit(node: &Node, repo: &Path) -> String {
-    let (ok, output, error) = node.try_git(repo, &["push", "origin", NEW]);
-    assert!(ok, "{output}{error}");
-    assert!(error.contains("HEAD -> refs/patches/new"), "{error}");
-    let id = error.lines().find_map(|line| {
-        line.strip_prefix("Submitted the patch ")?
-            .strip_suffix('.')
-            .map(str::to_owned)
-    });
-    id.expect(&error)
-}
-
-/// How many patches this node says that it has for its only repo.
-fn stored(node: &Node) -> usize {
-    let status = node.status(&[]);
-    let mut lines = status.lines();
-    let count = lines.find_map(|line| line.strip_prefix("  Stored patches:  "));
-    count.expect(&status).parse().unwrap()
-}
-
-#[track_caller]
-fn wait_until_stored(node: &Node, count: usize) {
-    let start = Instant::now();
-    while stored(node) != count {
-        let status = node.status(&[]);
-        assert!(start.elapsed() < Duration::from_secs(20), "{status}");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Everything that a node has saved for the patches of its only repo.
-fn files(node: &Node) -> BTreeMap<String, Vec<u8>> {
-    let repo = fs::read_dir(node.data_dir().join("repos")).unwrap().next();
-    let Ok(files) = fs::read_dir(repo.unwrap().unwrap().path().join("patches")) else {
-        return BTreeMap::new();
-    };
-    let files = files.map(|file| file.unwrap());
-    let read = files.map(|file| {
-        let name = file.file_name().into_string().unwrap();
-        (name, fs::read(file.path()).unwrap())
-    });
-    read.collect()
 }
 
 fn patch(node: &Node, url: &str, id: &str) -> Patch {
@@ -141,10 +75,10 @@ fn a_patch_is_stored_by_other_nodes_and_changes_nothing_official() {
     commit(&bob, &copy, "one");
     commit(&bob, &copy, "Improve everything");
     let (_, _, error) = bob.try_git(&copy, &["push", "origin", NEW]);
+    assert!(!error.contains("official"), "{error}");
+    assert_eq!([stored(&alice), stored(&bob), stored(&carol)], [0, 1, 0]);
     // Alice is the only one whom his node knows.
-    let elsewhere = "Another computer has this patch too now";
-    assert!(error.contains(elsewhere), "{error}");
-    assert!(!error.contains("official state"), "{error}");
+    send_now(&bob, submitted(&error));
     assert_eq!([stored(&alice), stored(&bob), stored(&carol)], [1, 1, 0]);
     assert_eq!(official(), before);
 
@@ -222,34 +156,175 @@ fn a_node_that_was_off_gets_patches_when_it_syncs() {
 }
 
 #[test]
-fn a_patch_that_nobody_could_take_is_given_to_whoever_asks() {
+fn each_unmerged_patch_is_listed_with_its_title_and_author() {
+    let network = Network::new();
+    let (alice, repo, url, bob, copy) = shared(&network);
+    // Anyone can choose the same nickname.
+    let carol = Node::without_identity(&network);
+    carol.create_identity_as("Bob");
+    carol.unlock();
+    let carols = clone(&carol, &url, "copy");
+    assert_eq!(list(&alice, &repo), NO_PATCHES);
+
+    commit(&bob, &copy, "older");
+    bob.git(
+        &copy,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--message=Improve it\n\nMore of it",
+        ],
+    );
+    let by_bob = entry(&submit(&bob, &copy), "Improve it", &bob);
+    commit(&carol, &carols, "Improve it");
+    let by_carol = entry(&submit(&carol, &carols), "Improve it", &carol);
+    commit(&alice, &repo, "Mine");
+    // Her node has to know someone who can take it.
+    alice.git(&repo, &["fetch", "--quiet", &url_on(&bob)]);
+    let id = submit(&alice, &repo);
+    let mine = entry(&id, "Mine", &alice);
+    assert_ne!(bob.fingerprint(), carol.fingerprint());
+    let listed = list(&alice, &repo);
+    assert!(listed.starts_with("3 unmerged patches:\n\n"), "{listed}");
+    for patch in [&by_bob, &by_carol, &mine] {
+        assert!(listed.contains(patch), "{patch}{listed}");
+    }
+    assert!(!listed.contains("older") && !listed.contains("More of it"));
+
+    // Alice's is merged once its commit is official, even if its branch is deleted later.
+    bob.git(&copy, &["fetch", "--quiet"]);
+    wait_until_stored(&bob, 3);
+    assert!(list(&bob, &copy).contains(&mine));
+    alice.git(
+        &repo,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/topic"],
+    );
+    let assert_merged = |node: &Node, dir: &Path| {
+        let listed = list(node, dir);
+        assert!(listed.starts_with("2 unmerged patches:\n\n"), "{listed}");
+        assert!(listed.contains(&by_bob) && listed.contains(&by_carol));
+        assert!(!listed.contains(&id), "{listed}");
+    };
+    assert_merged(&alice, &repo);
+    bob.git(&copy, &["fetch", "--quiet"]);
+    assert_merged(&bob, &copy);
+    alice.git(&repo, &["push", "--quiet", "origin", ":topic"]);
+    assert_merged(&alice, &repo);
+
+    // It reads what is stored, so it works without the daemon and doesn't start it.
+    let before = list(&alice, &repo);
+    alice.stop_daemon();
+    assert_eq!(list(&alice, &repo), before);
+    assert_eq!(alice.daemons(), Vec::<String>::new());
+    // It also works in a folder of the repo.
+    fs::create_dir(repo.join("folder")).unwrap();
+    assert_eq!(list(&alice, &repo.join("folder")), before);
+
+    // One that is damaged doesn't hide the others, and can be replaced.
+    let damaged = by_bob.lines().next().unwrap().strip_prefix("Patch ");
+    let repos = fs::read_dir(alice.data_dir().join("repos")).unwrap();
+    let folder = repos.map(|repo| repo.unwrap().path()).next().unwrap();
+    let record = folder.join("patches").join(damaged.unwrap());
+    fs::write(&record, "damaged").unwrap();
+    let listed = list(&alice, &repo);
+    let problem = format!("  Problem: {} is damaged. ", record.display());
+    assert!(listed.contains(&problem), "{listed}");
+    assert!(listed.contains(&by_carol), "{listed}");
+    fs::remove_file(record).unwrap();
+    alice.git(&repo, &["fetch", "--quiet", &url_on(&bob)]);
+    wait_until_stored(&alice, 3);
+    assert_eq!(list(&alice, &repo), before);
+}
+
+#[test]
+fn a_patch_from_while_the_maintainer_was_off_is_listed_once_they_are_back() {
+    let network = Network::new();
+    // Nodes tell each other about themselves with this, but none of them syncs in time.
+    let node = |nickname| {
+        let mut node = Node::without_identity(&network);
+        node.sync = Some(1_000_000);
+        node.create_identity_as(nickname);
+        node.unlock();
+        node
+    };
+    let (mut alice, bob, carol) = (node("Alice"), node("Bob"), node("Carol"));
+    let repo = alice.repo("repo");
+    let url = url(&alice.share(&repo, &[])).to_owned();
+    clone(&carol, &url, "copy");
+    wait_until_known(&alice, &carol);
+    let copy = clone(&bob, &url, "copy");
+    wait_until_known(&bob, &carol);
+    alice.stop_daemon();
+    commit(&bob, &copy, "While you were out");
+    let patch = entry(&submit(&bob, &copy), "While you were out", &bob);
+    wait_until_stored(&carol, 1);
+    bob.stop_daemon();
+    assert_eq!(list(&alice, &repo), NO_PATCHES);
+
+    // Alice only starts her daemon.
+    alice.sync = Some(300);
+    start_daemon(&alice);
+    wait_until_stored(&alice, 1);
+    let listed = list(&alice, &repo);
+    assert_eq!(listed, format!("1 unmerged patch:\n\n{patch}"));
+    assert_eq!(bob.daemons(), Vec::<String>::new());
+}
+
+#[test]
+fn control_characters_in_a_title_are_listed_as_plain_text() {
     let network = Network::new();
     let (alice, repo, _, bob, copy) = shared(&network);
-    // Alice knows where bob is, because she asks him for the repo.
-    let status = bob.status(&[]);
-    let mut lines = status.lines();
-    let at_bob = lines.find_map(|line| line.strip_prefix("  URL: ")).unwrap();
-    let (_, at_bob) = at_bob.split_once("?peer=").unwrap();
-    let origin = alice.git(&repo, &["remote", "get-url", "origin"]);
-    let both = format!("{}&peer={at_bob}", origin.trim());
-    alice.git(&repo, &["remote", "set-url", "origin", &both]);
+    let title = "Red \u{1b}[31m\u{1b}[2J\r\u{7}\u{202e}\tit";
+    let message = format!("--message={title}");
+    bob.git(&copy, &["commit", "--quiet", "--allow-empty", &message]);
+    let id = submit(&bob, &copy);
+    let shown = r"Red \u{1b}[31m\u{1b}[2J\r\u{7}\u{202e}\tit";
+    let expected = format!("1 unmerged patch:\n\n{}", entry(&id, shown, &bob));
+    assert_eq!(list(&alice, &repo), expected);
+    // It makes no difference if that is a terminal.
+    let program = env!("CARGO_BIN_EXE_gittorrent");
+    let (ok, screen) = alice.in_terminal(&repo, &format!("{program} patch list"), &[]);
+    assert!(ok, "{screen}");
+    assert_eq!(screen.replace("\r\n", "\n"), expected);
+}
 
-    // Her node can't write there, so it stores nothing.
+#[test]
+fn patches_are_listed_for_the_repo_in_the_current_folder() {
+    let network = Network::new();
+    let (alice, repo, url, bob, copy) = shared(&network);
     commit(&bob, &copy, "new");
-    let folder = alice.data_dir().join("repos");
-    let repo_folder = fs::read_dir(folder).unwrap().next().unwrap().unwrap();
-    let blocked = repo_folder.path().join("patches");
-    fs::write(&blocked, "").unwrap();
-    let (ok, _, error) = bob.try_git(&copy, &["push", "origin", NEW]);
-    assert!(ok, "{error}");
-    let only_here = "Only this computer has this patch so far";
-    assert!(error.contains(only_here), "{error}");
-    fs::remove_file(blocked).unwrap();
-    assert_eq!(stored(&alice), 0);
+    let patch = entry(&submit(&bob, &copy), "new", &bob);
 
-    alice.git(&repo, &["fetch", "--quiet"]);
-    wait_until_stored(&alice, 1);
-    assert_eq!(files(&alice), files(&bob));
+    let assert_fails = |dir: &Path, reason: &str| {
+        let (ok, listed, error) = try_list(&alice, dir);
+        assert!(!ok && listed.is_empty(), "{listed}");
+        assert!(error.contains(reason), "{error}");
+    };
+    assert_fails(alice.home.path(), "this folder isn't in a git repo");
+    let other = alice.repo("other");
+    assert_fails(&other, "this repo has no GitTorrent remote");
+    alice.git(&other, &["remote", "add", "web", "https://example.com/x"]);
+    assert_fails(&other, "this repo has no GitTorrent remote");
+    // Patches for another repo aren't listed.
+    alice.share(&other, &[]);
+    assert_eq!(list(&alice, &other), NO_PATCHES);
+
+    // With several remotes, it says where each patch belongs. The same repo counts once.
+    alice.git(&other, &["remote", "add", "first", &url]);
+    alice.git(&other, &["remote", "add", "again", &url]);
+    let listed = list(&alice, &other);
+    let first = format!("Remote 'first': 1 unmerged patch:\n\n{patch}");
+    assert!(listed.contains(&first), "{listed}");
+    let none = format!("Remote 'origin': {NO_PATCHES}");
+    assert!(listed.contains(&none), "{listed}");
+    assert!(!listed.contains("again"), "{listed}");
+    assert!(list(&alice, &repo).ends_with(&patch));
+
+    // This node doesn't have it, so it can't tell whether there are patches.
+    let unknown = format!("gittorrent://{}", "ab".repeat(32));
+    alice.git(&other, &["remote", "add", "unknown", &unknown]);
+    assert_fails(&other, "run: git fetch unknown");
 }
 
 #[test]
@@ -353,7 +428,7 @@ fn a_patch_with_identifying_text_needs_a_yes() {
     let answers = [(question, "yes"), (passphrase, PASSPHRASE)];
     let (ok, shown) = bob.in_terminal(&copy, &push, &answers);
     assert!(ok && shown.contains("Submitted the patch "), "{shown}");
-    assert_eq!([stored(&alice), stored(&bob)], [1, 1]);
+    assert_eq!([stored(&alice), stored(&bob)], [0, 1]);
 }
 
 #[test]
@@ -390,7 +465,7 @@ fn only_a_new_patch_with_new_commits_can_be_submitted() {
 
     // A maintainer can submit one too.
     commit(&alice, &repo, "by alice");
-    submit(&alice, &repo);
+    submit_later(&alice, &repo);
     assert_eq!(stored(&alice), 1);
 }
 
@@ -507,4 +582,11 @@ fn repos_with_sha256_hashes_can_get_patches() {
     commit(&bob, &copy, "new");
     let id = submit(&bob, &copy);
     assert_eq!(patch(&alice, &url, &id).head.len(), 64);
+    assert!(list(&alice, &repo).ends_with(&entry(&id, "new", &bob)));
+
+    commit(&alice, &repo, "Mine");
+    let id = submit_later(&alice, &repo);
+    assert!(list(&alice, &repo).contains(&id));
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    assert!(!list(&alice, &repo).contains(&id));
 }

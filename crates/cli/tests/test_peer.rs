@@ -1,119 +1,25 @@
 //! Runs the test peer among nodes with real daemons, the real `git` and no Tor.
 
 mod common;
+#[path = "common/peer.rs"]
+mod peer;
 #[path = "common/slow.rs"]
 mod slow;
 
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{MADE_UP, Network, Node, assert_times_are_hidden, git_objects, url};
+use common::{MADE_UP, NEW, Network, Node, assert_times_are_hidden, git_objects, submit, url};
 use gittorrent_core::identity::LockedIdentity;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::loopback::Loopback;
-use gittorrent_net::swarm::Waits;
 use gittorrent_testpeer::compare::{self, compare};
 use gittorrent_testpeer::misbehaviour::Misbehaviour;
-use gittorrent_testpeer::{Options, run};
+use peer::{Output, TestPeer, WAITS, names};
 use slow::Peer;
-use tempfile::TempDir;
 use tokio::runtime::Runtime;
-
-/// The same as those of the nodes. On a busy computer, an answer can take a while, and a
-/// second attempt would add messages that these tests don't expect.
-const WAITS: Waits = Waits {
-    retry: Duration::from_millis(1500),
-    pause: Duration::from_millis(20),
-    slow: Duration::from_secs(1),
-    stall: Duration::from_secs(3),
-    give_up: Duration::from_secs(6),
-};
-
-#[derive(Clone, Default)]
-struct Output(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Runs until it is dropped.
-struct TestPeer {
-    output: Output,
-    dir: TempDir,
-    _runtime: Runtime,
-}
-
-impl TestPeer {
-    /// Joins the repo at `url`, and may contact only `nodes`.
-    fn join(
-        network: &Network,
-        nodes: &[&Node],
-        url: &str,
-        misbehaviour: Option<Misbehaviour>,
-    ) -> Result<Self, String> {
-        let dir = tempfile::tempdir().unwrap();
-        let output = Output::default();
-        let transport = Loopback {
-            network: network.dir.path().to_owned(),
-            node: dir.path().to_owned(),
-        };
-        let options = Options {
-            url: RepoUrl::parse(url).unwrap(),
-            misbehaviour,
-            nodes: nodes.iter().map(|node| node.data_dir()).collect(),
-            messages: dir.path().join("messages"),
-        };
-        let runtime = Runtime::new().unwrap();
-        let running = runtime.spawn(run(transport, WAITS, options, output.clone()));
-        let peer = Self {
-            output,
-            dir,
-            _runtime: runtime,
-        };
-        while !peer.output().contains("\nURL: ") {
-            if running.is_finished() {
-                let Err(error) = peer._runtime.block_on(running).unwrap();
-                return Err(error);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(peer)
-    }
-
-    fn output(&self) -> String {
-        String::from_utf8(self.output.0.lock().unwrap().clone()).unwrap()
-    }
-
-    /// Everything that it saved, sorted by name.
-    fn files(&self) -> Vec<PathBuf> {
-        let files = fs::read_dir(self.dir.path().join("messages/1")).unwrap();
-        let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
-        files.sort();
-        files
-    }
-
-    /// The names of the messages that it saved, and their exact bytes.
-    fn messages(&self) -> Vec<(String, Vec<u8>)> {
-        let mut files = self.files();
-        files.retain(|file| file.extension().unwrap() == "bin");
-        let read = |file: &PathBuf| {
-            let name = file.file_stem().unwrap().to_str().unwrap();
-            // Without the number.
-            (name[5..].to_owned(), fs::read(file).unwrap())
-        };
-        files.iter().map(read).collect()
-    }
-}
 
 fn try_clone(node: &Node, url: &str, folder: &str) -> (bool, String) {
     let (ok, _, error) = node.try_git(node.home.path(), &["clone", url, folder]);
@@ -145,10 +51,6 @@ fn repo_with_noise(node: &Node, name: &str, size: usize) -> PathBuf {
     node.git(&dir, &["add", "."]);
     node.git(&dir, &["commit", "--message=noise"]);
     dir
-}
-
-fn names(messages: &[(String, Vec<u8>)]) -> Vec<&str> {
-    messages.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 #[test]
@@ -365,7 +267,7 @@ fn compare_repos(
     let outputs = [output.clone(), output.clone()];
     let comparing = compare(transport, WAITS, options, outputs);
     let result = Runtime::new().unwrap().block_on(comparing);
-    let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let output = output.text();
     (result, output)
 }
 
@@ -692,13 +594,13 @@ fn others_hear_nothing_of_a_rejected_patch() {
     bob.git(&copy, &["remote", "set-url", "origin", &both]);
     let count = peer.messages().len();
 
-    let submit = ["push", "origin", "HEAD:refs/patches/new"];
+    let push = ["push", "origin", NEW];
     let commit = ["commit", "--quiet", "--allow-empty", "--message=new"];
     bob.git(&copy, &commit);
-    let without_identity = bob.try_git(&copy, &submit);
+    let without_identity = bob.try_git(&copy, &push);
     bob.create_identity_as("Bob");
     bob.unlock();
-    let by_another = bob.try_git(&copy, &submit);
+    let by_another = bob.try_git(&copy, &push);
     for ((ok, _, error), reason) in [
         (without_identity, "run: gittorrent identity create"),
         (by_another, "another name or email: anonymous <"),
@@ -713,10 +615,7 @@ fn others_hear_nothing_of_a_rejected_patch() {
     // Otherwise it does hear of it, and of nothing else that is new.
     bob.git(&copy, &["reset", "--quiet", "--hard", "HEAD~"]);
     bob.git(&copy, &commit);
-    let (ok, _, error) = bob.try_git(&copy, &submit);
-    assert!(ok, "{error}");
-    let (_, id) = error.split_once("Submitted the patch ").unwrap();
-    let id = id.split('.').next().unwrap();
+    let id = submit(&bob, &copy);
     let start = Instant::now();
     let offer = format!("patch: {id}");
     while !peer.output().contains(&offer) {
@@ -788,12 +687,74 @@ fn a_bad_patch_is_never_stored_and_status_shows_why() {
         &copy,
         &["commit", "--quiet", "--allow-empty", "--message=new"],
     );
-    bob.git(
-        &copy,
-        &["push", "--quiet", "origin", "HEAD:refs/patches/new"],
-    );
+    submit(&bob, &copy);
     assert_eq!(field(&alice.status(&[]), "Stored patches"), "1");
     assert_eq!(patch_files(&alice), 3);
+}
+
+#[test]
+fn control_characters_in_a_patch_are_listed_as_plain_text() {
+    let network = Network::new();
+    let alice = Node::new(&network);
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let confusing = Some(Misbehaviour::ConfusingPatch);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), confusing).unwrap();
+    alice.git(&repo, &["fetch", "--quiet", url(&peer.output())]);
+    let output = peer.output();
+    let sent = "Sending a patch with control characters: ";
+    assert!(output.contains(sent), "{output}");
+    // It is good enough to store, because its signature and commit are valid.
+    let status = alice.status(&[]);
+    assert_eq!(field(&status, "Stored patches"), "1", "{status}");
+    assert!(status.contains("Recent problems: none"), "{status}");
+
+    let program = env!("CARGO_BIN_EXE_gittorrent");
+    let (ok, screen) = alice.in_terminal(&repo, &format!("{program} patch list"), &[]);
+    assert!(ok, "{screen}");
+    let text = screen.replace("\r\n", "\n");
+    for line in [
+        r"  Title:       Hidden\r\u{1b}[2J\u{1b}[HShown\u{202e}txet",
+        r"  Nickname:    \u{1b}[31mAlice\u{7}\u{1b}[0m",
+    ] {
+        assert!(text.lines().any(|shown| shown == line), "{text}");
+    }
+    let is_harmless = |c: char| c == '\n' || c == ' ' || c.is_ascii_graphic();
+    for shown in [text, output] {
+        assert!(shown.chars().all(is_harmless), "{shown:?}");
+    }
+}
+
+#[test]
+fn it_passes_on_what_it_was_given_like_any_other_peer() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::new(&network));
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let peer = TestPeer::join(&network, &[&alice], url(&shared), None).unwrap();
+    let output = peer.output();
+    alice.git(&repo, &["fetch", "--quiet", url(&output)]);
+    alice.git(
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "--message=new"],
+    );
+    let id = submit(&alice, &repo);
+    alice.git(&repo, &["push", "--quiet", "origin", "main"]);
+    let output = peer.output();
+    for what in [&format!("the patch {id}"), "the official state number 2"] {
+        let took =
+            format!("Took {what} that a node offered, so others can get it from this peer too.\n");
+        assert!(output.contains(&took), "{output}");
+    }
+
+    // Nobody else is there.
+    alice.stop_daemon();
+    let copy = clone(&bob, url(&output), "copy");
+    let head = |node: &Node, dir: &Path| node.git(dir, &["rev-parse", "HEAD"]);
+    assert_eq!(head(&bob, &copy), head(&alice, &repo));
+    let status = bob.status(&[]);
+    assert!(field(&status, "Official state").starts_with("number 2, "));
+    assert_eq!(field(&status, "Stored patches"), "1", "{status}");
 }
 
 /// How many files a node has for the patches of its only repo.

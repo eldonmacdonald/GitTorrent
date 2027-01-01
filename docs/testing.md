@@ -1068,6 +1068,8 @@ oversized-chunk     US-11  a chunk over the size limit
 old-state           US-12  the state from when it started, even if it is old
 changed-patch       US-14  a patch with another title than its author signed
 revealing-patch     US-14  a patch that shows a name, email and exact time
+confusing-patch     US-15  control characters in a nickname and title
+kept-offers         US-29  nothing of the updates and patches that it was given
 ```
 
 ### Clones from a misbehaving peer fail
@@ -1081,7 +1083,7 @@ git commit --allow-empty -m first
 echo publish | gittorrent init
 ```
 
-Do this once for each name in the table. The other kinds of misbehaviour are tested in US-09, US-11 and US-12. Run the test peer with the URL of that repo:
+Do this once for each name in the table. The other kinds of misbehaviour are tested in US-09, US-11, US-12, US-14 and US-15. Run the test peer with the URL of that repo:
 
 ```
 scripts/dev-net.sh testpeer --misbehave <name> '<url>'
@@ -1585,6 +1587,7 @@ Expected, with other hashes:
 
 ```
 Published the official state number 2.
+Others can see when this was published, because changes to official branches and tags are sent at once.
 Giving it to others who share this repo. This can take a few minutes...
 To gittorrent://…
    3f0c1d2..9b7e4a5  main -> main
@@ -2355,10 +2358,11 @@ These steps use the nodes from US-43. If `/tmp/gittorrent-dev-net` exists, run `
 scripts/dev-net.sh start --fast
 ```
 
-Expected: the first time, this builds everything again in a folder of its own, which takes several minutes. The last line is:
+Expected: the first time, this builds everything again in a folder of its own, which takes several minutes. The last lines are:
 
 ```
 Each repo syncs up to 30s after the daemon starts, then 30s to 1m after each sync.
+A patch is sent 30s to 1m 30s after it is submitted.
 ```
 
 Open terminals as alice, bob and carol with `scripts/dev-net.sh shell alice` and so on. Leave them open.
@@ -2591,6 +2595,7 @@ Expected: the push ends once bob's node has the update, and prints this, with gi
 
 ```
 Published the official state number 2.
+Others can see when this was published, because changes to official branches and tags are sent at once.
 Giving it to others who share this repo. This can take a few minutes...
 Another computer has this update too now, so others can get it even while this one is off.
 ```
@@ -2697,8 +2702,9 @@ Expected, within 3 minutes, `0` at the end, and before that, with git's own line
 
 ```
 Published the official state number 3.
+Others can see when this was published, because changes to official branches and tags are sent at once.
 Giving it to others who share this repo. This can take a few minutes...
-Only this computer has this update so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected.
+Only this computer has this update so far, because nobody else who shares the repo can be reached. Others can get it whenever this computer is on and connected.
 ```
 
 ### Clean up
@@ -4040,7 +4046,7 @@ git commit --allow-empty -m clean
 git push origin main; echo $?
 ```
 
-Expected: `Published the official state number 2.` and, at the end, `0`, although the first commit still has another name and an exact time. The test peer now prints `Received`, a number and `-offer:`, with `number: 2` below it. It doesn't download what it is offered, so the push also says that only this computer has the update.
+Expected: `Published the official state number 2.` and, at the end, `0`, although the first commit still has another name and an exact time. The test peer now prints `Received`, a number and `-offer:`, with `number: 2` below it. It downloads that, so the push also says that another computer has this update too now.
 
 Open a terminal as bob with `scripts/dev-net.sh shell bob`, and use the URL from `init`:
 
@@ -4488,7 +4494,7 @@ rm -r /tmp/gittorrent-dev-net
 
 ## US-14: Submit a patch
 
-These steps use alice, bob and carol from US-43 and the test peer from US-44. All of this is also tested automatically, by the two tests with `patch` in their names in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/patches.rs` and `crates/cli/tests/test_peer.rs`. Start with:
+These steps use alice, bob and carol from US-43 and the test peer from US-44. All of this is also tested automatically, by the tests `a_patch_reaches_other_nodes_and_changes_nothing_official_through_tor` and `a_bad_patch_is_never_stored_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/patches.rs` and `crates/cli/tests/test_peer.rs`. Start with:
 
 ```
 scripts/dev-net.sh start
@@ -4588,13 +4594,20 @@ Expected, with another ID and the URL from `init`:
 
 ```
 Submitted the patch 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a.
+It will be sent to others in about 23 minutes, at 2027-01-01 22:41:07 UTC. Until then, nobody else can see it, so that it is harder to tell when you were online. If this computer is off or offline then, it is sent some time after that changes.
+To send it now, run: gittorrent patch send 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a
 To gittorrent://c12d7e231bd4e91039befbafc8531c0e52247687cda03ca69d76ac69a475522e?peer=4bir6s4e7h4rphs6kvjkqydh7fsla3j3vplwn52qfjqc6fwkojyxpbid.onion
  * [new reference]   HEAD -> refs/patches/new
-Another computer has this patch too now, so others can get it even while this one is off.
 0
 ```
 
-If nobody could take it, the line before `0` starts with `Only this computer has this patch so far` instead.
+US-29 tests the delay. To skip it here, run the command that the push printed, with the ID:
+
+```
+gittorrent patch send <id>
+```
+
+Expected, after a few minutes at most: `Another computer has this patch too now, so others can get it even while this one is off.`
 
 As alice and as carol:
 
@@ -4668,6 +4681,466 @@ In a normal terminal:
 
 ```
 for node in alice bob carol; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### Clean up
+
+Close the terminals, and stop the test peer with Ctrl+C. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-15: List patches
+
+These steps use alice, bob and carol from US-43 and the test peer from US-44. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. All of this is also tested automatically, by `a_maintainer_lists_patches_that_came_while_their_node_was_off_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/patches.rs` and `crates/cli/tests/test_peer.rs`. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+### Share a repo
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+git commit --allow-empty -m first
+echo publish | gittorrent init
+gittorrent patch list
+```
+
+Expected at the end:
+
+```
+There are no unmerged patches. To look for new ones, run: git fetch
+```
+
+Open a terminal as carol in the same way. She uses the nickname that bob will have too. Use the URL from `init`:
+
+```
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
+git clone '<url>' copy
+cd copy
+gittorrent status
+```
+
+Note the address in the URL that carol's `status` shows. Once others can reach it, her node tells alice's about it. As alice, run this until it lists that address under `Peers:`, which takes a few minutes at most:
+
+```
+gittorrent status --verbose
+```
+
+Then open a terminal as bob:
+
+```
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
+git clone '<url>' copy
+cd copy
+gittorrent status --verbose
+```
+
+Expected: `Peers:` lists carol's address too. Without alice's node, the two of them have only each other. So as carol, run the last command until it lists the address in the URL that bob's `status` shows, which again takes a few minutes at most.
+
+### Submit patches while alice's node is off
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+```
+
+As bob, submit a patch with two commits. The newest one has a message of several lines, and control characters that would turn text red and clear the screen:
+
+```
+git commit --allow-empty -m older
+git commit --allow-empty -m "$(printf 'Improve \033[31m\033[2Jit\n\nMore about it')"
+git push origin HEAD:refs/patches/new
+```
+
+Expected: `Submitted the patch`, then an ID. Send it now with the command that the push printed, `gittorrent patch send <id>`. Expected: it says that another computer has this patch too now. That is carol's.
+
+As carol, submit another one:
+
+```
+git commit --allow-empty -m 'Fix a typo'
+git push origin HEAD:refs/patches/new
+```
+
+Expected: `Submitted the patch` with another ID. Send this one in the same way, which gives it to bob's node. Then stop that one as well, in a normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+```
+
+### Alice lists them once she is back
+
+In a normal terminal:
+
+```
+scripts/dev-net.sh start alice
+```
+
+Open a new terminal as alice:
+
+```
+cd repo
+git fetch
+gittorrent patch list
+```
+
+Expected, with other IDs and fingerprints, and perhaps in another order, because they are sorted by ID:
+
+```
+2 unmerged patches:
+
+Patch 0e042eeec4046f7134bb7b29ca8638ebb79b62a2ea4a8f3d03a06fbd739fe169
+  Title:       Improve \u{1b}[31m\u{1b}[2Jit
+  Nickname:    Bob
+  Fingerprint: ejry63poyz5dpr67j3ajcdkbseob3udgoocq3ek455j4h5dotp7a
+
+Patch 6a0e3adc0a3868bf99015a88d6933cfa2d5295b10bbcd64036dd0556d80b5611
+  Title:       Fix a typo
+  Nickname:    Bob
+  Fingerprint: aidszduxhtv2h5mqkew5ghgaldpgepho7bprhsgs6wh3ime4veha
+```
+
+If one is missing, run `git fetch` again after a minute. The IDs are those that the pushes printed. Although bob's node is off, his patch is there, because carol's node passed it on. Neither `older` nor `More about it` is shown, and nothing is red. Only the fingerprints tell the two authors apart. `gittorrent identity show` prints the same one on the node of each author. To run it as bob, start his node again with `scripts/dev-net.sh start bob`.
+
+### Control characters in a nickname
+
+GitTorrent lets nobody choose such a nickname, but a modified program could send one. In a normal terminal, run the test peer with the URL that alice's `gittorrent status` shows, in quotes:
+
+```
+scripts/dev-net.sh testpeer --misbehave confusing-patch '<url>'
+```
+
+Once it prints its own URL, use that as alice:
+
+```
+git fetch '<url of the test peer>'
+gittorrent patch list
+```
+
+Expected: the test peer prints a line that starts with `Sending a patch with control characters:`. Alice's list starts with `3 unmerged patches:` and includes this. The screen isn't cleared, nothing is red, and no text is reversed. If it isn't there yet, run both commands again.
+
+```
+  Title:       Hidden\r\u{1b}[2J\u{1b}[HShown\u{202e}txet
+  Nickname:    \u{1b}[31mAlice\u{7}\u{1b}[0m
+```
+
+Stop the test peer with Ctrl+C.
+
+### A merged patch isn't listed any more
+
+Until US-16 works, alice can merge only a patch of her own. As alice:
+
+```
+git commit --allow-empty -m Mine
+git push origin HEAD:refs/patches/new
+gittorrent patch list | grep Mine
+```
+
+Expected: `grep` prints `  Title:       Mine`. Send the patch with the command that the push printed, `gittorrent patch send <id>`, so that carol gets it. Then merge it:
+
+```
+git push origin main
+gittorrent patch list | grep Mine; echo $?
+```
+
+Expected: `grep` prints nothing, and then there is `1`. As carol, `git fetch` and `gittorrent patch list | grep Mine; echo $?` print `1` at the end too, and her list still has the other patches.
+
+### Where it can't list anything
+
+As alice, in a folder that isn't in a git repo, then in a repo that isn't shared:
+
+```
+cd ~
+gittorrent patch list; echo $?
+git init other
+cd other
+gittorrent patch list; echo $?
+```
+
+Expected: two errors, each followed by `1`:
+
+```
+error: this folder isn't in a git repo. Go to the repo's folder, or create a repo with: git init
+error: this repo has no GitTorrent remote, so there are no patches for it
+```
+
+### Only Tor was used
+
+In a normal terminal:
+
+```
+for node in alice bob carol; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### Clean up
+
+Close the terminals, and stop the test peer with Ctrl+C. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-29: Hide when and where I publish
+
+These steps use alice, bob and carol from US-43 and the test peer from US-44. If `/tmp/gittorrent-dev-net` exists, run `scripts/dev-net.sh stop` and delete it. All of this is also tested automatically, by the tests `a_patch_waits_and_never_shows_who_sent_it_through_tor`, `an_official_push_is_sent_at_once_but_hides_its_source_through_tor` and `a_waiting_patch_is_sent_by_itself_through_tor` in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/sending.rs`. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+### Share a repo
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+git commit --allow-empty -m first
+echo publish | gittorrent init
+```
+
+Open terminals as bob and as carol in the same way. In both, use the URL from `init`:
+
+```
+printf 'Me\nsecret\nsecret\n' | gittorrent identity create
+git clone '<url>' copy
+cd copy
+```
+
+### A patch waits, and the push says how long
+
+As bob, and type `secret` when asked:
+
+```
+git commit --allow-empty -m 'Improve it'
+git push origin HEAD:refs/patches/new
+gittorrent status
+```
+
+Expected, with another ID, time and number of minutes, which is from 5 to 60:
+
+```
+Submitted the patch 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a.
+It will be sent to others in about 23 minutes, at 2027-01-01 22:41:07 UTC. Until then, nobody else can see it, so that it is harder to tell when you were online. If this computer is off or offline then, it is sent some time after that changes.
+To send it now, run: gittorrent patch send 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a
+```
+
+`status` shows the same ID and time after `Waiting patch:`. `gittorrent patch list` lists the patch as bob. As carol:
+
+```
+git fetch
+gittorrent patch list
+```
+
+Expected: `There are no unmerged patches. To look for new ones, run: git fetch`
+
+If the patch is due within the next few minutes, submit another one in the same way, and use that one's ID below.
+
+### The sender's node doesn't offer it
+
+Copy the URL from bob's `gittorrent status`. In a normal terminal:
+
+```
+scripts/dev-net.sh testpeer --ask '<bob's url>'
+```
+
+Expected at the end:
+
+```
+It offers the official state number 1.
+It offers no patches.
+```
+
+### Whoever gets it doesn't learn where it came from
+
+Now only the test peer can take the patch. It won't tell anyone that it has it. In a normal terminal:
+
+```
+scripts/dev-net.sh stop alice
+scripts/dev-net.sh stop carol
+scripts/dev-net.sh testpeer --misbehave kept-offers '<bob's url>'
+```
+
+Once it prints its own URL, let bob's node know it, and send the patch. As bob:
+
+```
+git ls-remote '<test peer's url>'
+gittorrent patch send <id>; echo $?
+```
+
+Expected, after a few minutes at most, this and `1`:
+
+```
+error: others who share this repo can be reached, but none of them took the patch, so it is still waiting. This computer tries again within 20 minutes, and after that again and again
+```
+
+The test peer has printed a line that starts with `Took the patch` and ends with `but never tells others that it has it.` It printed the folder with everything that it received when it started. In a normal terminal, search that for the address after `?peer=` in bob's URL:
+
+```
+ls <folder>
+grep -rl <bob's address> <folder>
+```
+
+Expected: `ls` lists an `-offer`, a `-patch`, a `-manifest` and a `-chunk`. `grep` prints nothing, or only files with `-announcement` in their names. Every node that shares a repo announces its address, and says nothing about patches there.
+
+Stop the test peer with Ctrl+C. Run `scripts/dev-net.sh testpeer --ask '<bob's url>'` again. Expected: still `It offers no patches.`, because nobody offered the patch back.
+
+### Without anyone else, a patch still waits
+
+As bob, run `gittorrent patch send <id>; echo $?` again. Expected, after a few minutes at most, this and `1`:
+
+```
+error: nobody who shares this repo can be reached, so the patch is still waiting. This computer tries again within 20 minutes, and after that again and again
+```
+
+`testpeer --ask` still prints `It offers no patches.`
+
+### Once someone else has it, everyone can see it
+
+In a normal terminal, run `scripts/dev-net.sh start alice`. As bob, run `gittorrent patch send <id>` again. Expected: `Another computer has this patch too now, so others can get it even while this one is off.` Now `testpeer --ask` prints `It offers the patch` with the ID.
+
+Run `scripts/dev-net.sh start carol`. Open a new terminal as carol, and run `cd copy`, `git fetch` and `gittorrent patch list`. Expected: the patch with the title `Improve it`. If it isn't there yet, run both commands again.
+
+### Each patch has its own circuit
+
+As bob:
+
+```
+gittorrent status --verbose
+```
+
+Expected: under `Tor circuits in the last hour:`, one or more lines say `giving others the patch`, the ID and `, which was submitted here`. The first column of each of them has an ID that no other line has, neither for this patch nor for `answering a peer`, `getting the official state` or anything else.
+
+### An official push is sent at once
+
+Now only the test peer can take alice's push. In a normal terminal, with the URL from alice's `init`:
+
+```
+scripts/dev-net.sh stop bob
+scripts/dev-net.sh stop carol
+scripts/dev-net.sh testpeer --misbehave kept-offers '<url>'
+```
+
+Once it prints its own URL, open a new terminal as alice:
+
+```
+cd repo
+git fetch '<test peer's url>'
+gittorrent status --verbose
+```
+
+Run the last command again until it lists the test peer's address with `not connected now`. Before that, alice's node doesn't know yet that it can give a push to the test peer. Then push, and type `secret` when asked:
+
+```
+git commit --allow-empty -m second
+git push origin main
+gittorrent status
+```
+
+Expected, after a few minutes at most, with git's own lines in between:
+
+```
+Published the official state number 2.
+Others can see when this was published, because changes to official branches and tags are sent at once.
+Giving it to others who share this repo. This can take a few minutes...
+Only this computer has this update so far. Others who share the repo can be reached, but none of them took it. Until one does, this computer doesn't offer it either, because that would show who made it. It tries again within 20 minutes, and after that again and again.
+```
+
+`status` shows the official state `number 2`, and below it `Offered state:   number 1, until someone else offers number 2`. Stop the test peer with Ctrl+C. In a normal terminal:
+
+```
+scripts/dev-net.sh testpeer --ask '<url>'
+```
+
+Expected: `It offers the official state number 1.` Alice's node tries again within 20 minutes, and then it offers the new one, because nobody else can be reached any more. If it has done so already, this prints `number 2`.
+
+As alice, push again while nobody else is there:
+
+```
+git commit --allow-empty -m third
+git push origin main
+```
+
+Expected: the last line is `Only this computer has this update so far, because nobody else who shares the repo can be reached. Others can get it whenever this computer is on and connected.` Now `testpeer --ask` prints `It offers the official state number 3.`
+
+Run `scripts/dev-net.sh start bob`. Open a new terminal as bob, and run `cd copy` and `git fetch` there. Once `gittorrent status` as bob says `Tor:    connected`, run `git fetch '<bob's url>'` as alice, and then `gittorrent status --verbose` until it lists bob's address with `not connected now`. If it doesn't within a minute, run both again. Then push a fourth commit as alice in the same way. Expected: the last line says that another computer has this update too now. As alice, `gittorrent status --verbose` has lines with `giving others the official state number 2, which was pushed here` and the same for `number 4`. Each has a circuit ID that no other line has. There can be none for `number 3`, because nobody was there.
+
+### A patch is sent by itself
+
+With `--fast`, a patch waits 30 to 90 seconds instead of 5 to 60 minutes. In a normal terminal:
+
+```
+scripts/dev-net.sh stop
+scripts/dev-net.sh start --fast
+```
+
+Open new terminals as bob and carol, and run `cd copy` in both. As bob, and type `secret` when asked:
+
+```
+git commit --allow-empty -m 'By itself'
+git push origin HEAD:refs/patches/new
+```
+
+As carol, run this again and again:
+
+```
+git fetch; gittorrent patch list | grep 'By itself'; date -u
+```
+
+Expected: nothing but the time at first. Soon after the time that the push printed, carol's list has the patch, and `gittorrent status` as bob has no `Waiting patch:` any more.
+
+### The daemon is stopped when it is due
+
+As bob, submit a commit with the message `While off` in the same way, and note the time that the push prints. Stop his node before then, in a normal terminal:
+
+```
+scripts/dev-net.sh stop bob
+```
+
+Once that time is over, the same command as carol, with `While off`, prints only the time. Then:
+
+```
+scripts/dev-net.sh start --fast bob
+```
+
+Expected: carol's list has the patch after a minute or two. It isn't sent right away, because others could then tell when bob came back. In a new terminal as bob, `gittorrent status` shows the new time until then.
+
+### Nobody can be reached when it is due
+
+As bob, run `cd copy`, and submit a commit with the message `While offline`. Then cut his internet before it is due, in a normal terminal:
+
+```
+scripts/dev-net.sh offline bob
+```
+
+A few minutes later, run `gittorrent status` as bob. Expected: a later time after `Waiting patch:`, and this under `Recent problems:` with the ID of the patch:
+
+```
+couldn't send the patch 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a yet, because nobody who shares the repo could be reached
+```
+
+Carol's list doesn't have it. Run `scripts/dev-net.sh online bob`. Expected: after a few minutes, it does.
+
+### Only Tor was used
+
+In a normal terminal:
+
+```
+for node in alice bob carol testpeer; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
 ```
 
 Expected: nothing.

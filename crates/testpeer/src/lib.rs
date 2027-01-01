@@ -1,18 +1,20 @@
 //! TEST ONLY: a peer that shows everything it receives, and misbehaves on
 //! request. `scripts/dev-net.sh testpeer` runs it.
 
+pub mod ask;
 pub mod compare;
 pub mod misbehaviour;
 mod observe;
 mod oversized;
 mod patch;
 mod readable;
+mod take;
 
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use gittorrent::local;
@@ -28,6 +30,7 @@ use tokio::sync::mpsc;
 use misbehaviour::{Change, Misbehaviour, Part};
 use observe::{Log, Observed};
 use oversized::Oversized;
+use take::Takes;
 
 pub struct Options {
     pub url: RepoUrl,
@@ -71,19 +74,25 @@ pub async fn run(
         mut connections,
     } = host;
     let shared = Arc::new(Shared {
-        repo,
+        repo: Mutex::new(repo),
         change,
         log: log.clone(),
     });
+    let takes = match options.misbehaviour {
+        None => Some(Takes::PassesOn),
+        Some(Misbehaviour::KeptOffers) => Some(Takes::Keeps),
+        // It only ever serves what it downloaded at the start.
+        Some(_) => None,
+    };
     tokio::spawn(async move {
         while let Some(mut stream) = connections.next().await {
             let shared = shared.clone();
             tokio::spawn(async move {
                 // If this fails, it is up to the other node to try again.
                 match protocol::serve(&mut stream, url.repo, &*shared).await {
-                    Ok(Some(_)) => {
-                        // It only ever serves what it downloaded at the start.
-                        let _ = protocol::answer_offer(&mut stream, false).await;
+                    Ok(Some(offered)) => {
+                        // If this fails, the other node can offer it again.
+                        let _ = shared.take(stream, url.repo, offered, takes, waits).await;
                     }
                     Err(error) => {
                         if let Some(oversized) = Oversized::from_error(&error) {
@@ -137,9 +146,9 @@ struct Repo {
     /// that it got the repo from. This one doesn't, so that a node that clones from it
     /// can't get around it.
     peers: Vec<String>,
-    /// The signed record of the patch that it made itself, if it made one. It doesn't have
-    /// anyone else's.
-    patch: Option<(PatchId, Vec<u8>)>,
+    /// The signed records of the patch that it made itself, if it made one, and of those that
+    /// others gave it.
+    patches: Vec<(PatchId, Vec<u8>)>,
 }
 
 struct Pack {
@@ -152,56 +161,58 @@ struct Pack {
 async fn download(transport: &impl Transport, url: &RepoUrl, waits: Waits) -> Result<Repo, String> {
     let fetched = swarm::fetch_records(transport, url, waits).await?;
     let (records, state) = (fetched.records, fetched.state);
-    let (sender, mut pieces) = mpsc::channel(1);
+    let (sender, pieces) = mpsc::channel(1);
     let download = async {
         let packs = &state.packs;
         let result = swarm::download(transport, url, packs, waits, &sender, |_| {}).await;
         drop(sender);
         result
     };
-    let collect = async {
-        let mut packs = Vec::new();
-        let mut content = Vec::new();
-        while let Some(piece) = pieces.recv().await {
-            match piece {
-                Piece::Chunk(chunk) => content.extend(chunk),
-                Piece::EndOfPack => packs.push(std::mem::take(&mut content)),
-            }
-        }
-        packs
-    };
-    let (result, contents) = tokio::join!(download, collect);
+    let (result, packs) = tokio::join!(download, collect(pieces));
     result?;
-    let packs = contents.into_iter().map(|content| {
-        let manifest = Manifest::of(&content[..])?;
-        Ok(Pack {
-            id: manifest.id(),
-            manifest,
-            content,
-        })
-    });
-    let packs = packs
-        .collect::<io::Result<_>>()
-        .map_err(|e| e.to_string())?;
+    let packs = packs.map_err(|e| e.to_string())?;
     Ok(Repo {
         records,
         packs,
         peers: Vec::new(),
-        patch: None,
+        patches: Vec::new(),
     })
+}
+
+/// Puts packs together from their chunks.
+async fn collect(mut pieces: mpsc::Receiver<Piece>) -> io::Result<Vec<Pack>> {
+    let mut packs = Vec::new();
+    let mut content = Vec::new();
+    while let Some(piece) = pieces.recv().await {
+        match piece {
+            Piece::Chunk(chunk) => content.extend(chunk),
+            Piece::EndOfPack => {
+                let content = std::mem::take(&mut content);
+                let manifest = Manifest::of(&content[..])?;
+                packs.push(Pack {
+                    id: manifest.id(),
+                    manifest,
+                    content,
+                });
+            }
+        }
+    }
+    Ok(packs)
 }
 
 /// What it serves.
 struct Shared {
-    repo: Repo,
+    repo: Mutex<Repo>,
     /// How this differs from the genuine repo.
     change: Option<Change>,
     log: Arc<Log>,
 }
 
 impl Shared {
-    fn pack(&self, id: PackId) -> Option<&Pack> {
-        self.repo.packs.iter().find(|pack| pack.id == id)
+    /// Reads something of the pack with this ID.
+    fn with_pack<T>(&self, id: PackId, read: impl FnOnce(&Pack) -> T) -> Option<T> {
+        let repo = self.repo.lock().unwrap();
+        repo.packs.iter().find(|pack| pack.id == id).map(read)
     }
 
     /// Lets the tester know when another node is about to get what was changed. Fails if
@@ -222,35 +233,38 @@ impl Shared {
 impl Source for Shared {
     fn records(&self) -> io::Result<Records> {
         self.announce(Part::Records)?;
-        Ok(self.repo.records.clone())
+        Ok(self.repo.lock().unwrap().records.clone())
     }
 
     fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
         self.announce(Part::Manifest(id))?;
-        Ok(self.pack(id).map(|pack| pack.manifest.clone()))
+        Ok(self.with_pack(id, |pack| pack.manifest.clone()))
     }
 
     fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
         self.announce(Part::Chunk(id, index))?;
-        let chunk = self
-            .pack(id)
-            .and_then(|pack| pack.content.chunks(CHUNK_SIZE).nth(index));
-        Ok(chunk.map(<[u8]>::to_owned))
+        let chunk = self.with_pack(id, |pack| {
+            let chunk = pack.content.chunks(CHUNK_SIZE).nth(index);
+            chunk.map(<[u8]>::to_owned)
+        });
+        Ok(chunk.flatten())
     }
 
     fn patches(&self) -> io::Result<Vec<PatchId>> {
-        Ok(self.repo.patch.iter().map(|(id, _)| *id).collect())
+        let repo = self.repo.lock().unwrap();
+        Ok(repo.patches.iter().map(|(id, _)| *id).collect())
     }
 
     fn patch(&self, id: PatchId) -> io::Result<Option<Vec<u8>>> {
         self.announce(Part::Patch(id))?;
-        let patch = self.repo.patch.iter().find(|(own, _)| *own == id);
+        let repo = self.repo.lock().unwrap();
+        let patch = repo.patches.iter().find(|(own, _)| *own == id);
         Ok(patch.map(|(_, signed)| signed.clone()))
     }
 
     fn peers(&self) -> Vec<String> {
         // A list of peers is never oversized.
         let _ = self.announce(Part::Peers);
-        self.repo.peers.clone()
+        self.repo.lock().unwrap().peers.clone()
     }
 }

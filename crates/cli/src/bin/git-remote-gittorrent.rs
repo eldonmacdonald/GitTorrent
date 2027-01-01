@@ -10,13 +10,17 @@ use gittorrent::local::Downloading;
 use gittorrent::progress::{self, Line};
 use gittorrent::push::{self, Pushed, Update};
 use gittorrent::seed::{self, Copies};
+use gittorrent::submit::Submitted;
 use gittorrent::sync::Doubt;
-use gittorrent::{commits, data_dir, fetch, links, local, submit};
-use gittorrent_core::records::{PatchId, Records, State};
+use gittorrent::{commits, data_dir, fetch, links, local, sending, submit};
+use gittorrent_core::records::{Records, State};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::pack::Show;
 use gittorrent_gitio::repo::Repo;
 use gittorrent_net::swarm::Piece;
+
+/// Unlike a patch, which waits.
+const PUBLISHED_AT_ONCE: &str = "Others can see when this was published, because changes to official branches and tags are sent at once.";
 
 const NOTHING_NEW: &str = "Downloaded nothing, because this repo already has everything.";
 
@@ -94,16 +98,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     official.as_ref().ok_or("git asked for a push too early")?;
                 let (repo, data_dir) = (Repo::open(Path::new("."))?, data_dir()?);
                 let dry_run = options.push.dry_run;
-                let patch = submit::submit(&data_dir, &repo, &url, records, &updates, dry_run)?;
-                if let Some(patch) = patch.filter(|_| !options.quiet) {
+                let submitted = submit::submit(&data_dir, &repo, &url, records, &updates, dry_run)?;
+                if let Some(Submitted { patch, due }) = submitted.filter(|_| !options.quiet) {
                     eprintln!("Submitted the patch {patch}.");
+                    eprintln!("{}", sending::describe_due(patch, due));
                 }
                 write!(stdout, "ok {}\n\n", submit::NEW)?;
                 updates.clear();
                 // It is submitted, whatever becomes of this.
                 stdout.flush()?;
-                if patch.is_some() {
-                    spread(&data_dir, &url, patch, options.quiet);
+                if submitted.is_some()
+                    && let Err(error) = local::wait_to_send(&data_dir, url.clone())
+                {
+                    eprintln!(
+                        "warning: the patch is sent only after the daemon starts again: {error}"
+                    );
                 }
             }
             // The same for each branch and tag to change.
@@ -115,6 +124,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let pushed = push::push(&data_dir, &repo, &url, records, &updates, &options.push)?;
                 if let Some(number) = pushed.number.filter(|_| !options.quiet) {
                     eprintln!("Published the official state number {number}.");
+                    eprintln!("{PUBLISHED_AT_ONCE}");
                     if let Some(url) = &pushed.new_url {
                         eprintln!("{}", describe_new_url(url));
                     }
@@ -127,7 +137,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let _ = seed::share_new_pack(&data_dir, &repo, url.repo, pack);
                 }
                 if pushed.number.is_some() {
-                    spread(&data_dir, &url, None, options.quiet);
+                    spread(&data_dir, &url, options.quiet);
                 }
             }
             "" => {
@@ -365,30 +375,17 @@ fn get_patches(url: &RepoUrl, quiet: bool) {
     let _ = data_dir().map(|data_dir| local::get_patches(&data_dir, url.clone()));
 }
 
-/// Gives what was pushed, or else this patch, to someone else who shares the repo, so that
-/// this computer isn't needed any more.
-fn spread(data_dir: &Path, url: &RepoUrl, patch: Option<PatchId>, quiet: bool) {
+/// Gives what was pushed to someone else who shares the repo, so that this computer isn't
+/// needed any more.
+fn spread(data_dir: &Path, url: &RepoUrl, quiet: bool) {
     if io::stderr().is_terminal() && !quiet {
-        eprintln!("Giving it to others who share this repo. This can take a few minutes...");
+        eprintln!("{}", sending::GIVING);
     }
-    let what = if patch.is_some() { "patch" } else { "update" };
-    match local::spread(data_dir, url.clone(), patch) {
-        Ok(has_other) if !quiet => eprintln!("{}", describe_spread(what, has_other)),
+    match local::spread(data_dir, url.clone()) {
+        Ok(spread) if !quiet => eprintln!("{}", sending::describe_spread("update", spread)),
         Ok(_) => {}
         // It is still published.
-        Err(error) => eprintln!("warning: only this computer has this {what} so far: {error}"),
-    }
-}
-
-fn describe_spread(what: &str, has_other: bool) -> String {
-    if has_other {
-        format!(
-            "Another computer has this {what} too now, so others can get it even while this one is off."
-        )
-    } else {
-        format!(
-            "Only this computer has this {what} so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected."
-        )
+        Err(error) => eprintln!("warning: only this computer has this update so far: {error}"),
     }
 }
 

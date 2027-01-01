@@ -19,7 +19,8 @@ use crate::files::{create_private_dir, describe};
 const FILE_NAME: &str = "identity";
 /// The first line of the file. Another version could encrypt the key differently.
 const FILE_VERSION: &str = "gittorrent identity 1";
-const MAX_NICKNAME_LENGTH: usize = 32;
+/// In characters.
+pub const MAX_NICKNAME_LENGTH: usize = 32;
 const SALT_LENGTH: usize = 16;
 const NONCE_LENGTH: usize = 12;
 /// The secret key and the tag that proves that the passphrase is right.

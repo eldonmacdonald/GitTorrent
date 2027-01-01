@@ -4,6 +4,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use tempfile::NamedTempFile;
 
@@ -29,6 +30,9 @@ const FETCHED_FILE: &str = "fetched";
 /// Has the newest state that this node saw on a peer. It is only useful while the stored
 /// one is older, such as when the peer went offline before this node had the packs.
 const SEEN_FILE: &str = "seen";
+/// Has the last state that this node offered to others, while it holds back a newer one that
+/// its user pushed. It is missing if it offers the stored one.
+const OFFERED_FILE: &str = "offered";
 /// The folder of a repo that is being removed is renamed to this and its ID.
 const REMOVED_PREFIX: &str = "removed-";
 /// Has two files for each pack, named after its ID.
@@ -36,6 +40,26 @@ const PACKS_DIR: &str = "packs";
 /// Has a file with the signed record of each patch, named after the patch's ID. Their packs
 /// are here too, apart from the official ones. It is missing if there was no patch yet.
 const PATCHES_DIR: &str = "patches";
+/// Has a folder for each patch that was submitted here and that nobody else has yet, named
+/// after the patch's ID. They are apart from the others, so that this node can't offer them
+/// by mistake. It is missing if there was none yet.
+const UNSENT_DIR: &str = "unsent";
+/// These are in such a folder, next to the files of the pack: the signed record, and when to
+/// send the patch. That is a rough record of when it was submitted, but is deleted once it
+/// was sent.
+const RECORD_FILE: &str = "patch";
+const DUE_FILE: &str = "due";
+
+/// Where a new state comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Git got it from others.
+    Fetch,
+    /// This node got it from others, and git doesn't have it yet.
+    Sync,
+    /// The user made it, so nobody else has it.
+    Push,
+}
 
 pub struct Store {
     repos: PathBuf,
@@ -110,7 +134,7 @@ impl Store {
         state: Vec<u8>,
         packs: &mut [(Manifest, File)],
     ) -> io::Result<bool> {
-        self.replace_state(id, old, state, packs, false)
+        self.replace_state(id, old, state, packs, Origin::Fetch)
     }
 
     /// Does the same as `update`, for a state that git hasn't got yet.
@@ -121,7 +145,20 @@ impl Store {
         state: Vec<u8>,
         packs: &mut [(Manifest, File)],
     ) -> io::Result<bool> {
-        self.replace_state(id, old, state, packs, true)
+        self.replace_state(id, old, state, packs, Origin::Sync)
+    }
+
+    /// Does the same as `update`, for a state that the user has just made. Others could tell
+    /// who made it if this node were the first to offer it. So until `release`, `held_back`
+    /// returns what to offer instead.
+    pub fn publish(
+        &self,
+        id: RepoId,
+        old: &Records,
+        state: Vec<u8>,
+        packs: &mut [(Manifest, File)],
+    ) -> io::Result<bool> {
+        self.replace_state(id, old, state, packs, Origin::Push)
     }
 
     fn replace_state(
@@ -130,7 +167,7 @@ impl Store {
         old: &Records,
         state: Vec<u8>,
         packs: &mut [(Manifest, File)],
-        is_before_git: bool,
+        origin: Origin,
     ) -> io::Result<bool> {
         let new = Records {
             state,
@@ -152,13 +189,57 @@ impl Store {
             }
             // If a crash follows, both are the same state, so nothing is new.
             let fetched = dir.join(FETCHED_FILE);
-            if is_before_git && !fetched.try_exists()? {
+            if origin == Origin::Sync && !fetched.try_exists()? {
                 write_private(&fetched, &old.state)?;
             }
+            let offered = dir.join(OFFERED_FILE);
+            if origin == Origin::Push && !offered.try_exists()? {
+                write_private(&offered, &old.state)?;
+            }
             write_private(&dir.join(STATE_FILE), &new.state)?;
+            if origin != Origin::Push {
+                // Others have this one.
+                remove_if_found(&offered)?;
+            }
             Ok(true)
         };
         update().map_err(|e| describe(e, "can't save the changes in", &dir))
+    }
+
+    /// Returns the records that this node offers to others while it holds back a newer state,
+    /// or `None` if it offers what is stored.
+    pub fn held_back(&self, id: RepoId) -> io::Result<Option<(Records, State)>> {
+        let path = self.dir(id).join(OFFERED_FILE);
+        let Some(state) = if_found(fs::read(&path), &path)? else {
+            return Ok(None);
+        };
+        let Some((records, stored)) = self.load(id)? else {
+            return Ok(None);
+        };
+        let offered = Records { state, ..records };
+        // If this is damaged, there is still the stored one.
+        let state = offered.verify(id).ok();
+        let state = state.filter(|state| state.number < stored.number);
+        Ok(state.map(|state| (offered, state)))
+    }
+
+    /// Lets this node offer the state of these records to others. If another one was pushed
+    /// since, it is still held back.
+    pub fn release(&self, id: RepoId, records: &Records) -> io::Result<()> {
+        let path = self.dir(id).join(OFFERED_FILE);
+        let describe = |e| describe(e, "can't write", &path);
+        let number = records.verify(id).map_err(io::Error::other)?.number;
+        let _lock = self.lock(id).map_err(describe)?;
+        let Some((_, offered)) = self.held_back(id)? else {
+            return remove_if_found(&path).map_err(describe);
+        };
+        if self.state(id)?.is_some_and(|stored| stored.number > number) {
+            if offered.number < number {
+                write_private(&path, &records.state).map_err(describe)?;
+            }
+            return Ok(());
+        }
+        remove_if_found(&path).map_err(describe)
     }
 
     /// Remembers that git got everything in the state of these records.
@@ -484,7 +565,8 @@ impl Store {
     }
 
     /// Saves a patch with its pack, which must have been checked. `signed` is what
-    /// `Patch::sign` returned.
+    /// `Patch::sign` returned. From now on, this node offers it to others. If it was submitted
+    /// here, it isn't unsent any more.
     pub fn add_patch(
         &self,
         repo: RepoId,
@@ -500,13 +582,111 @@ impl Store {
             create_private_dir(&dir)?;
             // Until the record is there, nobody asks for the pack.
             save_pack(&dir, manifest, pack)?;
-            write_private(&dir.join(patch.id().to_string()), signed)
+            write_private(&dir.join(patch.id().to_string()), signed)?;
+            // If a crash comes first, `set_sent` does this later.
+            match fs::remove_dir_all(self.unsent_dir(repo, patch.id())) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
         };
         add().map_err(|e| describe(e, "can't save the patch in", &dir))?;
         Ok(patch.id())
     }
 
-    /// Lists the patches that this node has for a repo.
+    fn unsent_dir(&self, repo: RepoId, patch: PatchId) -> PathBuf {
+        self.dir(repo).join(unsent(patch))
+    }
+
+    /// Saves a patch that was submitted here, to be sent at the time `due`. Until `set_sent`,
+    /// only the functions with `unsent` in their names find it.
+    pub fn add_unsent_patch(
+        &self,
+        repo: RepoId,
+        signed: &[u8],
+        (manifest, pack): &mut (Manifest, File),
+        due: SystemTime,
+    ) -> io::Result<PatchId> {
+        let patch = Patch::verify(signed, repo).filter(|patch| patch.pack == manifest.id());
+        let patch = patch.ok_or_else(|| io::Error::other("this isn't a valid patch"))?;
+        let folder = self.dir(repo).join(UNSENT_DIR);
+        let mut add = || {
+            // Otherwise the repo could be removed at the same time.
+            let _lock = self.lock(repo)?;
+            create_private_dir(&folder)?;
+            let temp = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir_in(&folder)?;
+            save_pack(temp.path(), manifest, pack)?;
+            write_private(&temp.path().join(DUE_FILE), &encode_time(due))?;
+            write_private(&temp.path().join(RECORD_FILE), signed)?;
+            fs::rename(temp.path(), self.unsent_dir(repo, patch.id()))?;
+            File::open(&folder)?.sync_all()
+        };
+        add().map_err(|e| describe(e, "can't save the patch in", &folder))?;
+        Ok(patch.id())
+    }
+
+    /// Lists the patches that were submitted here and not sent yet, and when each is due.
+    pub fn unsent_patches(&self, repo: RepoId) -> io::Result<Vec<(PatchId, SystemTime)>> {
+        let mut patches = list(&self.dir(repo).join(UNSENT_DIR), PatchId::parse)?;
+        patches.sort_unstable();
+        let due = |id| {
+            let path = self.unsent_dir(repo, id).join(DUE_FILE);
+            // If this is damaged, it was due long ago.
+            let time = if_found(fs::read(&path), &path)?;
+            let time = time.and_then(|time| decode_time(&time));
+            Ok((id, time.unwrap_or(SystemTime::UNIX_EPOCH)))
+        };
+        patches.into_iter().map(due).collect()
+    }
+
+    /// Changes when an unsent patch is due.
+    pub fn set_due(&self, repo: RepoId, patch: PatchId, due: SystemTime) -> io::Result<()> {
+        let path = self.unsent_dir(repo, patch).join(DUE_FILE);
+        write_private(&path, &encode_time(due)).map_err(|e| describe(e, "can't write", &path))
+    }
+
+    /// Makes an unsent patch one that this node offers to others, because one of them has it.
+    pub fn set_sent(&self, repo: RepoId, patch: PatchId) -> io::Result<()> {
+        let Some(signed) = self.unsent_patch(repo, patch)? else {
+            return Ok(());
+        };
+        let valid = Patch::verify(&signed, repo).ok_or_else(|| self.damaged_patch(repo, patch))?;
+        let pack = pack_path(&self.unsent_dir(repo, patch), valid.pack);
+        let pack = File::open(&pack).map_err(|e| describe(e, "can't read", &pack))?;
+        let manifest = Manifest::of(&pack)?;
+        self.add_patch(repo, &signed, &mut (manifest, pack))?;
+        Ok(())
+    }
+
+    /// Like `patch`, but for one that wasn't sent yet.
+    pub fn unsent_patch(&self, repo: RepoId, patch: PatchId) -> io::Result<Option<Vec<u8>>> {
+        let path = self.unsent_dir(repo, patch).join(RECORD_FILE);
+        if_found(fs::read(&path), &path)
+    }
+
+    /// Like `manifest`, but for the pack of an unsent patch.
+    pub fn unsent_manifest(
+        &self,
+        repo: RepoId,
+        patch: PatchId,
+        pack: PackId,
+    ) -> io::Result<Option<Manifest>> {
+        self.manifest_in(&unsent(patch), repo, pack)
+    }
+
+    /// Like `chunk`, but for the pack of an unsent patch.
+    pub fn unsent_chunk(
+        &self,
+        repo: RepoId,
+        patch: PatchId,
+        pack: PackId,
+        index: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.chunk_in(&unsent(patch), repo, pack, index)
+    }
+
+    /// Lists the patches that this node has for a repo, without those that weren't sent yet.
     pub fn patches(&self, repo: RepoId) -> io::Result<Vec<PatchId>> {
         // The other files are packs.
         let mut patches = list(&self.dir(repo).join(PATCHES_DIR), PatchId::parse)?;
@@ -520,6 +700,35 @@ impl Store {
     pub fn patch(&self, repo: RepoId, patch: PatchId) -> io::Result<Option<Vec<u8>>> {
         let path = self.dir(repo).join(PATCHES_DIR).join(patch.to_string());
         if_found(fs::read(&path), &path)
+    }
+
+    /// Like `patch`, but checks the record and reads what is in it. This also finds a patch
+    /// that wasn't sent yet.
+    pub fn read_patch(&self, repo: RepoId, id: PatchId) -> io::Result<Option<Patch>> {
+        let signed = match self.patch(repo, id)? {
+            None => self.unsent_patch(repo, id)?,
+            signed => signed,
+        };
+        let Some(signed) = signed else {
+            return Ok(None);
+        };
+        let patch = Patch::verify(&signed, repo).filter(|patch| patch.id() == id);
+        patch.map(Some).ok_or_else(|| self.damaged_patch(repo, id))
+    }
+
+    fn damaged_patch(&self, repo: RepoId, id: PatchId) -> io::Error {
+        let sent = self.dir(repo).join(PATCHES_DIR).join(id.to_string());
+        let (path, advice) = if sent.exists() {
+            let advice = "To get it again from others, delete it, then run: git fetch";
+            (sent, advice)
+        } else {
+            let advice = "Delete that folder, then submit the patch again";
+            (self.unsent_dir(repo, id), advice)
+        };
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is damaged. {advice}", path.display()),
+        )
     }
 
     /// Like `manifest`, but for the pack of a patch.
@@ -552,6 +761,23 @@ impl Store {
             format!("{} is damaged. {advice}", dir.display()),
         )
     }
+}
+
+/// The folder of an unsent patch, in that of its repo.
+fn unsent(patch: PatchId) -> String {
+    format!("{UNSENT_DIR}/{patch}")
+}
+
+/// In milliseconds since the start of 1970.
+fn encode_time(time: SystemTime) -> Vec<u8> {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    let milliseconds = since.unwrap_or_default().as_millis();
+    format!("{milliseconds}\n").into_bytes()
+}
+
+fn decode_time(time: &[u8]) -> Option<SystemTime> {
+    let milliseconds = std::str::from_utf8(time).ok()?.trim_end().parse().ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(milliseconds))
 }
 
 /// Lists what is in the folder `dir` and has a name from which `parse` gets an ID.
@@ -623,6 +849,13 @@ fn pack_path(packs: &Path, id: PackId) -> PathBuf {
 
 fn manifest_path(packs: &Path, id: PackId) -> PathBuf {
     packs.join(format!("{id}.manifest"))
+}
+
+fn remove_if_found(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn if_found<T>(result: io::Result<T>, path: &Path) -> io::Result<Option<T>> {
@@ -820,6 +1053,215 @@ mod tests {
         store.remove(state.repo).unwrap();
         assert!(store.add_patch(state.repo, &signed, &mut pack).is_err());
         assert!(!store.dir(state.repo).exists());
+    }
+
+    #[test]
+    fn a_patch_is_read_only_if_its_record_is_genuine() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        let (signed, mut pack) = patch(repo, b"one");
+        let id = store.add_patch(repo, &signed, &mut pack).unwrap();
+        let read = store.read_patch(repo, id).unwrap().unwrap();
+        assert_eq!((read.id(), read.title.as_str()), (id, "Title"));
+        let other = PatchId::parse(&"0".repeat(64)).unwrap();
+        assert_eq!(store.read_patch(repo, other).unwrap(), None);
+
+        // It is also wrong under the name of another patch.
+        let dir = store.dir(repo).join(PATCHES_DIR);
+        fs::write(dir.join(other.to_string()), &signed).unwrap();
+        fs::write(dir.join(id.to_string()), b"damaged").unwrap();
+        for damaged in [other, id] {
+            let error = store.read_patch(repo, damaged).unwrap_err().to_string();
+            let path = dir.join(damaged.to_string());
+            let expected = format!("{} is damaged. ", path.display());
+            assert!(error.starts_with(&expected), "{error}");
+        }
+    }
+
+    fn minutes(minutes: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(minutes * 60)
+    }
+
+    #[test]
+    fn an_unsent_patch_is_apart_from_the_others_until_it_was_sent() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        assert_eq!(store.unsent_patches(repo).unwrap(), []);
+        let (signed, mut pack) = patch(repo, b"one");
+        let pack_id = pack.0.id();
+        let id = store
+            .add_unsent_patch(repo, &signed, &mut pack, minutes(7))
+            .unwrap();
+        assert_eq!(store.unsent_patches(repo).unwrap(), [(id, minutes(7))]);
+        store.set_due(repo, id, minutes(9)).unwrap();
+        assert_eq!(store.unsent_patches(repo).unwrap(), [(id, minutes(9))]);
+
+        // Only whoever asks for an unsent one gets it.
+        assert_eq!(store.patches(repo).unwrap(), []);
+        assert_eq!(store.patch(repo, id).unwrap(), None);
+        assert_eq!(store.patch_manifest(repo, pack_id).unwrap(), None);
+        assert_eq!(store.patch_chunk(repo, pack_id, 0).unwrap(), None);
+        assert_eq!(store.chunk(repo, pack_id, 0).unwrap(), None);
+        let found = store.unsent_patch(repo, id).unwrap();
+        assert_eq!(found.as_ref(), Some(&signed));
+        let manifest = store.unsent_manifest(repo, id, pack_id).unwrap();
+        assert_eq!(manifest.as_ref(), Some(&pack.0));
+        let chunk = |index| store.unsent_chunk(repo, id, pack_id, index).unwrap();
+        assert_eq!(chunk(0).unwrap(), b"one");
+        assert_eq!(chunk(1), None);
+        let other = PatchId::parse(&"0".repeat(64)).unwrap();
+        assert_eq!(store.unsent_manifest(repo, other, pack_id).unwrap(), None);
+        // The user can still list it.
+        let read = store.read_patch(repo, id).unwrap().unwrap();
+        assert_eq!(read.title, "Title");
+
+        store.set_sent(repo, id).unwrap();
+        assert_eq!(store.unsent_patches(repo).unwrap(), []);
+        assert_eq!(store.unsent_patch(repo, id).unwrap(), None);
+        assert_eq!(store.patches(repo).unwrap(), [id]);
+        assert_eq!(store.patch(repo, id).unwrap(), Some(signed));
+        let chunk = store.patch_chunk(repo, pack_id, 0).unwrap();
+        assert_eq!(chunk.unwrap(), b"one");
+        // Nothing of when it was submitted is left.
+        let unsent = store.dir(repo).join(UNSENT_DIR);
+        assert_eq!(fs::read_dir(unsent).unwrap().count(), 0);
+        // Doing it again, or too late, changes nothing.
+        store.set_sent(repo, id).unwrap();
+        let error = store.set_due(repo, id, minutes(1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(store.patches(repo).unwrap(), [id]);
+    }
+
+    #[test]
+    fn an_unsent_patch_that_others_gave_back_isnt_unsent_any_more() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        let (signed, mut pack) = patch(repo, b"one");
+        let id = store.add_unsent_patch(repo, &signed, &mut pack, minutes(7));
+        let id = id.unwrap();
+        let (second, mut other) = patch(repo, b"two");
+        let waiting = store.add_unsent_patch(repo, &second, &mut other, minutes(8));
+        let waiting = waiting.unwrap();
+        store.add_patch(repo, &signed, &mut pack).unwrap();
+        let unsent = store.unsent_patches(repo).unwrap();
+        assert_eq!(unsent, [(waiting, minutes(8))]);
+        assert_eq!(store.patches(repo).unwrap(), [id]);
+    }
+
+    #[test]
+    fn an_unsent_patch_is_saved_only_with_its_own_repo_and_pack() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        let (signed, mut pack) = patch(repo, b"one");
+        let (_, mut other) = patch(repo, b"two");
+        let add = |repo, pack: &mut _| store.add_unsent_patch(repo, &signed, pack, minutes(1));
+        add(repo, &mut other).unwrap_err();
+        let another = add_repo(&store).repo;
+        add(another, &mut pack).unwrap_err();
+        assert_eq!(store.unsent_patches(repo).unwrap(), []);
+        // One that is being removed gets none either.
+        store.remove(repo).unwrap();
+        add(repo, &mut pack).unwrap_err();
+        assert!(!store.dir(repo).exists());
+    }
+
+    #[test]
+    fn a_damaged_unsent_patch_is_due_or_says_what_to_do() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        let (signed, mut pack) = patch(repo, b"one");
+        let id = store.add_unsent_patch(repo, &signed, &mut pack, minutes(7));
+        let id = id.unwrap();
+        let folder = store.dir(repo).join(UNSENT_DIR).join(id.to_string());
+        for damaged in ["", "soon", "-1", "99999999999999999999999"] {
+            fs::write(folder.join(DUE_FILE), damaged).unwrap();
+            let unsent = store.unsent_patches(repo).unwrap();
+            assert_eq!(unsent, [(id, SystemTime::UNIX_EPOCH)], "{damaged}");
+        }
+        fs::remove_file(folder.join(DUE_FILE)).unwrap();
+        let unsent = store.unsent_patches(repo).unwrap();
+        assert_eq!(unsent, [(id, SystemTime::UNIX_EPOCH)]);
+
+        fs::write(folder.join(RECORD_FILE), "damaged").unwrap();
+        let expected = format!(
+            "{} is damaged. Delete that folder, then submit the patch again",
+            folder.display()
+        );
+        let error = store.read_patch(repo, id).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store.set_sent(repo, id).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(store.patches(repo).unwrap(), []);
+    }
+
+    /// The state after this one, with a pack that has these contents.
+    fn next(state: &State, contents: &[u8]) -> (State, [(Manifest, File); 1]) {
+        let manifest = Manifest::of(contents).unwrap();
+        let mut state = state.clone();
+        state.number += 1;
+        state.packs.push(manifest.id());
+        (state, [(manifest, file(contents))])
+    }
+
+    #[test]
+    fn what_was_published_is_held_back_until_it_is_released() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path());
+        let alice = identity();
+        let first = add_repo_of(&store, &alice);
+        let repo = first.repo;
+        let held_back = || {
+            store
+                .held_back(repo)
+                .unwrap()
+                .map(|(_, state)| state.number)
+        };
+        let publish = |state: &State, contents: &[u8]| {
+            let old = store.records(repo).unwrap().unwrap();
+            let (state, mut packs) = next(state, contents);
+            assert!(
+                store
+                    .publish(repo, &old, state.sign(&alice), &mut packs)
+                    .unwrap()
+            );
+            (state, store.records(repo).unwrap().unwrap())
+        };
+        assert_eq!(held_back(), None);
+        let old = store.records(repo).unwrap().unwrap();
+        let (second, second_records) = publish(&first, b"second");
+        assert_eq!(store.state(repo).unwrap(), Some(second.clone()));
+        let (offered, state) = store.held_back(repo).unwrap().unwrap();
+        assert_eq!((offered, state), (old.clone(), first.clone()));
+
+        // What is offered stays the same, until the first of the new ones is released.
+        let (third, third_records) = publish(&second, b"third");
+        assert_eq!(held_back(), Some(1));
+        store.release(repo, &second_records).unwrap();
+        assert_eq!(held_back(), Some(2));
+        // An older one that is released late doesn't bring it back.
+        store.release(repo, &old).unwrap();
+        assert_eq!(held_back(), Some(2));
+        store.release(repo, &third_records).unwrap();
+        assert_eq!(held_back(), None);
+        assert!(!store.dir(repo).join(OFFERED_FILE).exists());
+        store.release(repo, &third_records).unwrap();
+
+        // Others have whatever came from them.
+        let (fourth, records) = publish(&third, b"fourth");
+        assert_eq!(held_back(), Some(3));
+        let (fifth, mut packs) = next(&fourth, b"fifth");
+        let signed = fifth.sign(&alice);
+        assert!(
+            store
+                .update_before_git(repo, &records, signed, &mut packs)
+                .unwrap()
+        );
+        assert_eq!(held_back(), None);
+
+        // If the file is damaged, the node offers what is stored.
+        publish(&fifth, b"sixth");
+        fs::write(store.dir(repo).join(OFFERED_FILE), "damaged").unwrap();
+        assert_eq!(held_back(), None);
     }
 
     #[test]

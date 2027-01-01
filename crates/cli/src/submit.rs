@@ -20,6 +20,7 @@ use gittorrent_net::protocol::MAX_MANIFEST;
 use crate::patches::patch_title;
 use crate::push::Update;
 use crate::seed::{self, Copies};
+use crate::sync::Times;
 use crate::{commits, fetch, history, passphrase, warnings};
 
 /// Where to push to for a new patch. Nothing ever has this name.
@@ -31,9 +32,18 @@ pub fn is_wanted(updates: &[Update]) -> bool {
     updates.iter().any(is_patch)
 }
 
+/// A patch that waits on this node.
+#[derive(Clone, Copy)]
+pub struct Submitted {
+    pub patch: PatchId,
+    /// When to send it.
+    pub due: SystemTime,
+}
+
 /// Stores a signed patch on this node, with the commits that aren't in the `official`
-/// records of the repo at `url`. Returns its ID. With `dry_run`, this only finds out
-/// whether that would work, and returns `None`. An error means that nothing was submitted.
+/// records of the repo at `url`. It is sent after a random time. With `dry_run`, this only
+/// finds out whether that would work, and returns `None`. An error means that nothing was
+/// submitted.
 pub fn submit(
     data_dir: &Path,
     repo: &Repo,
@@ -41,7 +51,7 @@ pub fn submit(
     official: &Records,
     updates: &[Update],
     dry_run: bool,
-) -> Result<Option<PatchId>, Box<dyn Error>> {
+) -> Result<Option<Submitted>, Box<dyn Error>> {
     let [update] = updates else {
         return Err("a patch has to be submitted by itself, so nothing was published. Push everything else separately".into());
     };
@@ -110,11 +120,9 @@ pub fn submit(
         // Others can get the patch only from a node that shares the repo.
         seed::seed(data_dir, url, official, Copies::new(data_dir))?;
     }
-    Ok(Some(store.add_patch(
-        url.repo,
-        &signed,
-        &mut (manifest, pack),
-    )?))
+    let due = SystemTime::now() + Times::current().after_submission();
+    let patch = store.add_unsent_patch(url.repo, &signed, &mut (manifest, pack), due)?;
+    Ok(Some(Submitted { patch, due }))
 }
 
 /// The commits on which these build.

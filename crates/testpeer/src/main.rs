@@ -9,6 +9,7 @@ use clap::Parser;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::swarm::Waits;
 use gittorrent_net::tor::Tor;
+use gittorrent_testpeer::ask::ask;
 use gittorrent_testpeer::compare::{self, compare};
 use gittorrent_testpeer::misbehaviour::{self, Misbehaviour};
 use gittorrent_testpeer::{Options, run};
@@ -18,6 +19,7 @@ use gittorrent_testpeer::{Options, run};
 #[derive(Parser)]
 #[command(
     override_usage = "scripts/dev-net.sh testpeer [--misbehave <NAME>] '<URL>'
+       scripts/dev-net.sh testpeer --ask '<URL>'
        scripts/dev-net.sh testpeer --compare '<URL-1>' '<URL-2>'
        scripts/dev-net.sh testpeer --list"
 )]
@@ -31,6 +33,9 @@ struct Cli {
     /// Misbehave in one of the ways that --list shows
     #[arg(long, value_name = "NAME", hide_possible_values = true)]
     misbehave: Option<Misbehaviour>,
+    /// Ask the node at this URL which state and patches it offers, then stop
+    #[arg(long, conflicts_with_all = ["misbehave", "compare"])]
+    ask: bool,
     /// Look for anything that links two repos on the same node to each other, then
     /// stop
     #[arg(long, num_args = 2, value_names = ["URL-1", "URL-2"], conflicts_with_all = ["misbehave", "url"])]
@@ -75,6 +80,11 @@ fn start(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         nodes,
         messages,
     };
+    if cli.ask {
+        return runtime.block_on(async {
+            Ok(ask(tor().await?, Waits::default(), &options, io::stdout()).await?)
+        });
+    }
     runtime.block_on(async {
         match run(tor().await?, Waits::default(), options, io::stdout()).await? {}
     })

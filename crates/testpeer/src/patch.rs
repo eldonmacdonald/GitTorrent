@@ -19,19 +19,24 @@ pub const REVEALING: &str = "Real Name <real@example.com> 1700000001 +0530";
 /// The first moment of 2026 in UTC.
 const MIDNIGHT: u64 = 1_767_225_600;
 
-/// What an honest contributor's commits say instead.
-pub fn stamp(author: &Identity) -> String {
-    let (nickname, email) = (nickname(author), author.public_key().email());
+/// The title of a patch in which something else is wrong.
+pub const TITLE: &str = "Improve it";
+
+/// What the commits of an honest contributor with this nickname say instead.
+pub fn stamp(author: &Identity, nickname: &str) -> String {
+    let email = author.public_key().email();
     format!("{nickname} <{email}> {MIDNIGHT} +0000")
 }
 
-fn nickname(author: &Identity) -> String {
-    author.profile().nickname.to_string()
-}
-
-/// Makes a commit with this stamp on top of the default branch, and adds its pack to what
-/// the test peer serves. Returns the signed record of a patch with that commit.
-pub fn add(repo: &mut Repo, author: &Identity, stamp: &str) -> Result<Vec<u8>, String> {
+/// Makes a commit with this stamp and title on top of the default branch, and adds its pack
+/// to what the test peer serves. Returns the signed record of a patch with that commit.
+pub fn add(
+    repo: &mut Repo,
+    author: &Identity,
+    nickname: &str,
+    stamp: &str,
+    title: &str,
+) -> Result<Vec<u8>, String> {
     let (_, state): (_, State) =
         split_signed(&repo.records.state).ok_or("can't read the repo's records")?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -51,7 +56,6 @@ pub fn add(repo: &mut Repo, author: &Identity, stamp: &str) -> Result<Vec<u8>, S
     };
     let git_repo = make().map_err(|e| e.to_string())?;
     let tree = git(dir, &["rev-parse", &format!("{base}^{{tree}}")], "")?;
-    let title = "Improve it";
     let commit =
         format!("tree {tree}\nparent {base}\nauthor {stamp}\ncommitter {stamp}\n\n{title}\n");
     let head = git(
@@ -79,7 +83,7 @@ pub fn add(repo: &mut Repo, author: &Identity, stamp: &str) -> Result<Vec<u8>, S
         author: author.public_key(),
         random: [7; 32],
         revision: 1,
-        nickname: nickname(author),
+        nickname: nickname.to_owned(),
         title: title.to_owned(),
         day: u32::try_from(MIDNIGHT / (24 * 60 * 60)).expect("it is small"),
         base: vec![base.clone()],

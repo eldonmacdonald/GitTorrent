@@ -1784,11 +1784,9 @@ fn a_patch_reaches_other_nodes_and_changes_nothing_official_through_tor() {
     net.shell("bob", "cd copy && gittorrent scrub");
     let (_, output, error) = net.run(&["shell", "bob"], submit);
     assert_eq!(output, "0\n", "{error}");
-    let (_, id) = error.split_once("Submitted the patch ").expect(&error);
-    let id = id.split('.').next().unwrap();
-    assert_eq!(id.len(), 64, "{error}");
-    let elsewhere = "Another computer has this patch too now";
-    assert!(error.contains(elsewhere), "{error}");
+    let id = submitted(&error);
+    assert_eq!(stored("bob"), "1");
+    send_now(&net, "bob", id);
     assert_eq!(stored("bob"), "1");
     // Alice's node was the first that his knew, but carol's can have been faster.
     net.succeed(&["stop", "bob"]);
@@ -1813,6 +1811,306 @@ fn a_patch_reaches_other_nodes_and_changes_nothing_official_through_tor() {
     for node in ["alice", "bob", "carol"] {
         assert_used_only_tor(&net, node);
     }
+}
+
+/// The ID of the patch that a push submitted.
+#[track_caller]
+fn submitted(error: &str) -> &str {
+    let (_, rest) = error.split_once("Submitted the patch ").expect(error);
+    let (id, _) = rest.split_once('.').expect(error);
+    assert_eq!(id.len(), 64, "{error}");
+    id
+}
+
+/// Sends a patch that waits on this node, which someone else must take.
+#[track_caller]
+fn send_now(net: &DevNet, node: &str, id: &str) {
+    let sent = net.shell(node, &format!("gittorrent patch send {id}"));
+    let elsewhere = "Another computer has this patch too now";
+    assert!(sent.starts_with(elsewhere), "{sent}");
+}
+
+/// Makes the node of a founder remember that the one at this URL shares the repo too. It asks
+/// again if Tor is slow, because what nodes tell each other by themselves can take until the
+/// next sync. While it is still asking, a push wouldn't go there yet.
+#[track_caller]
+fn introduce(net: &DevNet, founder: &str, url: &str) {
+    let (_, address) = url.split_once("?peer=").unwrap();
+    let remembered = format!("    {address}  not connected now\n");
+    let start = Instant::now();
+    loop {
+        // A founder's node asks nobody for the state, but anyone for patches.
+        net.shell(founder, &format!("git -C repo fetch --quiet '{url}'"));
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(60) {
+            let status = net.shell(founder, "gittorrent status --verbose");
+            if status.contains(&remembered) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(600), "{status}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+/// What the node at this URL offers to others at its own address.
+#[track_caller]
+fn offered(net: &DevNet, url: &str) -> Vec<String> {
+    let (ok, output, error) = net.run(&["testpeer", "--ask", url], "");
+    assert!(ok, "{output}{error}");
+    let offers = output.lines().filter(|line| line.starts_with("It offers "));
+    offers.map(str::to_owned).collect()
+}
+
+/// Checks that a node's own address is in nothing that the test peer saved, except where the
+/// node says that it shares the repo, as every node does. Returns the names of the messages.
+#[track_caller]
+fn assert_does_not_show_sender(net: &DevNet, run: u32, sender: &str) -> Vec<String> {
+    let messages = net.dir.path().join(format!("testpeer/messages/{run}"));
+    let mut names = Vec::new();
+    for file in fs::read_dir(messages).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name().into_string().unwrap();
+        let (_, kind) = name.split_once('-').unwrap();
+        if !["announcement", "peers"].contains(&kind.split('.').next().unwrap()) {
+            let message = fs::read(file.path()).unwrap();
+            let message = String::from_utf8_lossy(&message);
+            assert!(!message.contains(sender), "{name}: {message}");
+        }
+        names.push(kind.to_owned());
+    }
+    names
+}
+
+/// Checks that the circuits for this purpose were used for nothing else.
+#[track_caller]
+fn assert_own_circuits(status: &str, url: &str, purpose: &str) {
+    let own = circuits(status, url, purpose);
+    assert!(!own.is_empty(), "{purpose}: {status}");
+    let all = circuits(status, url, ", opened 20");
+    assert!(all.len() > own.len(), "{status}");
+    for id in own {
+        let uses = all.iter().filter(|other| **other == id).count();
+        assert_eq!(uses, 1, "{id}: {status}");
+    }
+}
+
+#[test]
+fn a_patch_waits_and_never_shows_who_sent_it_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let clone = format!("git clone --quiet '{url}' copy");
+    net.shell("bob", &clone);
+    net.shell("carol", &clone);
+
+    net.create_identity("bob");
+    let submit = "cd copy && git commit --quiet --allow-empty --message=Improve &&
+        git push origin HEAD:refs/patches/new";
+    let (ok, _, error) = net.run(&["shell", "bob"], submit);
+    assert!(ok, "{error}");
+    let id = submitted(&error);
+    let (_, minutes) = error
+        .split_once("It will be sent to others in about ")
+        .unwrap();
+    let minutes: u32 = minutes.split(' ').next().unwrap().parse().unwrap();
+    assert!((5..=60).contains(&minutes), "{error}");
+    let send = format!("\nTo send it now, run: gittorrent patch send {id}\n");
+    assert!(error.contains(&send), "{error}");
+
+    // Only bob has it.
+    let listed = format!("Patch {id}\n");
+    let list = "cd copy && gittorrent patch list";
+    assert!(net.shell("bob", list).contains(&listed));
+    let fetch = "cd copy && git fetch --quiet && gittorrent patch list";
+    let none = "There are no unmerged patches. To look for new ones, run: git fetch\n";
+    assert_eq!(net.shell("carol", fetch), none);
+    let status = net.shell("bob", "gittorrent status");
+    assert!(field(&status, "Waiting patch").starts_with(id), "{status}");
+    let bobs = field(&status, "URL").to_owned();
+    let (_, at_bob) = bobs.split_once("?peer=").unwrap();
+    let nothing = [
+        "It offers the official state number 1.",
+        "It offers no patches.",
+    ];
+    assert_eq!(offered(&net, &bobs), nothing);
+
+    // Whoever takes it, but doesn't say so to anyone, would learn whose it is if bob's node
+    // offered it now.
+    net.succeed(&["stop", "alice"]);
+    net.succeed(&["stop", "carol"]);
+    let peer = net.test_peer(&["--misbehave", "kept-offers", &bobs]);
+    net.shell("bob", &format!("git ls-remote '{}'", peer.url));
+    let send = format!("gittorrent patch send {id}");
+    let (ok, output, error) = net.run(&["shell", "bob"], &send);
+    assert!(!ok, "{output}");
+    assert!(error.contains("none of them took the patch"), "{error}");
+    let printed = peer.stop(&net);
+    let took = format!("Took the patch {id} that a node offered, but never tells others");
+    assert!(printed.contains(&took), "{printed}");
+    // The first time, the test peer only asked.
+    let messages = assert_does_not_show_sender(&net, 2, at_bob);
+    for message in ["offer.bin", "patch.bin", "manifest.bin", "chunk.bin"] {
+        assert!(messages.iter().any(|name| name == message), "{messages:?}");
+    }
+    assert_eq!(offered(&net, &bobs), nothing);
+
+    // Without anyone, it still waits.
+    let (ok, output, error) = net.run(&["shell", "bob"], &send);
+    assert!(!ok, "{output}");
+    assert!(
+        error.contains("nobody who shares this repo can be reached"),
+        "{error}"
+    );
+    assert_eq!(offered(&net, &bobs), nothing);
+
+    net.succeed(&["start", "alice"]);
+    send_now(&net, "bob", id);
+    let now = [nothing[0].to_owned(), format!("It offers the patch {id}.")];
+    assert_eq!(offered(&net, &bobs), now);
+    net.succeed(&["start", "carol"]);
+    wait_for_patches(&net, "carol", "cd copy && git fetch --quiet", &[&listed]);
+    let status = net.shell("bob", "gittorrent status --verbose");
+    assert!(!status.contains("Waiting patch"), "{status}");
+    let purpose = format!("  giving others the patch {id}, which was submitted here, ");
+    assert_own_circuits(&status, &bobs, &purpose);
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn an_official_push_is_sent_at_once_but_hides_its_source_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let (_, at_alice) = url.split_once("?peer=").unwrap();
+    let push = |outcome: &str| {
+        let push = "cd repo && git commit --quiet --allow-empty --message=new &&
+            git push origin main";
+        let (ok, _, error) = net.run(&["shell", "alice"], push);
+        assert!(ok, "{error}");
+        let visible = "Others can see when this was published, because changes to official branches and tags are sent at once.";
+        assert!(error.contains(visible), "{error}");
+        assert!(!error.contains("patch"), "{error}");
+        let status = |node| net.shell(node, "gittorrent status --verbose");
+        let has_outcome = error.contains(outcome);
+        assert!(has_outcome, "{error}{}{}", status("alice"), status("bob"));
+    };
+    let offered = || offered(&net, url).swap_remove(0);
+
+    // Someone could take it, but doesn't offer it.
+    let peer = net.test_peer(&["--misbehave", "kept-offers", url]);
+    introduce(&net, "alice", &peer.url);
+    push("none of them took it");
+    let held_back = "\n  Offered state:   number 1, until someone else offers number 2\n";
+    let status = net.shell("alice", "gittorrent status");
+    assert!(status.contains(held_back), "{status}");
+    let printed = peer.stop(&net);
+    let took = "Took the official state number 2 that a node offered, but never tells others";
+    assert!(printed.contains(took), "{printed}");
+    let messages = assert_does_not_show_sender(&net, 1, at_alice);
+    assert!(messages.contains(&"offer.bin".to_owned()), "{messages:?}");
+    assert_eq!(offered(), "It offers the official state number 1.");
+
+    // Without anyone else, others could get it nowhere.
+    push("because nobody else who shares the repo can be reached");
+    assert_eq!(offered(), "It offers the official state number 3.");
+
+    net.shell("bob", &format!("git clone --quiet '{url}' copy"));
+    let bobs = net.shell("bob", "gittorrent status");
+    introduce(&net, "alice", field(&bobs, "URL"));
+    push("Another computer has this update too now");
+    assert_eq!(offered(), "It offers the official state number 4.");
+    let bobs = net.shell("bob", "gittorrent status");
+    assert!(
+        field(&bobs, "Official state").starts_with("number 4, "),
+        "{bobs}"
+    );
+    let status = net.shell("alice", "gittorrent status --verbose");
+    for number in [2, 4] {
+        let purpose =
+            format!("  giving others the official state number {number}, which was pushed here, ");
+        assert_own_circuits(&status, url, &purpose);
+    }
+    for node in ["alice", "bob", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_waiting_patch_is_sent_by_itself_through_tor() {
+    let (net, _) = DevNet::started_with(&["start", "--fast"]);
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let clone = format!("git clone --quiet '{}' copy", urls(&shared)[0]);
+    net.shell("bob", &clone);
+    net.shell("carol", &clone);
+    net.create_identity("bob");
+    // Returns the patch and when it is due.
+    let submit = |title: &str| {
+        let submit = format!(
+            "cd copy && git commit --quiet --allow-empty --message={title} &&
+            git push origin HEAD:refs/patches/new"
+        );
+        let (ok, _, error) = net.run(&["shell", "bob"], &submit);
+        assert!(ok, "{error}");
+        let id = submitted(&error).to_owned();
+        let status = net.shell("bob", "gittorrent status");
+        (id.clone(), due(&status, &id).expect(&status))
+    };
+    let fetch = "cd copy && git fetch --quiet";
+    let wait_until_sent = |id: &str, due: SystemTime| {
+        let listed = format!("Patch {id}\n");
+        wait_for_patches(&net, "carol", fetch, &[&listed]);
+        assert!(SystemTime::now() > due);
+    };
+    let wait_until_due = |due: SystemTime| {
+        let wait = due.duration_since(SystemTime::now()).unwrap_or_default();
+        std::thread::sleep(wait + Duration::from_secs(1));
+    };
+
+    let (id, due_at) = submit("First");
+    wait_until_sent(&id, due_at);
+
+    // The daemon is stopped when it is due. Afterwards, it waits again, so that nobody can
+    // tell when the daemon came back.
+    let (id, due_at) = submit("Second");
+    net.succeed(&["stop", "bob"]);
+    wait_until_due(due_at);
+    let list = format!("{fetch} && gittorrent patch list");
+    assert!(!net.shell("carol", &list).contains(&id));
+    net.succeed(&["start", "--fast", "bob"]);
+    wait_until_sent(&id, due_at);
+
+    // Bob can reach nobody when it is due.
+    let create = "echo secret | gittorrent identity unlock";
+    net.shell("bob", create);
+    let (id, due_at) = submit("Third");
+    net.succeed(&["offline", "bob"]);
+    wait_until_due(due_at);
+    let failed = format!(
+        "couldn't send the patch {id} yet, because nobody who shares the repo could be reached"
+    );
+    wait_for_status(&net, "bob", "", &failed);
+    assert!(!net.shell("carol", &list).contains(&id));
+    net.succeed(&["online", "bob"]);
+    wait_until_sent(&id, due_at);
+    for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+/// When a patch that waits is due.
+fn due(status: &str, id: &str) -> Option<SystemTime> {
+    let waiting = format!("  Waiting patch:   {id}, due ");
+    let time = status
+        .lines()
+        .find_map(|line| line.strip_prefix(&waiting))?;
+    let time = time.replace(' ', "T").replace("TUTC", "Z");
+    Some(humantime::parse_rfc3339(&time).unwrap())
 }
 
 #[test]
@@ -1854,6 +2152,114 @@ fn a_bad_patch_is_never_stored_through_tor() {
     }
 }
 
+/// Runs commands in a node's repo until `gittorrent patch list` there contains all of this.
+fn wait_for_patches(net: &DevNet, node: &str, commands: &str, expected: &[&str]) -> String {
+    let start = Instant::now();
+    loop {
+        let list = net.shell(node, &format!("{commands}\ngittorrent patch list"));
+        if expected.iter().all(|text| list.contains(text)) {
+            return list;
+        }
+        assert!(start.elapsed() < Duration::from_secs(300), "{list}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn a_maintainer_lists_patches_that_came_while_their_node_was_off_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let clone = format!("git clone --quiet '{url}' copy");
+    let status = |node| net.shell(node, "gittorrent status --verbose");
+
+    // A node tells others where it is only once they can reach it.
+    let wait_until_known = |node, other| {
+        let others = status(other);
+        let (_, address) = field(&others, "URL").split_once("?peer=").unwrap();
+        let start = Instant::now();
+        while !status(node).contains(&format!("    {address}  ")) {
+            assert!(start.elapsed() < Duration::from_secs(300), "{others}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    // Without alice's node, the other two have only each other.
+    net.shell("carol", &clone);
+    wait_until_known("alice", "carol");
+    net.shell("bob", &clone);
+    wait_until_known("bob", "carol");
+    wait_until_known("carol", "bob");
+    let none = "There are no unmerged patches. To look for new ones, run: git fetch\n";
+    let list = "cd repo && gittorrent patch list";
+    assert_eq!(net.shell("alice", list), none);
+    net.succeed(&["stop", "alice"]);
+
+    // Both have the same nickname.
+    let submit = |node, title: &str, shown: &str| {
+        let fingerprint = net.create_identity(node);
+        let commands = format!(
+            "cd copy && git commit --quiet --allow-empty --message='{title}' --message=More &&
+            git push origin HEAD:refs/patches/new"
+        );
+        let (ok, _, error) = net.run(&["shell", node], &commands);
+        assert!(ok, "{node}: {error}{}", status(node));
+        let id = submitted(&error);
+        send_now(&net, node, id);
+        format!(
+            "Patch {id}\n  Title:       {shown}\n  Nickname:    Nickname\n  Fingerprint: {fingerprint}\n"
+        )
+    };
+    let by_bob = submit("bob", "Improve it", "Improve it");
+    // Carol's node needs someone to ask for the official state.
+    let by_carol = submit("carol", "Clear \u{1b}[2Jit", r"Clear \u{1b}[2Jit");
+    assert_ne!(by_bob, by_carol);
+    net.succeed(&["stop", "bob"]);
+
+    // Only carol's node is there when alice comes back.
+    net.succeed(&["start", "alice"]);
+    let fetch = "cd repo && git fetch --quiet";
+    let listed = wait_for_patches(&net, "alice", fetch, &[&by_bob, &by_carol]);
+    assert!(listed.starts_with("2 unmerged patches:\n"), "{listed}");
+
+    // A modified program can also choose any nickname.
+    let alices = status("alice");
+    let peer = net.test_peer(&["--misbehave", "confusing-patch", field(&alices, "URL")]);
+    let fetch = format!("cd repo && git fetch --quiet '{}'", peer.url);
+    let nickname = r"  Nickname:    \u{1b}[31mAlice\u{7}\u{1b}[0m";
+    let title = r"  Title:       Hidden\r\u{1b}[2J\u{1b}[HShown\u{202e}txet";
+    let listed = wait_for_patches(&net, "alice", &fetch, &[title, nickname]);
+    assert!(listed.starts_with("3 unmerged patches:\n"), "{listed}");
+    let is_harmless = |c: char| c == '\n' || c == ' ' || c.is_ascii_graphic();
+    assert!(listed.chars().all(is_harmless), "{listed:?}");
+    let printed = peer.stop(&net);
+    let sent = "Sending a patch with control characters: ";
+    assert!(printed.contains(sent), "{printed}");
+
+    // A patch that is official by now isn't listed any more, here or elsewhere.
+    let merge = "echo secret | gittorrent identity unlock && cd repo &&
+        git commit --quiet --allow-empty --message=Mine &&
+        git push origin HEAD:refs/patches/new && gittorrent patch list";
+    let mine = "  Title:       Mine\n";
+    let (ok, listed, error) = net.run(&["shell", "alice"], merge);
+    assert!(ok, "{error}");
+    assert!(listed.contains(mine), "{listed}");
+    send_now(&net, "alice", submitted(&error));
+    let fetch = "cd copy && git fetch --quiet";
+    wait_for_patches(&net, "carol", fetch, &[mine]);
+    let (ok, _, error) = net.run(&["shell", "alice"], "cd repo && git push origin main");
+    assert!(ok, "{error}");
+    net.shell("carol", fetch);
+    for (node, folder) in [("alice", "repo"), ("carol", "copy")] {
+        let listed = net.shell(node, &format!("cd {folder} && gittorrent patch list"));
+        assert!(!listed.contains(mine), "{listed}");
+        assert!(listed.contains(&by_bob), "{listed}");
+    }
+    for node in ["alice", "bob", "carol", "testpeer"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
 /// What follows this in the only repo that `gittorrent status` shows.
 #[track_caller]
 fn field<'a>(status: &'a str, name: &str) -> &'a str {
@@ -1865,8 +2271,7 @@ fn field<'a>(status: &'a str, name: &str) -> &'a str {
 #[test]
 fn a_node_gets_new_commits_by_itself_through_tor() {
     let (net, output) = DevNet::started_with(&["start", "--fast"]);
-    let times =
-        "Each repo syncs up to 30s after the daemon starts, then 30s to 1m after each sync.\n";
+    let times = "Each repo syncs up to 30s after the daemon starts, then 30s to 1m after each sync.\nA patch is sent 30s to 1m 30s after it is submitted.\n";
     assert!(output.ends_with(times), "{output}");
     net.create_identity("alice");
     let shared = net.shell("alice", &share("repo"));
@@ -2250,6 +2655,7 @@ fn the_test_peer_refuses_to_contact_other_computers() {
     let (ok, listed, error) = net.run(&["testpeer", "--list"], "");
     assert!(ok, "{error}");
     assert!(listed.contains("changed-genesis     US-44  "), "{listed}");
+    assert!(listed.contains("kept-offers         US-29  "), "{listed}");
 
     let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
     let url = format!("gittorrent://{}?peer={onion}", "ab".repeat(32));

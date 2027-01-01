@@ -24,6 +24,7 @@ use gittorrent_net::swarm::{Piece, Progress, Summary};
 use gittorrent_net::transport::Network;
 use serde::{Deserialize, Serialize};
 
+use crate::sending::Spread;
 use crate::sync::{Doubt, Syncs};
 
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -52,9 +53,13 @@ pub enum Request {
     SignNewRepo(Genesis, State),
     /// Sign the next state of a repo.
     Sign(State),
-    /// Give a repo's newest state, or else this patch, to those who share the repo,
-    /// including the given peers, until one of them has it.
-    Spread(RepoId, Vec<OnionAddress>, Option<PatchId>),
+    /// Give a repo's newest state to those who share the repo, including the given peers,
+    /// until one of them has it.
+    Spread(RepoId, Vec<OnionAddress>),
+    /// Send a repo's new patch once it is due. The given peers may share the repo too.
+    WaitToSend(RepoId, Vec<OnionAddress>),
+    /// Give a patch that was submitted here to others now, until one of them has it.
+    SendPatch(RepoId, PatchId),
     /// Sign a patch.
     SignPatch(Patch),
     /// Get new patches from those who share a repo, including the given peers.
@@ -77,7 +82,7 @@ pub enum Answer {
     /// It can't sign without the passphrase.
     Locked,
     /// Whether another node has the state or patch too.
-    Spread(bool),
+    Spread(Spread),
 }
 
 /// What the daemon sends during a download.
@@ -170,18 +175,27 @@ pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<Doubt>)
     }
 }
 
-/// Gives the newest state of the repo at a URL, or else this patch, to others who share the
-/// repo. Returns whether one of them has it. This waits until one does, or none can be
-/// reached.
-pub fn spread(
-    data_dir: &Path,
-    url: RepoUrl,
-    patch: Option<PatchId>,
-) -> Result<bool, Box<dyn Error>> {
-    match ask(data_dir, &Request::Spread(url.repo, url.peers, patch))? {
-        Answer::Spread(has_other) => Ok(has_other),
+/// Gives the newest state of the repo at a URL to others who share the repo. This waits until
+/// one of them has it, or none can be reached.
+pub fn spread(data_dir: &Path, url: RepoUrl) -> Result<Spread, Box<dyn Error>> {
+    ask_to_spread(data_dir, &Request::Spread(url.repo, url.peers))
+}
+
+/// Does the same with a patch that is waiting to be sent.
+pub fn send_patch(data_dir: &Path, repo: RepoId, patch: PatchId) -> Result<Spread, Box<dyn Error>> {
+    ask_to_spread(data_dir, &Request::SendPatch(repo, patch))
+}
+
+fn ask_to_spread(data_dir: &Path, request: &Request) -> Result<Spread, Box<dyn Error>> {
+    match ask(data_dir, request)? {
+        Answer::Spread(spread) => Ok(spread),
         answer => Err(unexpected(&answer)),
     }
+}
+
+/// Makes the daemon send a new patch for the repo at a URL once it is due.
+pub fn wait_to_send(data_dir: &Path, url: RepoUrl) -> Result<(), Box<dyn Error>> {
+    ask_to_do(data_dir, &Request::WaitToSend(url.repo, url.peers))
 }
 
 /// Gets new patches for the repo at a URL from others who share it. If some are slow, the

@@ -171,6 +171,11 @@ impl<S> ObservedStream<S> {
         }
     }
 
+    /// After accepting an offer, this side asks, so the other one sends answers.
+    pub fn expect_answers(&mut self) {
+        self.kind = Kind::Answer;
+    }
+
     fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.received.extend(bytes);
         while let Some(message) = next_message(&mut self.received) {

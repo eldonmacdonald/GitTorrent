@@ -339,7 +339,7 @@ mod tests {
         let repo = Repo {
             records,
             packs: vec![pack],
-            patch: None,
+            patches: Vec::new(),
             peers: Vec::new(),
         };
         (genesis.id(), repo)
@@ -403,7 +403,7 @@ mod tests {
             number += 1;
             let address = OnionAddress::from_public_key([number; 32]);
             let shared = Shared {
-                repo,
+                repo: Mutex::new(repo),
                 change: None,
                 log: Arc::new(Log::new(&dir.path().join("served"), io::sink()).unwrap()),
             };
