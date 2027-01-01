@@ -2,6 +2,9 @@
 //! genesis record, which names the founder, whose signature proves the membership
 //! record. That names the maintainers, one of whose signatures proves the state,
 //! which lists the packs.
+//!
+//! A patch is proven only by the signature of whoever submitted it, so it says where it
+//! comes from, but not that it is any good.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,6 +21,10 @@ use crate::identity::{Identity, PublicKey};
 /// another kind can never pass as one for it.
 const MEMBERSHIP_CONTEXT: &[u8] = b"gittorrent membership\0";
 const STATE_CONTEXT: &[u8] = b"gittorrent state\0";
+const PATCH_CONTEXT: &[u8] = b"gittorrent patch\0";
+
+/// The most that a signed patch record can take up, not counting its pack.
+pub const MAX_PATCH_RECORD: usize = 4096;
 
 /// The BLAKE3 hash of a repo's genesis record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,9 +142,6 @@ impl State {
 
     /// A maintainer could sign anything, so this checks every name and hash.
     fn is_valid(&self) -> bool {
-        let is_hash = |hash: &str| {
-            [40, 64].contains(&hash.len()) && hash.bytes().all(|c| b"0123456789abcdef".contains(&c))
-        };
         self.number > 0
             && self.default_branch.starts_with("refs/heads/")
             && self.refs.contains_key(&self.default_branch)
@@ -145,6 +149,80 @@ impl State {
                 .refs
                 .iter()
                 .all(|(name, hash)| Self::can_contain(name) && is_hash(hash))
+    }
+}
+
+/// Whether this can be the hash of a git object.
+fn is_hash(hash: &str) -> bool {
+    [40, 64].contains(&hash.len()) && hash.bytes().all(|c| b"0123456789abcdef".contains(&c))
+}
+
+/// The BLAKE3 hash of the repo, the author and the random value of a patch. So nobody else
+/// can sign a patch with the same ID, and a later version of a patch can keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PatchId([u8; 32]);
+
+impl PatchId {
+    pub fn parse(text: &str) -> Option<Self> {
+        RepoId::parse(text).map(|RepoId(id)| Self(id))
+    }
+}
+
+/// Writes the ID as 64 hexadecimal characters.
+impl fmt::Display for PatchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&HEXLOWER.encode(&self.0))
+    }
+}
+
+/// Commits that someone proposes for a repo. It changes nothing that is official.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    pub repo: RepoId,
+    pub author: PublicKey,
+    /// Gives each of an author's patches its own ID.
+    pub random: [u8; 32],
+    /// 1 for a new patch.
+    pub revision: u32,
+    /// The author chose it, and nothing proves it. It can contain any characters.
+    pub nickname: String,
+    /// The start of the first line of the newest commit's message. It can contain any
+    /// characters too.
+    pub title: String,
+    /// When it was submitted, in days since the start of 1970 in UTC.
+    pub day: u32,
+    /// The hashes of the official commits that it builds on. One that is in the history of
+    /// another isn't listed. There are none if the patch has a history of its own.
+    pub base: Vec<String>,
+    /// The hash of its newest commit.
+    pub head: String,
+    /// Has everything in the history of `head` that isn't in that of `base`.
+    pub pack: PackId,
+}
+
+impl Patch {
+    pub fn id(&self) -> PatchId {
+        let fixed = encode(&(self.repo, self.author, self.random));
+        PatchId(blake3::hash(&fixed).into())
+    }
+
+    /// Returns the signature, followed by the exact bytes that it covers.
+    pub fn sign(&self, author: &Identity) -> Vec<u8> {
+        sign(self, PATCH_CONTEXT, author)
+    }
+
+    /// Returns `None` unless `signed` is a valid patch for this repo, signed by the author
+    /// that it names.
+    pub fn verify(signed: &[u8], repo: RepoId) -> Option<Self> {
+        let (_, record) = signed.split_first_chunk::<64>()?;
+        let author = decode::<Self>(record)?.author;
+        let (_, patch): (_, Self) = verify(signed, PATCH_CONTEXT, &[author])?;
+        let is_valid = signed.len() <= MAX_PATCH_RECORD
+            && patch.repo == repo
+            && patch.revision > 0
+            && is_hash(&patch.head)
+            && patch.base.iter().all(|hash| is_hash(hash));
+        is_valid.then_some(patch)
     }
 }
 
@@ -538,5 +616,94 @@ mod tests {
         let mut bad = good;
         bad.state[0] ^= 1;
         assert_eq!(bad.verify(genesis.id()), Err(BadRecord::State));
+    }
+
+    fn patch(author: &Identity, repo: RepoId) -> Patch {
+        Patch {
+            repo,
+            author: author.public_key(),
+            random: [3; 32],
+            revision: 1,
+            nickname: "alice".to_owned(),
+            title: "Fix it".to_owned(),
+            day: 20_000,
+            base: vec!["a".repeat(40)],
+            head: "b".repeat(40),
+            pack: Manifest::of(&b"pack"[..]).unwrap().id(),
+        }
+    }
+
+    #[test]
+    fn a_patch_is_valid_only_as_its_author_signed_it() {
+        let (alice, bob) = (identity(), identity());
+        let genesis = Genesis::generate(alice.public_key()).unwrap();
+        let repo = genesis.id();
+        // Anyone can submit one.
+        let patch = patch(&bob, repo);
+        let signed = patch.sign(&bob);
+        assert_eq!(Patch::verify(&signed, repo), Some(patch.clone()));
+
+        for i in 0..signed.len() {
+            let mut changed = signed.clone();
+            changed[i] ^= 1;
+            assert_eq!(Patch::verify(&changed, repo), None, "byte {i}");
+        }
+        for length in [0, 63, 64, signed.len() - 1] {
+            assert_eq!(Patch::verify(&signed[..length], repo), None, "{length}");
+        }
+        assert_eq!(Patch::verify(&[&signed[..], &[0]].concat(), repo), None);
+        assert_eq!(Patch::verify(&patch.sign(&alice), repo), None);
+        let other = Genesis::generate(alice.public_key()).unwrap().id();
+        assert_eq!(Patch::verify(&signed, other), None);
+        for context in [&b""[..], STATE_CONTEXT, MEMBERSHIP_CONTEXT] {
+            let signed = sign(&patch, context, &bob);
+            assert_eq!(Patch::verify(&signed, repo), None);
+        }
+        // Nor can it pass as a state.
+        let state = sign(&state(repo), PATCH_CONTEXT, &alice);
+        assert_eq!(State::verify(&state, &membership(&genesis)), None);
+    }
+
+    #[test]
+    fn refuses_a_patch_that_makes_no_sense() {
+        let alice = identity();
+        let repo = Genesis::generate(alice.public_key()).unwrap().id();
+        let verify = |change: &dyn Fn(&mut Patch)| {
+            let mut patch = patch(&alice, repo);
+            change(&mut patch);
+            Patch::verify(&patch.sign(&alice), repo)
+        };
+        assert!(verify(&|patch| patch.base.clear()).is_some());
+        assert!(verify(&|patch| patch.head = "c".repeat(64)).is_some());
+        // Whoever shows these has to be careful.
+        assert!(verify(&|patch| patch.title = "\u{1b}[2J".to_owned()).is_some());
+        assert_eq!(verify(&|patch| patch.revision = 0), None);
+        assert_eq!(verify(&|patch| patch.head = "main".to_owned()), None);
+        assert_eq!(verify(&|patch| patch.base.push("--all".to_owned())), None);
+        assert_eq!(verify(&|patch| patch.title = "a".repeat(5000)), None);
+    }
+
+    #[test]
+    fn only_the_same_author_can_make_a_patch_with_the_same_id() {
+        let (alice, bob) = (identity(), identity());
+        let repo = Genesis::generate(alice.public_key()).unwrap().id();
+        let first = patch(&alice, repo);
+        let mut second = first.clone();
+        second.revision = 2;
+        second.title = "Another title".to_owned();
+        second.head = "c".repeat(40);
+        assert_eq!(second.id(), first.id());
+
+        let mut others = [first.clone(), first.clone(), first.clone()];
+        others[0].author = bob.public_key();
+        others[1].random = [4; 32];
+        others[2].repo = Genesis::generate(alice.public_key()).unwrap().id();
+        for other in others {
+            assert_ne!(other.id(), first.id());
+        }
+        let text = first.id().to_string();
+        assert_eq!(text.len(), 64);
+        assert_eq!(PatchId::parse(&text), Some(first.id()));
+        assert_eq!(PatchId::parse(&text[1..]), None);
     }
 }

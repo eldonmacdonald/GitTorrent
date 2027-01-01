@@ -193,6 +193,9 @@ impl Wanted<'_> {
         if is_given(protocol::request_peers(stream, self.url.repo).await)? {
             return Ok(true);
         }
+        if is_given(protocol::request_patches(stream, self.url.repo).await)? {
+            return Ok(true);
+        }
         for pack in &self.repo.packs {
             if self.already_there.packs.iter().any(|p| p.id == pack.id) {
                 continue;
@@ -336,6 +339,7 @@ mod tests {
         let repo = Repo {
             records,
             packs: vec![pack],
+            patch: None,
             peers: Vec::new(),
         };
         (genesis.id(), repo)
@@ -451,8 +455,9 @@ mod tests {
                 "0004-chunk.txt",
                 "0005-unknown-repo.txt",
                 "0006-unknown-repo.txt",
-                "0007-unknown-pack.txt",
+                "0007-unknown-repo.txt",
                 "0008-unknown-pack.txt",
+                "0009-unknown-pack.txt",
             ];
             assert_eq!(names, expected);
         }
@@ -487,7 +492,7 @@ mod tests {
         assert!(result.unwrap_err().contains("can link these repos"));
         let same_node = "It has that one too, so both repos are on the same node.";
         assert_eq!(output.matches(same_node).count(), 1, "{output}");
-        let place = "second URL: pack in 0007-manifest";
+        let place = "second URL: pack in 0008-manifest";
         assert!(output.contains(place), "{output}");
     }
 

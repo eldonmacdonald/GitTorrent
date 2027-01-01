@@ -22,7 +22,7 @@ use crate::{commits, fetch, history, passphrase, warnings};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Update {
     /// What it should point to, by any name that git knows, or `None` to delete it.
-    source: Option<String>,
+    pub(crate) source: Option<String>,
     /// Whether this may drop official commits.
     force: bool,
     /// Its full name.
@@ -82,7 +82,7 @@ pub fn push(
     let proven = official.prove(id)?;
     let identity = LockedIdentity::load(data_dir)?
         .filter(|identity| proven.maintainers.contains(&identity.profile().key))
-        .ok_or("you aren't a maintainer of this repo, so you can't change its branches and tags. To share your own version as a new repo, remove this remote, then run: gittorrent init")?;
+        .ok_or("you aren't a maintainer of this repo, so you can't change its branches and tags. To propose your commits to the maintainers, push them to refs/patches/new. To share your own version as a new repo, remove this remote, then run: gittorrent init")?;
     let store = Store::new(data_dir);
     // Otherwise this is another computer than the one that shared the repo.
     let is_published_here = store.state(id)?.is_some() && store.peers(id)?.is_empty();

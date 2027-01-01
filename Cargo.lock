@@ -1748,6 +1748,7 @@ dependencies = [
  "futures",
  "gittorrent",
  "gittorrent-core",
+ "gittorrent-gitio",
  "gittorrent-net",
  "postcard",
  "serde",

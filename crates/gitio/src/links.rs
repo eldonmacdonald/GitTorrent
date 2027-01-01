@@ -8,6 +8,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 
+use gittorrent_core::url::URL_SCHEME;
+
 use crate::repo::{Repo, command, output_of, succeeded};
 
 /// Where the submodules and LFS files of some commits are.
@@ -114,6 +116,36 @@ impl Repo {
         Ok(files.iter().any(|contents| tracks_lfs_files(contents)))
     }
 
+    /// Whether one of these commits or tags has LFS files without a server that LFS could
+    /// get them from. LFS then takes the host in the git remote's URL for one. For
+    /// GitTorrent's URLs, that is `gittorrent`, which it looks up without Tor.
+    pub fn has_lfs_without_server(&self, commits: &[&str]) -> io::Result<bool> {
+        // The user's own setting counts more than what is in the repo.
+        let own = self.run(&["config", "--get", "lfs.url"], "")?;
+        let own = String::from_utf8_lossy(&own.stdout);
+        if is_server(own.trim_end()) || !self.uses_lfs(commits)? {
+            return Ok(false);
+        }
+        for commit in commits {
+            if self.uses_lfs(&[commit])? && !self.names_lfs_server(commit)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn names_lfs_server(&self, commit: &str) -> io::Result<bool> {
+        for contents in self.read(&[commit], ".lfsconfig")? {
+            let settings = self.parse_settings(&contents)?;
+            let mut urls = settings.iter().filter(|(key, _)| key == "lfs.url");
+            // As usual in git's settings, the last one counts.
+            if urls.next_back().is_some_and(|(_, url)| is_server(url)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a hook of the user runs Git LFS during `git push`. That connects to a
     /// server even if there are no LFS files.
     pub fn has_lfs_hook(&self) -> io::Result<bool> {
@@ -162,6 +194,11 @@ impl Repo {
     pub fn turn_off_lfs_downloads(&self) -> io::Result<()> {
         // The repo's own .lfsconfig can't change this.
         self.set("lfs.fetchexclude", OsStr::new("*"))
+    }
+
+    pub fn are_lfs_downloads_off(&self) -> io::Result<bool> {
+        let excluded = self.run(&["config", "--get", "lfs.fetchexclude"], "")?;
+        Ok(excluded.stdout.trim_ascii_end() == b"*")
     }
 
     /// Whether `git clone --recurse-submodules` has just created this repo. Git then goes
@@ -220,6 +257,11 @@ fn parse_files(mut output: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
     }
     Some(files.into_values().collect())
+}
+
+/// Whether LFS can use this URL. GitTorrent doesn't share LFS files.
+fn is_server(url: &str) -> bool {
+    !url.is_empty() && !url.starts_with(URL_SCHEME)
 }
 
 /// Whether a `.gitattributes` file has a line such as `*.png filter=lfs -text`.
@@ -411,6 +453,48 @@ mod tests {
             let subfolder = Repo::open(&dir.path().join("a")).unwrap();
             assert!(subfolder.uses_lfs(&[&uses]).unwrap());
         }
+    }
+
+    #[test]
+    fn knows_whether_lfs_has_a_server() {
+        let attributes = (".gitattributes", "*.bin filter=lfs\n");
+        let (dir, repo, without) = repo_with(&[attributes]);
+        let lacks = |commits: &[&str]| repo.has_lfs_without_server(commits).unwrap();
+        assert!(lacks(&[&without]));
+        assert!(!lacks(&[]));
+
+        let commit = |settings: &str| commit_files(dir.path(), &[(".lfsconfig", settings)]);
+        let with = commit("[lfs]\n\turl = https://lfs.example\n");
+        assert!(!lacks(&[&with]));
+        assert!(lacks(&[&with, &without]));
+        for settings in [
+            // LFS downloads nothing from the first of these.
+            "[lfs]\n\tpushurl = https://lfs.example\n",
+            "[lfs]\n\turl = gittorrent://ab\n",
+            "[lfs]\n\turl = https://lfs.example\n\turl =\n",
+        ] {
+            assert!(lacks(&[&commit(settings)]), "{settings}");
+        }
+
+        // Without LFS files, nothing needs a server.
+        fs::remove_file(dir.path().join(".gitattributes")).unwrap();
+        assert!(!lacks(&[&commit("")]));
+
+        git(dir.path(), &["config", "lfs.url", "gittorrent://ab"]);
+        assert!(lacks(&[&without]));
+        git(dir.path(), &["config", "lfs.url", "https://own.example"]);
+        assert!(!lacks(&[&without]));
+    }
+
+    #[test]
+    fn knows_whether_lfs_downloads_are_off() {
+        let dir = empty_repo();
+        let repo = Repo::open(dir.path()).unwrap();
+        assert!(!repo.are_lfs_downloads_off().unwrap());
+        git(dir.path(), &["config", "lfs.fetchexclude", "*.bin"]);
+        assert!(!repo.are_lfs_downloads_off().unwrap());
+        repo.turn_off_lfs_downloads().unwrap();
+        assert!(repo.are_lfs_downloads_off().unwrap());
     }
 
     #[test]

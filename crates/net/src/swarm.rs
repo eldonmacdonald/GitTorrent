@@ -9,13 +9,13 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use gittorrent_core::chunks::{Manifest, PackId};
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{Records, RepoId, State};
+use gittorrent_core::records::{PatchId, Records, RepoId, State};
 use gittorrent_core::url::RepoUrl;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::protocol::{self, Error, Source};
+use crate::protocol::{self, Error, Offered, Source};
 use crate::transport::Transport;
 
 pub use download::{Piece, Progress, Share, Summary, download, receive_packs};
@@ -49,7 +49,7 @@ impl Default for Waits {
     }
 }
 
-/// How often to offer a peer the same state, if it accepts but then doesn't have it.
+/// How often to offer a peer the same thing, if it accepts but then doesn't have it.
 const MAX_OFFERS: usize = 3;
 
 /// What `fetch_records` got.
@@ -133,25 +133,74 @@ pub async fn find_peers(
     Some(asked.ok()??.map(|(_, peers)| peers))
 }
 
-/// Gives a peer the state with these records, along with everything in `source` that it
-/// needs for that. Returns whether the peer then really offers that state or a newer one
-/// to others. It never learns this node's address.
+/// Connects to a peer and asks which patches it has. The patches can then be asked for over
+/// the same connection. Returns `None` if the peer can't be reached.
+pub async fn find_patches<T: Transport>(
+    transport: &T,
+    peer: OnionAddress,
+    repo: RepoId,
+    waits: Waits,
+) -> Option<Result<(T::Stream, Vec<PatchId>), Error>> {
+    let wanted = WantedPatches(repo);
+    let asked = timeout(waits.give_up, ask(transport, peer, waits, &wanted)).await;
+    asked.ok()?
+}
+
+/// Something that a peer may not have yet.
+#[derive(Debug, Clone)]
+pub enum Gift {
+    /// A state, and the records that prove it.
+    State(State, Records),
+    Patch(RepoId, PatchId),
+}
+
+impl Gift {
+    fn repo(&self) -> RepoId {
+        match self {
+            Self::State(state, _) => state.repo,
+            Self::Patch(repo, _) => *repo,
+        }
+    }
+
+    fn offer(&self) -> Offer {
+        let offered = match self {
+            Self::State(state, _) => Offered::State(state.number),
+            Self::Patch(_, patch) => Offered::Patch(*patch),
+        };
+        Offer(self.repo(), offered)
+    }
+
+    /// Whether a peer now offers this to others, or a newer state.
+    async fn is_at(&self, transport: &impl Transport, peer: OnionAddress, waits: Waits) -> bool {
+        match self {
+            Self::State(state, records) => {
+                let check = WantedRecords {
+                    repo: state.repo,
+                    wait_for_peers: None,
+                };
+                let answer = ask(transport, peer, waits, &check).await;
+                matches!(answer, Some(Ok((_, ((found, newest), _))))
+                    if newest.number > state.number || found.state == records.state)
+            }
+            Self::Patch(repo, patch) => {
+                let answer = ask(transport, peer, waits, &WantedPatches(*repo)).await;
+                matches!(answer, Some(Ok((_, patches))) if patches.contains(patch))
+            }
+        }
+    }
+}
+
+/// Gives something to a peer, along with everything in `source` that it needs for that.
+/// Returns whether the peer then really offers it to others. It never learns this node's
+/// address.
 pub async fn give(
     transport: &impl Transport,
     peer: OnionAddress,
-    state: &State,
-    records: &Records,
+    gift: &Gift,
     source: &(impl Source + Sync),
     waits: Waits,
 ) -> bool {
-    let offer = Offer {
-        repo: state.repo,
-        number: state.number,
-    };
-    let check = WantedRecords {
-        repo: state.repo,
-        wait_for_peers: None,
-    };
+    let offer = gift.offer();
     let mut until = Instant::now() + waits.give_up;
     for _ in 0..MAX_OFFERS {
         let offered = timeout_at(until, ask(transport, peer, waits, &offer)).await;
@@ -159,7 +208,7 @@ pub async fn give(
             Ok(Some(Ok((mut stream, true)))) => {
                 // The peer closes the connection once it has everything. Whether that
                 // is so shows below.
-                let _ = protocol::serve(&mut stream, state.repo, source).await;
+                let _ = protocol::serve(&mut stream, gift.repo(), source).await;
                 // This took as long as there was progress.
                 until = Instant::now() + waits.give_up.saturating_sub(waits.stall);
                 true
@@ -171,10 +220,7 @@ pub async fn give(
             }
             Ok(None) | Err(_) => return false,
         };
-        let checked = timeout_at(until, ask(transport, peer, waits, &check)).await;
-        if let Ok(Some(Ok((_, ((found, newest), _))))) = checked
-            && (newest.number > state.number || found.state == records.state)
-        {
+        if let Ok(true) = timeout_at(until, gift.is_at(transport, peer, waits)).await {
             return true;
         }
         if !accepted {
@@ -291,10 +337,20 @@ impl Wanted for WantedPeers {
     }
 }
 
-struct Offer {
-    repo: RepoId,
-    number: u64,
+struct WantedPatches(RepoId);
+
+impl Wanted for WantedPatches {
+    type Answer = Vec<PatchId>;
+
+    async fn ask<S>(&self, stream: &mut S) -> Result<Vec<PatchId>, Error>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin,
+    {
+        protocol::request_patches(stream, self.0).await
+    }
 }
+
+struct Offer(RepoId, Offered);
 
 impl Wanted for Offer {
     /// Whether the peer accepted it.
@@ -304,7 +360,7 @@ impl Wanted for Offer {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin,
     {
-        protocol::offer(stream, self.repo, self.number).await
+        protocol::offer(stream, self.0, self.1).await
     }
 }
 
@@ -431,6 +487,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io;
     use std::path::Path;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use gittorrent_core::chunks::CHUNK_SIZE;
@@ -1375,6 +1432,10 @@ mod tests {
         OnlyClaimsTo,
     }
 
+    fn gift(repo: &Repo) -> Gift {
+        Gift::State(repo.state.clone(), repo.records.clone())
+    }
+
     /// Offers `new` to someone who has `old`. Returns whether it was given, how often
     /// it was offered, and what arrived.
     async fn give_to(taker: Taker, old: &Repo, new: &Repo) -> (bool, usize, Vec<u8>) {
@@ -1404,7 +1465,7 @@ mod tests {
             }
         });
         let alice = node(network.path(), "alice");
-        let given = give(&alice, bob, &new.state, &new.records, new, WAITS).await;
+        let given = give(&alice, bob, &gift(new), new, WAITS).await;
         let mut received = Vec::new();
         while let Ok(piece) = pieces.try_recv() {
             if let Piece::Chunk(chunk) = piece {
@@ -1442,7 +1503,7 @@ mod tests {
         let offline = node(network.path(), "bob").host(id).unwrap().address;
         let alice = node(network.path(), "alice");
         let start = Instant::now();
-        assert!(!give(&alice, offline, &repo.state, &repo.records, &repo, WAITS).await);
+        assert!(!give(&alice, offline, &gift(&repo), &repo, WAITS).await);
         assert!(start.elapsed() < WAITS.give_up);
     }
 
@@ -1490,5 +1551,88 @@ mod tests {
         assert!(waits.retry < waits.give_up);
         assert!(waits.slow < waits.retry);
         assert!(waits.give_up < Duration::from_secs(170));
+    }
+
+    /// Has some patches, and gets what it is offered.
+    #[derive(Clone)]
+    struct Patches(Repo, Vec<PatchId>);
+
+    impl Source for Patches {
+        fn records(&self) -> io::Result<Records> {
+            self.0.records()
+        }
+
+        fn manifest(&self, id: PackId) -> io::Result<Option<Manifest>> {
+            self.0.manifest(id)
+        }
+
+        fn chunk(&self, id: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
+            self.0.chunk(id, index)
+        }
+
+        fn patches(&self) -> io::Result<Vec<PatchId>> {
+            Ok(self.1.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_patch_counts_as_given_once_the_peer_lists_it() {
+        let repo = new_repo();
+        let id = repo.state.repo;
+        let [patch, other] = ["ab", "cd"].map(|x| PatchId::parse(&x.repeat(32)).unwrap());
+        // The peer accepts and then has it, or never has it, or already had it.
+        for (accepts, before, after, expected) in [
+            (true, vec![other], vec![other, patch], (true, 1)),
+            (true, vec![other], vec![other], (false, MAX_OFFERS)),
+            (false, vec![patch], vec![patch], (true, 1)),
+            (false, vec![other], vec![other], (false, 1)),
+        ] {
+            let network = network();
+            let mut host = node(network.path(), "bob").host(id).unwrap();
+            let (bob, source) = (host.address, repo.clone());
+            let offers = Arc::new(AtomicUsize::new(0));
+            let count = offers.clone();
+            tokio::spawn(async move {
+                let mut patches = before;
+                while let Some(mut stream) = host.connections.next().await {
+                    let peer = Patches(source.clone(), patches.clone());
+                    let served = protocol::serve(&mut stream, id, &peer).await;
+                    if let Ok(Some(offered)) = served {
+                        assert_eq!(offered, Offered::Patch(patch));
+                        count.fetch_add(1, Ordering::Relaxed);
+                        protocol::answer_offer(&mut stream, accepts).await.unwrap();
+                        if accepts {
+                            patches = after.clone();
+                        }
+                    }
+                }
+            });
+            let alice = node(network.path(), "alice");
+            let gift = Gift::Patch(id, patch);
+            let given = give(&alice, bob, &gift, &repo, WAITS).await;
+            assert_eq!((given, offers.load(Ordering::Relaxed)), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_a_peer_which_patches_it_has() {
+        let (network, repo) = (network(), new_repo());
+        let id = repo.state.repo;
+        let patches = vec![PatchId::parse(&"ab".repeat(32)).unwrap()];
+        let host = node(network.path(), "bob").host(id).unwrap();
+        let bob = host.address;
+        let alice = node(network.path(), "alice");
+        let silent = node(network.path(), "silent").host(id).unwrap();
+        serve(host, id, Patches(repo, patches.clone()));
+        let (_, found) = find_patches(&alice, bob, id, WAITS).await.unwrap().unwrap();
+        assert_eq!(found, patches);
+
+        let other = new_repo().state.repo;
+        let refused = find_patches(&alice, bob, other, WAITS).await;
+        assert!(matches!(refused, Some(Err(_))));
+        let start = Instant::now();
+        let silent = find_patches(&alice, silent.address, id, WAITS).await;
+        assert!(!matches!(silent, Some(Ok(_))));
+        assert!(start.elapsed() < 2 * WAITS.give_up);
     }
 }

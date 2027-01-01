@@ -207,7 +207,7 @@ pub fn clean_all(objects: Vec<Object>, author: &Author) -> io::Result<Vec<Cleane
 }
 
 /// The parents of a commit, or what a tag is on.
-fn links(object: &[u8]) -> impl Iterator<Item = &str> {
+pub(crate) fn links(object: &[u8]) -> impl Iterator<Item = &str> {
     let mut rest = object;
     let headers = iter::from_fn(move || {
         let (header, after) = split_header(rest)?;

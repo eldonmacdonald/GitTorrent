@@ -917,7 +917,7 @@ testpeer started, with the IP address 10.77.0.14
 Saving everything that it receives in /tmp/gittorrent-dev-net/testpeer/messages/1
 Joining the repo through Tor. This can take a minute...
 Received 0001-records:
-    protocol version: 5
+    protocol version: 6
     size: 408 bytes
     genesis record:
         founder: iag7poujtgkam46e62xrbqgq65pz6pssn57uxdkqlejp6g62hhia
@@ -934,16 +934,16 @@ Received 0001-records:
         refs/heads/main: 5eb8c74890ab316fd712334b608029b2a7f1337a
         pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
 Received 0002-peers:
-    protocol version: 5
+    protocol version: 6
     size: 7 bytes
     It names no other peers.
 Received 0003-manifest:
-    protocol version: 5
+    protocol version: 6
     size: 40 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
     hash of chunk 1: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
 Received 0004-chunk:
-    protocol version: 5
+    protocol version: 6
     size: 220 bytes
     chunk size: 212 bytes
     chunk hash: a6f075dd08d6c83f15f9289be8095ce3eb4c51e7f4be3da61d7340fd6a6b5378
@@ -958,22 +958,26 @@ Run that clone command in bob's terminal. Expected: it succeeds, and `git -C cop
 
 ```
 Received 0005-request-for-records:
-    protocol version: 5
+    protocol version: 6
     size: 38 bytes
     repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
 Received 0006-request-for-peers:
-    protocol version: 5
+    protocol version: 6
     size: 38 bytes
     repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
 Received 0007-request-for-manifest:
-    protocol version: 5
+    protocol version: 6
     size: 38 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
 Received 0008-request-for-chunk:
-    protocol version: 5
+    protocol version: 6
     size: 39 bytes
     pack: 5c56d6b9445ae9760846cc16059b9f2276c222569228e9885341dbf9d3a0e99d
     chunk: 1
+Received 0009-request-for-patches:
+    protocol version: 6
+    size: 38 bytes
+    repo: 7defd45c5136cf8bd05c445a72f764ef52d6c41e6be29ad9214bfbab455e43b1
 ```
 
 When Tor is slow, nodes ask again, so a message can also be there twice. If the test peer keeps running for a few minutes, it also gets an `announcement`, with which bob's node says at which address it shares the repo.
@@ -1008,7 +1012,7 @@ LC_ALL=C grep -laP '\x0a\x4d\x00[\x0b\x0c]' */*.bin
 head -qn 1 */*.txt | sort -u
 ```
 
-Expected: only `protocol version: 5`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
+Expected: only `protocol version: 6`, from the last command. The first one looks for the username, hostname, IP address, operating system and GitTorrent version of the nodes, and for the hostname and username of your computer. The second one looks for the IP addresses in the form of four bytes.
 
 Git compresses what is in commits and files, so those commands can't see it. Unpack all of it, then search that too:
 
@@ -1062,6 +1066,8 @@ corrupted-chunks    US-11  only chunks with one changed byte
 oversized-manifest  US-11  a manifest over the size limit
 oversized-chunk     US-11  a chunk over the size limit
 old-state           US-12  the state from when it started, even if it is old
+changed-patch       US-14  a patch with another title than its author signed
+revealing-patch     US-14  a patch that shows a name, email and exact time
 ```
 
 ### Clones from a misbehaving peer fail
@@ -1183,6 +1189,7 @@ Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Founder:         rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
   Official state:  number 1, signed by rfazbv2o6iw2ks7pejra4gy6zl6il5bdtlbg3tnxhw45nv766gvq
   Last sync:       not needed, because this node publishes the repo
+  Stored patches:  0
   Connected peers: 0
   URL: gittorrent://959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4?peer=m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion
   Note: This URL includes this node's address. Sharing it can link you to that address.
@@ -1242,6 +1249,7 @@ Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Last sync:       none since the daemon started
   Next sync:       2026-12-30 03:21:17 UTC
   New commits:     none
+  Stored patches:  0
   Connected peers: 0
   Peers:
     m66fbbfuryywbnxtd2zpv3bmeuwgvg3snvksqiwmzlrl3ywfbmff6mqd.onion  not connected now
@@ -1250,6 +1258,7 @@ Repo 959dcc2edfba043e2f39953c0a8b2f26f1f5eab970de24be02c2798818bb96f4
   Tor circuits in the last hour:
     2.4  getting the official state, opened 2026-12-30 02:52:40 UTC, last used 2026-12-30 02:52:41 UTC
     2.3  downloading, opened 2026-12-30 02:52:46 UTC, last used 2026-12-30 02:54:05 UTC
+    2.5  getting patches, opened 2026-12-30 02:54:06 UTC, last used 2026-12-30 02:54:07 UTC
 
 This lists the circuits that connect this node to others. Tor also opens some of its own, such as to look up addresses.
 
@@ -1633,7 +1642,7 @@ git ls-remote origin
 Expected: each push prints this error, followed by git's own `error: failed to push some refs`, and `1`. Both lists are the same.
 
 ```
-error: you aren't a maintainer of this repo, so you can't change its branches and tags. To share your own version as a new repo, remove this remote, then run: gittorrent init
+error: you aren't a maintainer of this repo, so you can't change its branches and tags. To propose your commits to the maintainers, push them to refs/patches/new. To share your own version as a new repo, remove this remote, then run: gittorrent init
 ```
 
 ### Forged and altered states are rejected
@@ -3616,7 +3625,7 @@ Expected: after a few minutes, the same kind of output as below, with smaller nu
 scripts/dht-experiment.sh; echo $?
 ```
 
-Expected: 10 to 30 minutes later, output like this. The numbers differ each time.
+Expected: 10 to 30 minutes later, output like this. The numbers differ each time. If nobody answered a node at first, there is also a line such as `Tried again to join, because nobody answered: 1`.
 
 ```
 Started 30 nodes. Waiting until all can be reached...
@@ -3836,6 +3845,40 @@ warning: this repo has submodules at ordinary URLs. Git would fetch them directl
   ssh://docs.example.com/docs (in docs)
 ```
 
+### A pull never makes LFS look for a server
+
+Clones never download LFS files. This pulls some into alice's library, which was shared with `init` instead, and names no LFS server. In alice's terminal:
+
+```
+cd ~
+git clone '<library-url>' second && cd second
+git lfs track '*.bin'
+head -c 100000 /dev/urandom > large.bin
+git add .
+git commit -m lfs
+GIT_LFS_SKIP_PUSH=1 git push origin main
+cd ~/library
+git pull origin main; echo $?
+cat large.bin
+```
+
+Expected: `git pull` prints this warning and `0`. The file `large.bin` is only a pointer, as in bob's clone.
+
+```
+warning: this repo has Git LFS files, but doesn't say which server keeps them. LFS would look up a server named gittorrent without Tor, which shows that you use GitTorrent.
+LFS downloads are now off in this repo, so new LFS files stay small text pointers. To get back those that this computer already has, run: git lfs checkout
+```
+
+To see that the command in the warning works, copy the LFS file from the clone first:
+
+```
+cp -r ~/second/.git/lfs/objects .git/lfs/
+git lfs checkout
+wc -c large.bin
+```
+
+Expected: `100000 large.bin`.
+
 ### Nothing has bypassed Tor
 
 In a normal terminal:
@@ -3985,7 +4028,7 @@ git push origin refs/stash; echo $?
 git push origin refs/notes/commits; echo $?
 ```
 
-Expected: both pushes print `1`, after a line that starts with ` ! [remote rejected]` and ends with `(only branches and tags can be published)`. Patches are accepted from US-14 on.
+Expected: both pushes print `1`, after a line that starts with ` ! [remote rejected]` and ends with `(only branches and tags can be published)`. US-14 tests patches.
 
 ### New, clean commits are accepted
 
@@ -4437,6 +4480,201 @@ As bob, `cd ~; git clone '<url>' publish; git -C publish log --all --format='%H 
 ### Clean up
 
 Close the terminals. Then:
+
+```
+scripts/dev-net.sh stop
+rm -r /tmp/gittorrent-dev-net
+```
+
+## US-14: Submit a patch
+
+These steps use alice, bob and carol from US-43 and the test peer from US-44. All of this is also tested automatically, by the two tests with `patch` in their names in `crates/cli/tests/dev_net.rs` and, without Tor, by `crates/cli/tests/patches.rs` and `crates/cli/tests/test_peer.rs`. Start with:
+
+```
+scripts/dev-net.sh start
+```
+
+### Share a repo
+
+Open a terminal as alice with `scripts/dev-net.sh shell alice`:
+
+```
+printf 'Alice\nsecret\nsecret\n' | gittorrent identity create
+git init repo
+cd repo
+echo one > file
+git add file
+git commit -m first
+echo publish | gittorrent init
+git ls-remote origin > ~/before
+```
+
+Open terminals as bob and as carol in the same way. In both, use the URL from `init`:
+
+```
+git clone '<url>' copy
+cd copy
+git ls-remote origin > ~/before
+gittorrent status | grep Stored
+```
+
+Expected at the end: `Stored patches:  0`.
+
+### A patch needs an identity
+
+As bob, who has none yet:
+
+```
+echo two >> file
+git commit -am 'Improve it'
+git push origin HEAD:refs/patches/new; echo $?
+```
+
+Expected: this error, then one of git's own and `1`.
+
+```
+error: a patch needs an identity, and there is none yet. To create one, run: gittorrent identity create
+```
+
+### The checks and warnings for a push apply
+
+As bob:
+
+```
+printf 'Bob\nsecret\nsecret\n' | gittorrent identity create
+git push origin HEAD:refs/patches/new; echo $?
+```
+
+Expected: `1` again, after an error like this. The commit is from before he had an identity, so it is by a placeholder.
+
+```
+error: nothing was published, because these commits and tags show more about you than your GitTorrent name:
+  commit 3b7816f58cf7 (Improve it): another name or email: anonymous <anonymous@gittorrent.invalid>
+To clean them, run: gittorrent scrub
+```
+
+Clean it. Then add an email address, and type `no` when the push asks:
+
+```
+gittorrent scrub
+echo 'mail real@example.com' >> file
+git commit -am mail
+git push origin HEAD:refs/patches/new; echo $?
+```
+
+Expected at the end, with another hash:
+
+```
+warning: these commits and tags contain text that can show who you are:
+  commit 58d7cab96cdf (mail):
+    added line file:3: the email address real@example.com
+Another commit on top can't hide it, because the older ones are published too. To change the newest commit, run: git commit --amend. To change older ones, run: git rebase --interactive
+To publish all of this anyway, type yes: no
+error: the answer wasn't 'yes', so nothing was published
+```
+
+After that, there is an error of git's own and `1`. `gittorrent status` still shows `Stored patches:  0` on all three nodes.
+
+### Submit it
+
+As bob, remove that commit, and push the other one:
+
+```
+git reset --hard HEAD~
+git push origin HEAD:refs/patches/new; echo $?
+```
+
+Expected, with another ID and the URL from `init`:
+
+```
+Submitted the patch 8322adb0e209368bdac126e38785b82bfa9b4fa0fad715110e6b2ee85341050a.
+To gittorrent://c12d7e231bd4e91039befbafc8531c0e52247687cda03ca69d76ac69a475522e?peer=4bir6s4e7h4rphs6kvjkqydh7fsla3j3vplwn52qfjqc6fwkojyxpbid.onion
+ * [new reference]   HEAD -> refs/patches/new
+Another computer has this patch too now, so others can get it even while this one is off.
+0
+```
+
+If nobody could take it, the line before `0` starts with `Only this computer has this patch so far` instead.
+
+As alice and as carol:
+
+```
+git fetch
+gittorrent status | grep Stored
+ls ~/.local/share/gittorrent/repos/*/patches
+```
+
+Expected: `Stored patches:  1`, then three files, one of which is named after the ID. Bob's node offers the patch only to nodes that it knows. If one of them still shows `0`, run its `git fetch` again after a minute.
+
+### Nothing official has changed
+
+As each of the three:
+
+```
+git ls-remote origin | cmp ~/before - && echo unchanged
+gittorrent status | grep 'Official state'
+```
+
+Expected: `unchanged`, and still `number 1`. As bob, try to change something official, and to submit something else than one new patch:
+
+```
+git push origin HEAD:main; echo $?
+git push origin HEAD:refs/patches/new HEAD:side; echo $?
+git push origin HEAD:refs/patches/0123; echo $?
+```
+
+Expected: three errors, each followed by one of git's own and `1`:
+
+```
+error: you aren't a maintainer of this repo, so you can't change its branches and tags. To propose your commits to the maintainers, push them to refs/patches/new. To share your own version as a new repo, remove this remote, then run: gittorrent init
+error: a patch has to be submitted by itself, so nothing was published. Push everything else separately
+error: only a new patch can be submitted, by pushing a commit to refs/patches/new
+```
+
+`git ls-remote origin | cmp ~/before - && echo unchanged` still prints `unchanged`.
+
+### Bad patches are never stored
+
+In a normal terminal, run the test peer with the URL from `init`, in quotes. It offers a patch whose title was changed after its author signed it:
+
+```
+scripts/dev-net.sh testpeer --misbehave changed-patch '<url>'
+```
+
+Once it prints a command to clone from it, run that as carol, with `~/changed` instead of `copy` at the end. Then, as carol:
+
+```
+gittorrent status
+```
+
+Expected: the clone works, because everything official is genuine. The status still shows `Stored patches:  1`, and this at the end, with the address of the test peer. If it isn't there yet, run `git -C ~/changed fetch` and look again.
+
+```
+Recent problems:
+  2026-12-31 22:05:15 UTC  repo c12d7e231bd4e91039befbafc8531c0e52247687cda03ca69d76ac69a475522e: dropped the peer 7nh7pmq6yoqrndh6q5dl67m4wbaxmg2zneyb5o5oskybkhm3vs4rbdqd.onion: it sent a patch that isn't a valid one for this repo, or that was changed after its author signed it
+```
+
+The test peer has printed a line that starts with `Sending a changed patch: the title of`. Stop it with Ctrl+C.
+
+Do the same with `--misbehave revealing-patch` and `~/revealing`. That patch is signed correctly, but its commit has a made-up name, an exact time and a time zone, which US-21 would reject. Expected: the test peer prints `Sending a patch with a revealing commit:`, and carol's status still shows `Stored patches:  1`, and one more problem. It has another hash and doesn't repeat the name:
+
+```
+it sent a patch that shows more than its author's GitTorrent name: the commit 5b0c0f0e7a1d (Improve it) has another name or email, an exact time, a timezone
+```
+
+### Only Tor was used
+
+In a normal terminal:
+
+```
+for node in alice bob carol; do scripts/dev-net.sh traffic $node | tail -n +2 | grep -v ' TCP *yes '; done
+```
+
+Expected: nothing.
+
+### Clean up
+
+Close the terminals, and stop the test peer with Ctrl+C. Then:
 
 ```
 scripts/dev-net.sh stop

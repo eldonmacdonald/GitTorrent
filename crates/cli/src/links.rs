@@ -18,6 +18,11 @@ const MAX_LISTED: usize = 10;
 
 const RISK: &str = "without Tor, which shows your IP address to";
 
+const NO_LFS_SERVER: &str = "\
+warning: this repo has Git LFS files, but doesn't say which server keeps them. LFS would look up a server named gittorrent without Tor, which shows that you use GitTorrent.
+LFS downloads are now off in this repo, so new LFS files stay small text pointers. To get back those that this computer already has, run: git lfs checkout
+";
+
 /// Checks what a clone has just downloaded, before git writes any files. Returns what to
 /// tell the user, first the warnings and then other advice. An error means that git must
 /// not go on.
@@ -53,13 +58,20 @@ pub fn check_fetch(repo: &Repo, state: &State) -> Result<String, Box<dyn Error>>
         known.extend(fetch::hashes(&last).into_iter().map(str::to_owned));
     }
     let known: Vec<_> = known.iter().map(String::as_str).collect();
-    let new = repo.links(&fetch::hashes(state))?;
-    let new = new.since(&repo.links(&known)?);
+    let mut commits = fetch::hashes(state);
+    let new = repo.links(&commits)?.since(&repo.links(&known)?);
+    let mut text = warnings(&new);
+    // With `git pull`, LFS would contact a server right after the warning.
     if new.lfs.iter().any(|url| is_ordinary(url)) {
-        // With `git pull`, LFS would contact that server right after the warning.
         repo.turn_off_lfs_downloads()?;
+    } else if !repo.are_lfs_downloads_off()? {
+        commits.retain(|commit| !known.contains(commit));
+        if repo.has_lfs_without_server(&commits)? {
+            repo.turn_off_lfs_downloads()?;
+            text += NO_LFS_SERVER;
+        }
     }
-    Ok(warnings(&new))
+    Ok(text)
 }
 
 /// Fails if Git LFS would connect to a server during a push. It does so as soon as git

@@ -37,6 +37,10 @@ pub enum Purpose {
     FindPeers,
     /// Giving others what was pushed here.
     SendUpdate,
+    /// Getting the patches that others have.
+    GetPatches,
+    /// Giving others a patch that was submitted here.
+    SendPatch,
     /// Another node opened it.
     Serve,
 }

@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use data_encoding::HEXLOWER;
-use gittorrent_core::records::{Genesis, Membership, Records, State};
-use gittorrent_net::protocol::{Answer, Request, VERSION};
+use gittorrent_core::records::{Genesis, Membership, Patch, Records, State};
+use gittorrent_net::protocol::{Answer, Offered, Request, VERSION};
 use serde::de::DeserializeOwned;
 
 /// What one side of a connection sends.
@@ -60,7 +60,15 @@ fn describe_request(request: &Request) -> (&'static str, String) {
             let text = format!("repo: {repo}\n{}", describe_peer(peer));
             ("announcement", text)
         }
-        Request::Offer(repo, number) => ("offer", format!("repo: {repo}\nnumber: {number}\n")),
+        Request::Offer(repo, offered) => {
+            let offered = match offered {
+                Offered::State(number) => format!("number: {number}"),
+                Offered::Patch(patch) => format!("patch: {patch}"),
+            };
+            ("offer", format!("repo: {repo}\n{offered}\n"))
+        }
+        Request::Patches(repo) => ("request-for-patches", format!("repo: {repo}\n")),
+        Request::Patch(patch) => ("request-for-patch", format!("patch: {patch}\n")),
     }
 }
 
@@ -88,6 +96,15 @@ fn describe_answer(answer: &Answer) -> (&'static str, String) {
         Answer::Noted => ("noted", String::new()),
         Answer::Accepted => ("accepted", String::new()),
         Answer::Declined => ("declined", String::new()),
+        Answer::Patches(patches) if patches.is_empty() => {
+            ("patches", "It has no patches.\n".to_owned())
+        }
+        Answer::Patches(patches) => {
+            let patches = patches.iter().map(|patch| format!("patch: {patch}\n"));
+            ("patches", patches.collect())
+        }
+        Answer::Patch(signed) => ("patch", describe_patch(signed)),
+        Answer::UnknownPatch => ("unknown-patch", String::new()),
     }
 }
 
@@ -152,6 +169,40 @@ fn describe_records(records: &Records) -> String {
     text
 }
 
+fn describe_patch(signed: &[u8]) -> String {
+    let Some((signature, patch)) = split_signed::<Patch>(signed) else {
+        return format!("unreadable: {}\n", HEXLOWER.encode(signed));
+    };
+    let id = patch.id();
+    let Patch {
+        repo,
+        author,
+        random,
+        revision,
+        nickname,
+        title,
+        day,
+        base,
+        head,
+        pack,
+    } = patch;
+    let mut text = format!("patch: {id}\n{}", describe_signature(&signature));
+    let _ = writeln!(text, "    repo: {repo}");
+    let _ = writeln!(text, "    author: {author}");
+    let _ = writeln!(text, "    random value: {}", HEXLOWER.encode(&random));
+    let _ = writeln!(text, "    revision: {revision}");
+    // These could contain characters that change the terminal display.
+    let _ = writeln!(text, "    nickname: {}", nickname.escape_debug());
+    let _ = writeln!(text, "    title: {}", title.escape_debug());
+    let _ = writeln!(text, "    days since 1970: {day}");
+    for base in base {
+        let _ = writeln!(text, "    base: {}", base.escape_debug());
+    }
+    let _ = writeln!(text, "    head: {}", head.escape_debug());
+    let _ = writeln!(text, "    pack: {pack}");
+    text
+}
+
 fn describe_signature(signature: &[u8; 64]) -> String {
     format!("    signature: {}\n", HEXLOWER.encode(signature))
 }
@@ -194,7 +245,7 @@ mod tests {
 
     use gittorrent_core::chunks::Manifest;
     use gittorrent_core::identity::{Identity, Nickname};
-    use gittorrent_core::records::RepoId;
+    use gittorrent_core::records::{PatchId, RepoId};
     use serde::Serialize;
 
     use super::*;
@@ -271,6 +322,7 @@ mod tests {
         let manifest = Manifest::of(&b"x"[..]).unwrap();
         let (pack, hash) = (manifest.id(), blake3::hash(b"x"));
         let repo = RepoId::parse(&"ab".repeat(32)).unwrap();
+        let patch = PatchId::parse(&"cd".repeat(32)).unwrap();
         let request = |request| describe(&message(&request), Kind::Request);
         let answer = |answer| describe(&message(&answer), Kind::Answer);
         for (readable, name, line) in [
@@ -305,10 +357,36 @@ mod tests {
                 format!("repo: {repo}\npeer: a.onion\n"),
             ),
             (
-                request(Request::Offer(repo, 7)),
+                request(Request::Offer(repo, Offered::State(7))),
                 "offer",
                 format!("repo: {repo}\nnumber: 7\n"),
             ),
+            (
+                request(Request::Offer(repo, Offered::Patch(patch))),
+                "offer",
+                format!("repo: {repo}\npatch: {patch}\n"),
+            ),
+            (
+                request(Request::Patches(repo)),
+                "request-for-patches",
+                format!("repo: {repo}\n"),
+            ),
+            (
+                request(Request::Patch(patch)),
+                "request-for-patch",
+                format!("patch: {patch}\n"),
+            ),
+            (
+                answer(Answer::Patches(vec![patch, patch])),
+                "patches",
+                format!("patch: {patch}\npatch: {patch}\n"),
+            ),
+            (
+                answer(Answer::Patches(Vec::new())),
+                "patches",
+                "It has no patches.\n".to_owned(),
+            ),
+            (answer(Answer::UnknownPatch), "unknown-patch", String::new()),
             (
                 answer(Answer::Peers(vec!["a".to_owned(), "\u{1b}".to_owned()])),
                 "peers",
@@ -318,6 +396,46 @@ mod tests {
             assert_eq!(readable.name, name);
             assert!(readable.text.contains(&line), "{}", readable.text);
         }
+    }
+
+    #[test]
+    fn shows_every_field_of_a_patch() {
+        let bob = Identity::generate(Nickname::parse("bob").unwrap()).unwrap();
+        let patch = Patch {
+            repo: RepoId::parse(&"ab".repeat(32)).unwrap(),
+            author: bob.public_key(),
+            random: [7; 32],
+            revision: 2,
+            nickname: "bob\u{1b}[2J".to_owned(),
+            title: "Title\u{1b}[2J".to_owned(),
+            day: 20_454,
+            base: vec!["a".repeat(40), "b".repeat(40)],
+            head: "c".repeat(40),
+            pack: Manifest::of(&b"x"[..]).unwrap().id(),
+        };
+        let signed = patch.sign(&bob);
+        let readable = describe(&message(&Answer::Patch(signed.clone())), Kind::Answer);
+        assert_eq!(readable.name, "patch");
+        for line in [
+            format!("patch: {}\n", patch.id()),
+            format!("signature: {}\n", HEXLOWER.encode(&signed[..64])),
+            format!("repo: {}\n", patch.repo),
+            format!("author: {}\n", patch.author),
+            format!("random value: {}\n", "07".repeat(32)),
+            "revision: 2\n".to_owned(),
+            "nickname: bob\\u{1b}[2J\n".to_owned(),
+            "title: Title\\u{1b}[2J\n".to_owned(),
+            "days since 1970: 20454\n".to_owned(),
+            format!("base: {}\n", "a".repeat(40)),
+            format!("base: {}\n", "b".repeat(40)),
+            format!("head: {}\n", "c".repeat(40)),
+            format!("pack: {}\n", patch.pack),
+        ] {
+            assert!(readable.text.contains(&line), "{line}{}", readable.text);
+        }
+
+        let readable = describe(&message(&Answer::Patch(b"x".to_vec())), Kind::Answer);
+        assert!(readable.text.contains("unreadable: 78\n"));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -21,14 +22,14 @@ use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::{Monitor, Monitored, Purpose};
 use gittorrent_net::pex::Contacts;
-use gittorrent_net::protocol;
+use gittorrent_net::protocol::{self, Offered};
 use gittorrent_net::swarm::{self, Piece, Progress, Summary, Waits};
 use gittorrent_net::tor::Tor;
 use gittorrent_net::transport::{Host, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 use zeroize::Zeroizing;
@@ -90,10 +91,20 @@ fn lock(path: &Path) -> io::Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(e)) => return Err(e),
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        // To find out whether a daemon runs, `gittorrent daemon stop` shares the lock for a
+        // moment. Only a daemon keeps others from sharing it.
+        match file.try_lock_shared() {
+            Ok(()) => file.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        thread::sleep(Duration::from_millis(1));
     }
     file.set_len(0)?;
     writeln!(file, "{}", std::process::id())?;
@@ -376,9 +387,13 @@ impl<T: Transport> Daemon<T> {
                 let address = self.host(repo, first_sync, introduces);
                 Ok(Answer::Address(address.map_err(|e| e.to_string())?))
             }
-            Request::Spread(repo, peers) => {
-                let spread = self.syncer.spread(&RepoUrl { repo, peers }).await;
+            Request::Spread(repo, peers, patch) => {
+                let spread = self.syncer.spread(&RepoUrl { repo, peers }, patch).await;
                 spread.map(Answer::Spread)
+            }
+            Request::GetPatches(repo, peers) => {
+                self.get_patches(RepoUrl { repo, peers }).await;
+                Ok(Answer::Done)
             }
             Request::WaitUntilReachable(repo) => {
                 self.wait_until_reachable(repo).await?;
@@ -407,6 +422,7 @@ impl<T: Transport> Daemon<T> {
                 self.with_key(|key| Answer::Records(Records::new(&genesis, &state, key)))
             }
             Request::Sign(state) => self.with_key(|key| Answer::Signed(state.sign(key))),
+            Request::SignPatch(patch) => self.with_key(|key| Answer::Signed(patch.sign(key))),
             Request::Status => {
                 let network = self.transport.network().await;
                 let syncs = self.syncer.syncs.lock().unwrap().clone();
@@ -423,6 +439,23 @@ impl<T: Transport> Daemon<T> {
                     known: known.collect(),
                 }))
             }
+        }
+    }
+
+    /// Gets new patches, but doesn't wait long for peers that are slow or offline. That goes
+    /// on in the background.
+    async fn get_patches(&self, url: RepoUrl) {
+        let answered = Arc::new(Notify::new());
+        let (syncer, tell) = (self.syncer.clone(), answered.clone());
+        let get = tokio::spawn(async move { syncer.get_patches(&url, &tell).await });
+        let enough = async {
+            answered.notified().await;
+            sleep(self.waits.pause).await;
+        };
+        tokio::select! {
+            _ = get => {}
+            () = enough => {}
+            () = sleep(self.waits.slow) => {}
         }
     }
 
@@ -549,8 +582,15 @@ where
                 peers.spawn(async move {
                     // If this fails, it is up to the peer to try again.
                     let served = protocol::serve(&mut stream, repo, &*source).await;
-                    if let Ok(Some(number)) = served {
-                        source.syncer.take(&mut stream, repo, number).await;
+                    let syncer = &source.syncer;
+                    match served {
+                        Ok(Some(Offered::State(number))) => {
+                            syncer.take(&mut stream, repo, number).await;
+                        }
+                        Ok(Some(Offered::Patch(patch))) => {
+                            syncer.take_patch(&mut stream, repo, patch).await;
+                        }
+                        Ok(None) | Err(_) => {}
                     }
                 });
             }
@@ -561,7 +601,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
     use std::time::Instant;
 
     use super::*;
@@ -586,6 +625,21 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_check_for_a_daemon_doesnt_keep_one_from_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        let check = File::create(&path).unwrap();
+        check.lock_shared().unwrap();
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| lock(&path).unwrap());
+            thread::sleep(Duration::from_millis(50));
+            assert!(!daemon.is_finished());
+            drop(check);
+            assert!(daemon.join().unwrap().is_some());
+        });
     }
 
     #[cfg(feature = "test-transport")]

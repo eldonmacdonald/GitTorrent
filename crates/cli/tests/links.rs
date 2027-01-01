@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::{Network, Node, url};
@@ -319,4 +320,75 @@ fn a_fetch_warns_only_about_new_urls() {
     assert!(error.contains(&format!("  {server_url}\n")), "{error}");
     assert!(!error.contains("submodules"), "{error}");
     assert_eq!(fs::read_to_string(copy.join("large.bin")).unwrap(), pointer);
+}
+
+/// Without a server of its own, LFS would run `ssh gittorrent`, which looks up that name.
+#[test]
+fn a_pull_never_makes_lfs_look_up_gittorrent() {
+    let network = Network::new();
+    let alice = Node::new(&network);
+    install_lfs(&alice);
+    let home = alice.home.path();
+    let (ssh, looked_up) = (home.join("ssh"), home.join("looked-up"));
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+        looked_up.display()
+    );
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let set = [
+        "config",
+        "--global",
+        "core.sshCommand",
+        ssh.to_str().unwrap(),
+    ];
+    alice.git(home, &set);
+
+    // A clone never downloads LFS files, but this repo wasn't cloned.
+    let repo = alice.repo("repo");
+    let shared = alice.share(&repo, &[]);
+    let (copy, ok, error) = try_clone(&alice, &[url(&shared)]);
+    assert!(ok, "{error}");
+    let push = |name: &str| {
+        fs::write(copy.join(name), vec![7; SIZE]).unwrap();
+        commit_all(&alice, &copy);
+        let (ok, error) = shell(&alice, &copy, "GIT_LFS_SKIP_PUSH=1 git push origin main");
+        assert!(ok, "{error}");
+    };
+    let pull = || {
+        let (ok, _, error) = alice.try_git(&repo, &["pull", "origin", "main"]);
+        assert!(ok, "{error}");
+        error
+    };
+    let size = |name: &str| fs::metadata(repo.join(name)).unwrap().len();
+    alice.git(&copy, &["lfs", "track", "*.bin"]);
+    push("large.bin");
+    let warned = pull();
+    let warning = "warning: this repo has Git LFS files, but doesn't say which server";
+    assert!(warned.contains(warning), "{warned}");
+    assert!(size("large.bin") < 200);
+    // It is off from now on, so there is nothing more to say.
+    push("other.bin");
+    let error = pull();
+    assert!(!error.contains("warning"), "{error}");
+    assert!(size("other.bin") < 200);
+
+    // The user can still get what is on this computer.
+    let checkout = advised(&warned, "git lfs checkout");
+    let (ok, error) = shell(&alice, &repo, checkout);
+    assert!(ok, "{error}");
+    assert!(size("large.bin") < 200);
+    let objects = copy.join(".git/lfs/objects");
+    let bring = format!("cp -r '{}' .git/lfs/ && {checkout}", objects.display());
+    let (ok, error) = shell(&alice, &repo, &bring);
+    assert!(ok, "{error}");
+    assert_eq!((size("large.bin"), size("other.bin")), (5000, 5000));
+    assert_eq!(alice.git(&repo, &["status", "--porcelain"]), "");
+    assert!(!looked_up.exists());
+
+    // This shows that an attempt would have been noticed.
+    fs::remove_dir_all(repo.join(".git/lfs/objects")).unwrap();
+    alice.try_git(&repo, &["lfs", "fetch", "--exclude="]);
+    let attempts = fs::read_to_string(&looked_up).unwrap();
+    assert!(attempts.contains("gittorrent git-lfs-"), "{attempts}");
 }

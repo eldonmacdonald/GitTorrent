@@ -9,14 +9,16 @@ use std::time::Duration;
 
 use gittorrent_core::chunks::{CHUNK_SIZE, Manifest, PackId};
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{BadRecord, Records, RepoId, State};
+use gittorrent_core::records::{
+    BadRecord, MAX_PATCH_RECORD, Patch, PatchId, Records, RepoId, State,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Comes first in every message, before the length and the content.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 const MAX_REQUEST: u32 = 1024;
 const MAX_ANSWER: u32 = 16 * 1024 * 1024;
@@ -34,6 +36,13 @@ const MAX_PEERS_ANSWER: u32 = MAX_PEERS as u32 * 64;
 pub const MAX_RECORDS: usize = MAX_ANSWER as usize - 1024;
 /// The same for a pack's manifest. It is enough for a pack of 128 GB.
 pub const MAX_MANIFEST: usize = MAX_RECORDS;
+
+/// The most patches that a node lists.
+const MAX_PATCHES: usize = 100_000;
+/// Each ID has 32 bytes. Before them comes what the answer is, and their number.
+const MAX_PATCHES_ANSWER: u32 = MAX_PATCHES as u32 * 32 + 8;
+/// Before the record comes what the answer is, and its length.
+const MAX_PATCH_ANSWER: u32 = MAX_PATCH_RECORD as u32 + 8;
 
 /// How long a peer can take to send a request, or to receive an answer.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -53,11 +62,23 @@ pub enum Request {
     /// Tells that the repo can also be found at this address, which is usually the
     /// sender's own. Tor doesn't tell who opened a connection.
     Announce(RepoId, String),
-    /// Offers the state with this number, which is newer than the one that the other
-    /// side may have. If it accepts, the two change roles: from then on, it sends the
-    /// requests over this connection, until it has everything and closes it. So the
-    /// one who offers something never has to say where it can be found.
-    Offer(RepoId, u64),
+    /// Offers something that the other side may not have. If it accepts, the two change
+    /// roles: from then on, it sends the requests over this connection, until it has
+    /// everything and closes it. So the one who offers something never has to say where
+    /// it can be found.
+    Offer(RepoId, Offered),
+    /// Asks which patches the node has for the repo.
+    Patches(RepoId),
+    /// Asks for the signed record of one of them. Its pack is asked for like any other.
+    Patch(PatchId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Offered {
+    /// The state with this number, which is newer than the one that the other side may
+    /// have.
+    State(u64),
+    Patch(PatchId),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,18 +97,31 @@ pub enum Answer {
     Accepted,
     /// The offer isn't needed, or not now.
     Declined,
+    Patches(Vec<PatchId>),
+    /// What `Patch::sign` returned.
+    Patch(Vec<u8>),
+    UnknownPatch,
 }
 
 /// Where a node gets what it serves for one repo.
 pub trait Source {
     fn records(&self) -> io::Result<Records>;
 
-    /// Returns `None` if the repo has no such pack.
+    /// Returns `None` if neither the repo nor one of its patches has such a pack.
     fn manifest(&self, pack: PackId) -> io::Result<Option<Manifest>>;
 
-    /// Returns `None` after the pack's last chunk, or if the repo has no such
-    /// pack.
+    /// Returns `None` after the pack's last chunk, or if there is no such pack.
     fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>>;
+
+    /// The patches that this node has, of which at most `MAX_PATCHES` are sent.
+    fn patches(&self) -> io::Result<Vec<PatchId>> {
+        Ok(Vec::new())
+    }
+
+    /// The signed record of a patch, or `None` if this node doesn't have it.
+    fn patch(&self, _patch: PatchId) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 
     /// The addresses of others who share the repo, of which at most `MAX_PEERS` are
     /// sent.
@@ -110,6 +144,8 @@ pub enum Content {
     Peers,
     /// The answer to an announcement or an offer.
     Reply,
+    Patches,
+    Patch,
 }
 
 impl Content {
@@ -119,6 +155,8 @@ impl Content {
             Self::Records | Self::Manifest => MAX_ANSWER,
             Self::Chunk => MAX_CHUNK_ANSWER,
             Self::Peers | Self::Reply => MAX_PEERS_ANSWER,
+            Self::Patches => MAX_PATCHES_ANSWER,
+            Self::Patch => MAX_PATCH_ANSWER,
         }
     }
 }
@@ -134,6 +172,11 @@ impl fmt::Display for Content {
             Self::Chunk => write!(f, "a chunk over the limit of {} KiB", CHUNK_SIZE / 1024),
             Self::Peers => write!(f, "a list of peers over the limit of {MAX_PEERS}"),
             Self::Reply => write!(f, "a reply over the limit of {MAX_PEERS_ANSWER} bytes"),
+            Self::Patches => write!(f, "a list of patches over the limit of {MAX_PATCHES}"),
+            Self::Patch => write!(
+                f,
+                "a patch record over the limit of {MAX_PATCH_RECORD} bytes"
+            ),
         }
     }
 }
@@ -154,6 +197,8 @@ pub enum Error {
     BadManifest,
     BadChunk,
     BadPeer,
+    UnknownPatch,
+    BadPatch,
 }
 
 impl fmt::Display for Error {
@@ -178,6 +223,11 @@ impl fmt::Display for Error {
             Self::BadPeer => write!(
                 f,
                 "it sent an address of another peer that isn't an onion address"
+            ),
+            Self::UnknownPatch => write!(f, "it doesn't have a patch that it listed"),
+            Self::BadPatch => write!(
+                f,
+                "it sent a patch that isn't a valid one for this repo, or that was changed after its author signed it"
             ),
         }
     }
@@ -290,13 +340,46 @@ where
     }
 }
 
-/// Offers a peer the state with this number. If this returns true, the peer wants it,
-/// so `serve` has to answer its requests over the same connection.
-pub async fn offer<S>(stream: &mut S, repo: RepoId, number: u64) -> Result<bool, Error>
+/// Asks a peer which patches it has for a repo.
+pub async fn request_patches<S>(stream: &mut S, repo: RepoId) -> Result<Vec<PatchId>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    send(stream, &Request::Offer(repo, number)).await?;
+    send(stream, &Request::Patches(repo)).await?;
+    match receive_answer(stream, Content::Patches).await? {
+        Answer::Patches(patches) => Ok(patches),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Asks a peer for the record of a patch, and checks its signature. Returns it as it was
+/// signed too. What is in its pack still has to be checked.
+pub async fn request_patch<S>(
+    stream: &mut S,
+    repo: RepoId,
+    id: PatchId,
+) -> Result<(Vec<u8>, Patch), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(stream, &Request::Patch(id)).await?;
+    match receive_answer(stream, Content::Patch).await? {
+        Answer::Patch(signed) => {
+            let patch = Patch::verify(&signed, repo).filter(|patch| patch.id() == id);
+            let patch = patch.ok_or(Error::BadPatch)?;
+            Ok((signed, patch))
+        }
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Offers something to a peer. If this returns true, the peer wants it, so `serve` has to
+/// answer its requests over the same connection.
+pub async fn offer<S>(stream: &mut S, repo: RepoId, offered: Offered) -> Result<bool, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(stream, &Request::Offer(repo, offered)).await?;
     match receive_answer(stream, Content::Reply).await? {
         Answer::Accepted => Ok(true),
         Answer::Declined => Ok(false),
@@ -325,19 +408,20 @@ where
     match receive(stream, content).await? {
         Some(Answer::UnknownRepo) => Err(Error::UnknownRepo),
         Some(Answer::UnknownPack) => Err(Error::UnknownPack),
+        Some(Answer::UnknownPatch) => Err(Error::UnknownPatch),
         Some(answer) => Ok(answer),
         None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
     }
 }
 
 /// Answers a peer that connected to the address of `repo`, until it closes the
-/// connection. It learns nothing about this node's other repos. If the peer offers a
-/// state, this returns its number, and `answer_offer` has to follow.
+/// connection. It learns nothing about this node's other repos. If the peer offers
+/// something, this returns that, and `answer_offer` has to follow.
 pub async fn serve<S>(
     stream: &mut S,
     repo: RepoId,
     source: &impl Source,
-) -> Result<Option<u64>, Error>
+) -> Result<Option<Offered>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -364,11 +448,23 @@ where
                 Some(chunk) => Answer::Chunk(chunk),
                 None => Answer::UnknownPack,
             },
-            Request::Peers(wanted) | Request::Announce(wanted, _) | Request::Offer(wanted, _)
+            Request::Peers(wanted)
+            | Request::Announce(wanted, _)
+            | Request::Offer(wanted, _)
+            | Request::Patches(wanted)
                 if wanted != repo =>
             {
                 Answer::UnknownRepo
             }
+            Request::Patches(_) => {
+                let mut patches = source.patches()?;
+                patches.truncate(MAX_PATCHES);
+                Answer::Patches(patches)
+            }
+            Request::Patch(patch) => match source.patch(patch)? {
+                Some(signed) => Answer::Patch(signed),
+                None => Answer::UnknownPatch,
+            },
             Request::Peers(_) => {
                 let mut peers = source.peers();
                 peers.truncate(MAX_PEERS);
@@ -378,7 +474,7 @@ where
                 source.announced(OnionAddress::parse(&peer).ok_or(Error::BadPeer)?);
                 Answer::Noted
             }
-            Request::Offer(_, number) => return Ok(Some(number)),
+            Request::Offer(_, offered) => return Ok(Some(offered)),
         };
         send_in_time(stream, &answer).await?;
     }
@@ -509,7 +605,7 @@ mod tests {
     }
 
     /// Sends `message` to a node that serves a repo, and returns all it answers.
-    async fn answer_to(message: &[u8]) -> (Result<Option<u64>, Error>, Vec<u8>) {
+    async fn answer_to(message: &[u8]) -> (Result<Option<Offered>, Error>, Vec<u8>) {
         let (state, records) = new_repo();
         let (mut client, mut server) = duplex(1 << 20);
         client.write_all(message).await.unwrap();
@@ -858,10 +954,11 @@ mod tests {
     async fn after_an_offer_is_accepted_the_other_side_asks() {
         let (state, records) = new_repo();
         let id = state.repo;
+        let offered = Offered::State(state.number);
         for accepts in [true, false] {
             let (mut offering, mut receiving) = duplex(10_000);
             let offer = async {
-                let accepted = offer(&mut offering, id, state.number).await.unwrap();
+                let accepted = offer(&mut offering, id, offered).await.unwrap();
                 assert_eq!(accepted, accepts);
                 if accepted {
                     let served = serve(&mut offering, id, &records).await;
@@ -869,8 +966,8 @@ mod tests {
                 }
             };
             let receive = async {
-                let number = serve(&mut receiving, id, &Known::default()).await;
-                assert_eq!(number.unwrap(), Some(state.number));
+                let received = serve(&mut receiving, id, &Known::default()).await;
+                assert_eq!(received.unwrap(), Some(offered));
                 answer_offer(&mut receiving, accepts).await.unwrap();
                 if accepts {
                     let received = request_records(&mut receiving, id).await.unwrap();
@@ -884,7 +981,8 @@ mod tests {
         }
 
         // At the address of another repo, it isn't even considered.
-        let (served, answer) = answer_to(&message(&Request::Offer(repo("bb"), 9))).await;
+        let offer = Request::Offer(repo("bb"), Offered::State(9));
+        let (served, answer) = answer_to(&message(&offer)).await;
         assert_eq!(served.unwrap(), None);
         assert_eq!(answer, message(&Answer::UnknownRepo));
     }
@@ -922,5 +1020,95 @@ mod tests {
         let content = postcard::to_allocvec(&chunk).unwrap();
         // Not even one more byte fits.
         assert_eq!(content.len(), MAX_CHUNK_ANSWER as usize);
+    }
+
+    /// Has these patches.
+    struct Patches(Vec<(PatchId, Vec<u8>)>);
+
+    impl Source for Patches {
+        fn records(&self) -> io::Result<Records> {
+            unreachable!()
+        }
+
+        fn manifest(&self, _: PackId) -> io::Result<Option<Manifest>> {
+            unreachable!()
+        }
+
+        fn chunk(&self, _: PackId, _: usize) -> io::Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+
+        fn patches(&self) -> io::Result<Vec<PatchId>> {
+            Ok(self.0.iter().map(|(id, _)| *id).collect())
+        }
+
+        fn patch(&self, id: PatchId) -> io::Result<Option<Vec<u8>>> {
+            let found = self.0.iter().find(|(patch, _)| *patch == id);
+            Ok(found.map(|(_, signed)| signed.clone()))
+        }
+    }
+
+    /// A patch for this repo with this title.
+    fn patch(repo: RepoId, title: &str) -> (PatchId, Vec<u8>) {
+        let bob = Identity::generate(Nickname::parse("bob").unwrap()).unwrap();
+        let patch = Patch {
+            repo,
+            author: bob.public_key(),
+            random: [1; 32],
+            revision: 1,
+            nickname: "bob".to_owned(),
+            title: title.to_owned(),
+            day: 20_000,
+            base: Vec::new(),
+            head: "a".repeat(40),
+            pack: manifest().id(),
+        };
+        (patch.id(), patch.sign(&bob))
+    }
+
+    #[tokio::test]
+    async fn a_peer_gets_the_patches_that_a_node_lists() {
+        let here = repo("aa");
+        let (good, other) = (patch(here, "good"), patch(repo("bb"), "other repo"));
+        let mut changed = patch(here, "changed");
+        *changed.1.last_mut().unwrap() ^= 1;
+        let swapped = (patch(here, "swapped").0, good.1.clone());
+        let source = Patches(vec![good.clone(), other, changed, swapped]);
+        let listed = source.patches().unwrap();
+
+        let (mut client, mut server) = duplex(64);
+        let asking = async {
+            let stream = &mut client;
+            assert_eq!(request_patches(stream, here).await.unwrap(), listed);
+            let (signed, patch) = request_patch(stream, here, good.0).await.unwrap();
+            assert_eq!(signed, good.1);
+            assert_eq!(patch.title, "good");
+            for &bad in &listed[1..] {
+                let answer = request_patch(stream, here, bad).await;
+                assert!(matches!(answer, Err(Error::BadPatch)), "{answer:?}");
+            }
+            let missing = patch_id_of_nothing();
+            let answer = request_patch(stream, here, missing).await;
+            assert!(matches!(answer, Err(Error::UnknownPatch)), "{answer:?}");
+            let answer = request_patches(stream, repo("bb")).await;
+            assert!(matches!(answer, Err(Error::UnknownRepo)), "{answer:?}");
+            drop(client);
+        };
+        let (served, ()) = tokio::join!(serve(&mut server, here, &source), asking);
+        assert_eq!(served.unwrap(), None);
+    }
+
+    fn patch_id_of_nothing() -> PatchId {
+        PatchId::parse(&"cc".repeat(32)).unwrap()
+    }
+
+    #[test]
+    fn the_largest_patches_fit_in_an_answer() {
+        let signed = Answer::Patch(vec![0; MAX_PATCH_RECORD]);
+        let content = postcard::to_allocvec(&signed).unwrap();
+        assert!(content.len() <= MAX_PATCH_ANSWER as usize);
+        let patches = Answer::Patches(vec![patch_id_of_nothing(); MAX_PATCHES]);
+        let content = postcard::to_allocvec(&patches).unwrap();
+        assert!(content.len() <= MAX_PATCHES_ANSWER as usize);
     }
 }

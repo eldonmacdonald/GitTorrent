@@ -10,11 +10,13 @@ pub mod history;
 pub mod links;
 pub mod local;
 pub mod passphrase;
+pub mod patches;
 pub mod progress;
 pub mod push;
 pub mod scrub;
 pub mod seed;
 pub mod stop;
+pub mod submit;
 pub mod sync;
 pub mod terminal;
 #[cfg(feature = "test-transport")]

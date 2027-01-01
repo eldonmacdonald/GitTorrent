@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use tempfile::TempDir;
 
 use crate::repo::{Repo, Snapshot, command, output_of, succeeded};
+use crate::sanitize::links;
 
 impl Repo {
     /// Writes a pack with the whole history of what is in the snapshot, and with
@@ -190,6 +191,13 @@ pub struct Object {
     pub is_tag: bool,
     /// What `git cat-file commit` or `git cat-file tag` prints.
     pub content: Vec<u8>,
+}
+
+impl Object {
+    /// The hashes of a commit's parents, or of what a tag is on.
+    pub fn links(&self) -> impl Iterator<Item = &str> {
+        links(&self.content)
+    }
 }
 
 /// Takes the first object from what `git cat-file --batch=%(objectsize)` printed.

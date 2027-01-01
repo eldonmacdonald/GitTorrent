@@ -4,10 +4,11 @@ use clap::ValueEnum;
 use data_encoding::HEXLOWER;
 use gittorrent_core::chunks::{CHUNK_SIZE, PackId};
 use gittorrent_core::identity::{Identity, Nickname};
-use gittorrent_core::records::{Genesis, Membership, State};
+use gittorrent_core::records::{Genesis, Membership, Patch, PatchId, State};
 use serde::Serialize;
 
 use crate::Repo;
+use crate::patch::{self, REVEALING};
 use crate::readable::{decode, split_signed};
 
 /// Each of these changes one thing about what the test peer serves. It can't sign
@@ -25,6 +26,8 @@ pub enum Misbehaviour {
     OversizedManifest,
     OversizedChunk,
     OldState,
+    ChangedPatch,
+    RevealingPatch,
 }
 
 /// An address that is reserved for documentation, so nobody has it.
@@ -60,6 +63,7 @@ pub(crate) enum Part {
     Manifest(PackId),
     Chunk(PackId, usize),
     Peers,
+    Patch(PatchId),
     /// Whichever one is asked for. With an honest peer around, nobody may ask this one for
     /// a certain manifest or chunk.
     AnyManifest,
@@ -95,6 +99,8 @@ impl Misbehaviour {
             Self::OversizedManifest => ("US-11", "a manifest over the size limit"),
             Self::OversizedChunk => ("US-11", "a chunk over the size limit"),
             Self::OldState => ("US-12", "the state from when it started, even if it is old"),
+            Self::ChangedPatch => ("US-14", "a patch with another title than its author signed"),
+            Self::RevealingPatch => ("US-14", "a patch that shows a name, email and exact time"),
         }
     }
 
@@ -213,6 +219,29 @@ impl Misbehaviour {
                 );
                 (Part::Records, description)
             }
+            // Without the change, others would accept this one.
+            Self::ChangedPatch => {
+                let author = stranger()?;
+                let stamp = patch::stamp(&author);
+                let mut signed = patch::add(repo, &author, &stamp)?;
+                let mut old = String::new();
+                change_signed(&mut signed, |patch: &mut Patch| {
+                    old = std::mem::replace(&mut patch.title, "Changed".to_owned());
+                })
+                .ok_or("can't read the patch")?;
+                let id = add_patch(repo, signed)?;
+                let description = format!(
+                    "a changed patch: the title of {id} is Changed instead of {old}, under the old signature"
+                );
+                (Part::Patch(id), description)
+            }
+            Self::RevealingPatch => {
+                let signed = patch::add(repo, &stranger()?, REVEALING)?;
+                let id = add_patch(repo, signed)?;
+                let description =
+                    format!("a patch with a revealing commit: {id} is by {REVEALING}");
+                (Part::Patch(id), description)
+            }
         };
         Ok(Change {
             part,
@@ -220,6 +249,14 @@ impl Misbehaviour {
             offers,
         })
     }
+}
+
+/// Makes the test peer list this patch.
+fn add_patch(repo: &mut Repo, signed: Vec<u8>) -> Result<PatchId, String> {
+    let (_, patch): (_, Patch) = split_signed(&signed).ok_or("can't read the patch")?;
+    let id = patch.id();
+    repo.patch = Some((id, signed));
+    Ok(id)
 }
 
 /// Someone who has nothing to do with the repo.
@@ -287,6 +324,7 @@ mod tests {
                 content,
             }],
             peers: Vec::new(),
+            patch: None,
         };
         (genesis.id(), repo)
     }
@@ -331,6 +369,77 @@ mod tests {
         let signer = signer.split(',').next().unwrap();
         let genesis: Genesis = decode(&repo.records.genesis).unwrap();
         assert_ne!(signer, genesis.founder.to_string());
+    }
+
+    /// A genuine repo with a real git commit in it.
+    fn new_git_repo(format: &str) -> (RepoId, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "--object-format", format]);
+        git(&["commit", "--quiet", "--allow-empty", "--message=first"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let name = git(&["pack-objects", "--quiet", "--all", "test"]);
+        let content = std::fs::read(dir.path().join(format!("test-{name}.pack"))).unwrap();
+
+        let (id, mut repo) = new_repo();
+        let (_, mut state): (_, State) = split_signed(&repo.records.state).unwrap();
+        let manifest = Manifest::of(&content[..]).unwrap();
+        state.packs = vec![manifest.id()];
+        state.refs = BTreeMap::from([("refs/heads/main".to_owned(), head)]);
+        let alice = Identity::generate(Nickname::parse("alice").unwrap()).unwrap();
+        repo.records.state = state.sign(&alice);
+        repo.packs = vec![Pack {
+            id: manifest.id(),
+            manifest,
+            content,
+        }];
+        (id, repo)
+    }
+
+    #[test]
+    fn a_changed_patch_differs_from_what_was_signed_only_in_its_title() {
+        for format in ["sha1", "sha256"] {
+            let (id, mut repo) = new_git_repo(format);
+            let records = repo.records.clone();
+            let change = Misbehaviour::ChangedPatch.apply(&mut repo).unwrap();
+            let (patch_id, signed) = repo.patch.clone().unwrap();
+            assert_eq!(change.part, Part::Patch(patch_id));
+            assert_eq!(Patch::verify(&signed, id), None);
+            let (signature, mut patch): (_, Patch) = split_signed(&signed).unwrap();
+            assert_eq!(patch.id(), patch_id);
+            assert_eq!(patch.title, "Changed");
+            patch.title = "Improve it".to_owned();
+            let original = [&signature[..], &postcard::to_allocvec(&patch).unwrap()].concat();
+            assert_eq!(Patch::verify(&original, id), Some(patch.clone()));
+
+            // Everything official is genuine, and its pack is there too.
+            assert_eq!(repo.records, records);
+            assert_eq!(repo.packs.len(), 2);
+            assert_eq!(repo.packs[1].id, patch.pack);
+        }
+    }
+
+    #[test]
+    fn a_revealing_patch_is_really_signed() {
+        let (id, mut repo) = new_git_repo("sha1");
+        let change = Misbehaviour::RevealingPatch.apply(&mut repo).unwrap();
+        let (patch_id, signed) = repo.patch.clone().unwrap();
+        assert_eq!(change.part, Part::Patch(patch_id));
+        let patch = Patch::verify(&signed, id).unwrap();
+        assert_eq!(patch.id(), patch_id);
+        assert_eq!(patch.nickname, "stranger");
+        assert!(change.description.contains(REVEALING));
     }
 
     #[test]

@@ -12,17 +12,17 @@ use std::time::{Duration, SystemTime};
 use futures::future::join_all;
 use gittorrent_core::chunks::{Manifest, PackId};
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{Records, RepoId, State};
+use gittorrent_core::records::{PatchId, Records, RepoId, State};
 use gittorrent_core::store::Store;
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::{Monitor, Monitored, Purpose};
 use gittorrent_net::pex::Contacts;
 use gittorrent_net::protocol::{self, Error, Source};
-use gittorrent_net::swarm::{self, Piece, Waits};
+use gittorrent_net::swarm::{self, Gift, Piece, Waits};
 use gittorrent_net::transport::Transport;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
@@ -36,8 +36,8 @@ use crate::unlocked::now;
 const CHECK: Duration = Duration::from_secs(60);
 
 /// How many known peers to ask at once, in addition to those that the user named.
-const MAX_ASKED: usize = 8;
-/// How many peers to give a push to. One of them is enough for others to get it.
+pub(crate) const MAX_ASKED: usize = 8;
+/// How many peers to give a push or patch to. One of them is enough for others to get it.
 const MAX_GIVEN: usize = 16;
 
 /// How many announced addresses this node tries at once, and how many offers it accepts
@@ -156,7 +156,7 @@ pub(crate) struct Syncer<T> {
 }
 
 /// Where the packs of a new state come from.
-trait Packs {
+pub(crate) trait Packs {
     fn send(
         &mut self,
         packs: &[PackId],
@@ -180,11 +180,11 @@ impl<T: Transport> Packs for FromPeers<'_, T> {
 }
 
 /// The connection of a peer that offered them.
-struct FromOffer<'a, S> {
-    stream: &'a mut S,
-    waits: Waits,
-    /// Whether the connection failed.
-    is_lost: bool,
+pub(crate) struct FromOffer<'a, S> {
+    pub stream: &'a mut S,
+    pub waits: Waits,
+    /// What went wrong, if something did.
+    pub error: Option<Error>,
 }
 
 impl<S> Packs for FromOffer<'_, S>
@@ -193,14 +193,17 @@ where
 {
     async fn send(&mut self, packs: &[PackId], to: &mpsc::Sender<Piece>) -> Result<(), String> {
         let received = swarm::receive_packs(self.stream, packs, self.waits, to).await;
-        self.is_lost = matches!(received, Err(Error::Connection(_)));
-        received.map_err(|e| e.to_string())
+        received.map_err(|error| {
+            let reason = error.to_string();
+            self.error = Some(error);
+            reason
+        })
     }
 }
 
 impl<T: Transport> Syncer<T> {
     /// Syncs a repo again and again, for the first time after `wait`. After each sync,
-    /// it also looks for more peers, even for a repo that is published here.
+    /// it also looks for more peers and patches, even for a repo that is published here.
     pub async fn run(&self, repo: RepoId, wait: Duration) {
         self.wait(repo, wait).await;
         loop {
@@ -211,6 +214,9 @@ impl<T: Transport> Syncer<T> {
             // A peer that is slow must not delay the next sync.
             let meet = async {
                 self.meet_peers(repo).await;
+                let peers = Vec::new();
+                self.get_patches(&RepoUrl { repo, peers }, &Notify::new())
+                    .await;
                 std::future::pending().await
             };
             tokio::select! {
@@ -377,7 +383,7 @@ impl<T: Transport> Syncer<T> {
         }
     }
 
-    async fn collect(
+    pub(crate) async fn collect(
         &self,
         packs: &[PackId],
         from: &mut (impl Packs + Send),
@@ -483,10 +489,10 @@ impl<T: Transport> Syncer<T> {
                     let mut packs = FromOffer {
                         stream,
                         waits: self.waits,
-                        is_lost: false,
+                        error: None,
                     };
                     let result = self.store_newer(&records, &state, &mut packs).await;
-                    (result, packs.is_lost)
+                    (result, matches!(packs.error, Some(Error::Connection(_))))
                 }
                 Err(doubt) => (Err(doubt.reason()), false),
             },
@@ -504,7 +510,7 @@ impl<T: Transport> Syncer<T> {
         }
     }
 
-    fn transport(&self, repo: RepoId, purpose: Purpose) -> Monitored<T> {
+    pub(crate) fn transport(&self, repo: RepoId, purpose: Purpose) -> Monitored<T> {
         Monitored {
             transport: self.transport.clone(),
             monitor: self.monitor.clone(),
@@ -515,14 +521,22 @@ impl<T: Transport> Syncer<T> {
 }
 
 impl<T: Transport> Syncer<T> {
-    /// Gives the newest state of a repo to its peers, including those in the URL.
-    /// Returns whether at least one of them has it. The others can still be getting it
-    /// then.
-    pub async fn spread(self: &Arc<Self>, url: &RepoUrl) -> Result<bool, String> {
+    /// Gives the newest state of a repo, or else this patch, to its peers, including those
+    /// in the URL. Returns whether at least one of them has it. The others can still be
+    /// getting it then.
+    pub async fn spread(
+        self: &Arc<Self>,
+        url: &RepoUrl,
+        patch: Option<PatchId>,
+    ) -> Result<bool, String> {
         let repo = url.repo;
         let records = self.store.records(repo).map_err(|e| e.to_string())?;
         let records = records.ok_or("this node doesn't have that repo")?;
         let state = records.verify(repo).map_err(|e| e.to_string())?;
+        let (gift, purpose) = match patch {
+            Some(patch) => (Gift::Patch(repo, patch), Purpose::SendPatch),
+            None => (Gift::State(state, records), Purpose::SendUpdate),
+        };
         let mut peers = self.contacts.all(repo);
         for peer in without_self(&self.store, url).peers {
             if !peers.contains(&peer) {
@@ -532,14 +546,12 @@ impl<T: Transport> Syncer<T> {
         peers.truncate(MAX_GIVEN);
         let (sender, mut results) = mpsc::channel(peers.len().max(1));
         for peer in peers {
-            let (syncer, sender) = (self.clone(), sender.clone());
-            let (records, state) = (records.clone(), state.clone());
+            let (syncer, sender, gift) = (self.clone(), sender.clone(), gift.clone());
             tokio::spawn(async move {
-                let transport = syncer.transport(repo, Purpose::SendUpdate);
+                let transport = syncer.transport(repo, purpose);
                 let store = syncer.store.clone();
                 let source = Stored { store, repo };
-                let given =
-                    swarm::give(&transport, peer, &state, &records, &source, syncer.waits).await;
+                let given = swarm::give(&transport, peer, &gift, &source, syncer.waits).await;
                 if given {
                     syncer.contacts.answered(repo, peer);
                 }
@@ -573,11 +585,25 @@ impl Source for Stored {
     }
 
     fn manifest(&self, pack: PackId) -> io::Result<Option<Manifest>> {
-        self.store.manifest(self.repo, pack)
+        match self.store.manifest(self.repo, pack)? {
+            None => self.store.patch_manifest(self.repo, pack),
+            manifest => Ok(manifest),
+        }
     }
 
     fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
-        self.store.chunk(self.repo, pack, index)
+        match self.store.chunk(self.repo, pack, index)? {
+            None => self.store.patch_chunk(self.repo, pack, index),
+            chunk => Ok(chunk),
+        }
+    }
+
+    fn patches(&self) -> io::Result<Vec<PatchId>> {
+        self.store.patches(self.repo)
+    }
+
+    fn patch(&self, patch: PatchId) -> io::Result<Option<Vec<u8>>> {
+        self.store.patch(self.repo, patch)
     }
 }
 
@@ -607,6 +633,14 @@ impl<T: Transport> Source for Served<T> {
 
     fn chunk(&self, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
         self.stored().chunk(pack, index)
+    }
+
+    fn patches(&self) -> io::Result<Vec<PatchId>> {
+        self.stored().patches()
+    }
+
+    fn patch(&self, patch: PatchId) -> io::Result<Option<Vec<u8>>> {
+        self.stored().patch(patch)
     }
 
     fn peers(&self) -> Vec<String> {
@@ -653,8 +687,9 @@ mod tests {
 
         use futures::StreamExt;
         use gittorrent_core::identity::{Identity, Nickname};
-        use gittorrent_core::records::Genesis;
+        use gittorrent_core::records::{Genesis, Patch};
         use gittorrent_net::loopback::Loopback;
+        use gittorrent_net::protocol::Offered;
         use tempfile::TempDir;
 
         use super::*;
@@ -756,8 +791,14 @@ mod tests {
                 let served = Served { syncer, repo };
                 while let Some(mut stream) = host.connections.next().await {
                     let result = protocol::serve(&mut stream, repo, &served).await;
-                    if let Ok(Some(number)) = result {
-                        served.syncer.take(&mut stream, repo, number).await;
+                    match result {
+                        Ok(Some(Offered::State(number))) => {
+                            served.syncer.take(&mut stream, repo, number).await;
+                        }
+                        Ok(Some(Offered::Patch(patch))) => {
+                            served.syncer.take_patch(&mut stream, repo, patch).await;
+                        }
+                        Ok(None) | Err(_) => {}
                     }
                 }
             });
@@ -991,27 +1032,27 @@ mod tests {
                 peers: peers.to_vec(),
             };
             // Nobody is known, and then nobody is online.
-            assert_eq!(alice.spread(&url(&[])).await, Ok(false));
+            assert_eq!(alice.spread(&url(&[]), None).await, Ok(false));
             let offline = loopback(nodes.dir.path(), "carol").host(repo).unwrap();
             let offline = offline.address;
             alice.contacts.answered(repo, offline);
-            assert_eq!(alice.spread(&url(&[])).await, Ok(false));
+            assert_eq!(alice.spread(&url(&[]), None).await, Ok(false));
             assert_eq!(nodes.bobs_number(), 1);
 
             let address = serve(&bob, repo);
             alice.contacts.answered(repo, address);
-            assert_eq!(alice.spread(&url(&[])).await, Ok(true));
+            assert_eq!(alice.spread(&url(&[]), None).await, Ok(true));
             assert_eq!(nodes.bobs_number(), 2);
             let chunk = bob.store.chunk(repo, nodes.state.packs[1], 0).unwrap();
             assert_eq!(chunk.unwrap(), b"second");
             // Bob connected to nobody for this, and there is nothing left to give.
             assert!(bob.monitor.activity().circuits.is_empty());
-            assert_eq!(alice.spread(&url(&[])).await, Ok(true));
+            assert_eq!(alice.spread(&url(&[]), None).await, Ok(true));
 
             // An address in the URL is enough.
             nodes.publish(b"third");
             alice.contacts.remove(repo, address);
-            assert_eq!(alice.spread(&url(&[address])).await, Ok(true));
+            assert_eq!(alice.spread(&url(&[address]), None).await, Ok(true));
             assert_eq!(nodes.bobs_number(), 3);
             assert!(bob.monitor.activity().problems.is_empty());
             // No part of a download is left.
@@ -1030,13 +1071,13 @@ mod tests {
             let mallory = loopback(nodes.dir.path(), "mallory");
             for (number, is_newer) in [(1, false), (2, false), (3, true)] {
                 let mut stream = mallory.connect(address).await.unwrap();
-                let accepted = protocol::offer(&mut stream, repo, number).await;
+                let accepted = protocol::offer(&mut stream, repo, Offered::State(number)).await;
                 assert_eq!(accepted.unwrap(), is_newer, "{number}");
             }
             // Nor does it take more than a few at once.
             let _permits = bob.taking.acquire_many(MAX_TAKEN as u32).await.unwrap();
             let mut stream = mallory.connect(address).await.unwrap();
-            let accepted = protocol::offer(&mut stream, repo, 3).await;
+            let accepted = protocol::offer(&mut stream, repo, Offered::State(3)).await;
             assert!(!accepted.unwrap());
         }
 
@@ -1053,12 +1094,20 @@ mod tests {
             let address = serve(&bob, repo);
             let mallory = loopback(nodes.dir.path(), "mallory");
             let mut stream = mallory.connect(address).await.unwrap();
-            assert!(!protocol::offer(&mut stream, repo, 2).await.unwrap());
+            assert!(
+                !protocol::offer(&mut stream, repo, Offered::State(2))
+                    .await
+                    .unwrap()
+            );
 
             // This one claims to have the newest, and then sends an old one.
             nodes.offer_state(&second);
             let mut stream = mallory.connect(address).await.unwrap();
-            assert!(protocol::offer(&mut stream, repo, 3).await.unwrap());
+            assert!(
+                protocol::offer(&mut stream, repo, Offered::State(3))
+                    .await
+                    .unwrap()
+            );
             let store = nodes.alices_store();
             let _ = protocol::serve(&mut stream, repo, &Peer { store, repo }).await;
             let start = Instant::now();
@@ -1084,7 +1133,11 @@ mod tests {
             let offer = async || {
                 let mallory = loopback(nodes.dir.path(), "mallory");
                 let mut stream = mallory.connect(address).await.unwrap();
-                assert!(protocol::offer(&mut stream, repo, 2).await.unwrap());
+                assert!(
+                    protocol::offer(&mut stream, repo, Offered::State(2))
+                        .await
+                        .unwrap()
+                );
                 let store = nodes.alices_store();
                 let _ = protocol::serve(&mut stream, repo, &Peer { store, repo }).await;
             };
@@ -1108,6 +1161,196 @@ mod tests {
             assert!(found.reason.starts_with(expected), "{}", found.reason);
             assert_eq!(nodes.bobs_number(), 1);
             assert_eq!(bob.data_dir.read_dir().unwrap().count(), 1);
+        }
+
+        /// Signs a patch of someone who isn't a maintainer, with this as its pack.
+        fn sign_patch(repo: RepoId, base: &[String], pack: PackId) -> (PatchId, Vec<u8>) {
+            let carol = Identity::generate(Nickname::parse("carol").unwrap()).unwrap();
+            let patch = Patch {
+                repo,
+                author: carol.public_key(),
+                random: [1; 32],
+                revision: 1,
+                nickname: "carol".to_owned(),
+                title: "Title".to_owned(),
+                day: 1,
+                base: base.to_vec(),
+                head: "b".repeat(40),
+                pack,
+            };
+            (patch.id(), patch.sign(&carol))
+        }
+
+        /// Offers this patch, and sends `content` instead of `pack`. Returns whether the node
+        /// wanted it.
+        async fn offer_patch(
+            nodes: &Nodes,
+            address: OnionAddress,
+            (id, signed): (PatchId, Vec<u8>),
+            pack: &[u8],
+            content: Vec<u8>,
+        ) -> bool {
+            struct Mallory(PatchId, Vec<u8>, Manifest, Vec<u8>);
+            impl Source for Mallory {
+                fn records(&self) -> io::Result<Records> {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+                fn manifest(&self, _: PackId) -> io::Result<Option<Manifest>> {
+                    Ok(Some(self.2.clone()))
+                }
+                fn chunk(&self, _: PackId, _: usize) -> io::Result<Option<Vec<u8>>> {
+                    Ok(Some(self.3.clone()))
+                }
+                fn patch(&self, id: PatchId) -> io::Result<Option<Vec<u8>>> {
+                    Ok((id == self.0).then(|| self.1.clone()))
+                }
+            }
+            let repo = nodes.state.repo;
+            let mallory = loopback(nodes.dir.path(), "mallory");
+            let mut stream = mallory.connect(address).await.unwrap();
+            let offered = protocol::offer(&mut stream, repo, Offered::Patch(id)).await;
+            let accepted = offered.unwrap();
+            if accepted {
+                let source = Mallory(id, signed, Manifest::of(pack).unwrap(), content);
+                let _ = protocol::serve(&mut stream, repo, &source).await;
+            }
+            accepted
+        }
+
+        /// Waits until this node reports a problem.
+        async fn problem(syncer: &Syncer<Loopback>) -> gittorrent_net::monitor::Problem {
+            let start = Instant::now();
+            loop {
+                if let Some(problem) = syncer.monitor.activity().problems.pop() {
+                    return problem;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn an_offered_patch_that_was_altered_is_refused_with_a_reason() {
+            // This is what git makes if there is nothing in it.
+            let empty = b"PACK\0\0\0\x02\0\0\0\0\x02\x9d\x08\x82\x3b\xd8\xa8\xea\xb5\x10\xad\x6a\xc7\x5c\x82\x3c\xfd\x3e\xd3\x1e";
+            let invalid = "it sent a patch that isn't a valid one for this repo, or that was changed after its author signed it";
+            type Alter = fn(&mut (PatchId, Vec<u8>), &mut Vec<u8>, RepoId);
+            let alters: [(Alter, Option<&str>); 6] = [
+                (
+                    |(_, signed), _, _| *signed.last_mut().unwrap() ^= 1,
+                    Some(invalid),
+                ),
+                (|(_, signed), _, _| signed.truncate(10), Some(invalid)),
+                // Another genuine patch than the one that was offered.
+                (
+                    |(_, signed), _, repo| {
+                        let pack = Manifest::of(&b""[..]).unwrap().id();
+                        *signed = sign_patch(repo, &[], pack).1;
+                    },
+                    Some(invalid),
+                ),
+                (
+                    |_, content, _| content[0] ^= 1,
+                    Some("a chunk doesn't match its manifest"),
+                ),
+                // Nothing was altered, but the pack has none of its commits.
+                (
+                    |_, _, _| {},
+                    Some("it sent a patch that lacks the commit bbbbbbbbbbbb"),
+                ),
+                // It builds on something that isn't official, or not yet.
+                (
+                    |patch, _, repo| {
+                        let pack = Manifest::of(&b""[..]).unwrap().id();
+                        *patch = sign_patch(repo, &["a".repeat(40)], pack);
+                    },
+                    None,
+                ),
+            ];
+            for (alter, reason) in alters {
+                let nodes = Nodes::new();
+                let repo = nodes.state.repo;
+                let bob = Arc::new(syncer(nodes.dir.path(), "bob"));
+                // Otherwise, his node couldn't read which commits are official.
+                let pack = bob.store.pack_path(repo, nodes.state.packs[0]);
+                std::fs::write(pack, empty).unwrap();
+                let address = serve(&bob, repo);
+                let id = Manifest::of(&empty[..]).unwrap().id();
+                let mut patch = sign_patch(repo, &[], id);
+                let mut content = empty.to_vec();
+                alter(&mut patch, &mut content, repo);
+                assert!(offer_patch(&nodes, address, patch, empty, content).await);
+                if let Some(reason) = reason {
+                    let problem = problem(&bob).await;
+                    // Tor doesn't tell whose connection it was.
+                    assert_eq!((problem.repo, problem.peer), (repo, None));
+                    let expected = format!("refused a patch that a peer offered: {reason}");
+                    assert_eq!(problem.reason, expected);
+                } else {
+                    // Whoever sent that did nothing wrong.
+                    assert!(bob.monitor.activity().problems.is_empty());
+                }
+                assert_eq!(bob.store.patches(repo).unwrap(), []);
+                assert_eq!(nodes.bobs_number(), 1);
+                // No part of a download is left.
+                assert_eq!(bob.data_dir.read_dir().unwrap().count(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_offer_of_a_patch_is_declined_if_there_is_no_need_for_it() {
+            let nodes = Nodes::new();
+            let repo = nodes.state.repo;
+            let bob = Arc::new(syncer(nodes.dir.path(), "bob"));
+            let address = serve(&bob, repo);
+            let mut pack = pack(b"patch");
+            let (id, signed) = sign_patch(repo, &[], pack.0.id());
+            let mallory = loopback(nodes.dir.path(), "mallory");
+            let is_wanted = async || {
+                let mut stream = mallory.connect(address).await.unwrap();
+                let offered = protocol::offer(&mut stream, repo, Offered::Patch(id)).await;
+                offered.unwrap()
+            };
+            assert!(is_wanted().await);
+            // Nor does it take more than a few at once.
+            let permits = bob.taking.acquire_many(MAX_TAKEN as u32).await.unwrap();
+            assert!(!is_wanted().await);
+            drop(permits);
+            assert!(is_wanted().await);
+            assert_eq!(bob.store.add_patch(repo, &signed, &mut pack).unwrap(), id);
+            assert!(!is_wanted().await);
+        }
+
+        #[tokio::test]
+        async fn a_peer_that_lists_a_bad_patch_is_dropped() {
+            let nodes = Nodes::new();
+            let repo = nodes.state.repo;
+            let alice = Arc::new(syncer(nodes.dir.path(), "alice"));
+            let mut pack = pack(b"patch");
+            let (id, signed) = sign_patch(repo, &[], pack.0.id());
+            alice.store.add_patch(repo, &signed, &mut pack).unwrap();
+            let path = nodes.alices_file(&format!("patches/{id}"));
+            let mut changed = signed.clone();
+            *changed.last_mut().unwrap() ^= 1;
+            std::fs::write(path, changed).unwrap();
+            let address = serve(&alice, repo);
+
+            nodes.bob.contacts.answered(repo, address);
+            assert_eq!(nodes.bob.contacts.to_share(repo), [address]);
+            let url = RepoUrl {
+                repo,
+                peers: vec![address],
+            };
+            let answered = tokio::sync::Notify::new();
+            nodes.bob.get_patches(&url, &answered).await;
+            let problem = problem(&nodes.bob).await;
+            assert_eq!((problem.repo, problem.peer), (repo, Some(address)));
+            assert!(problem.reason.contains("isn't a valid one"));
+            assert_eq!(nodes.bob.contacts.to_share(repo), []);
+            assert_eq!(nodes.bob.store.patches(repo).unwrap(), []);
+            // Nobody waits for such an answer.
+            let waited = tokio::time::timeout(Duration::from_millis(20), answered.notified());
+            assert!(waited.await.is_err());
         }
 
         #[tokio::test]

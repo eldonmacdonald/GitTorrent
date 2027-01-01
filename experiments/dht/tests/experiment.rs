@@ -1,6 +1,9 @@
 //! TEST ONLY: runs the whole experiment on this computer, without Tor.
 
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dht_experiment::experiment::{Size, run};
@@ -11,7 +14,7 @@ use dht_experiment::table::Key;
 use gittorrent_core::onion::OnionAddress;
 use gittorrent_core::records::RepoId;
 use gittorrent_net::loopback::Loopback;
-use gittorrent_net::transport::Transport;
+use gittorrent_net::transport::{Host, Network, Transport};
 use tempfile::TempDir;
 
 const WAITS: Waits = Waits {
@@ -210,7 +213,7 @@ async fn the_experiment_says_why_it_cant_start() {
         nodes: 6,
         lookups: 2,
     };
-    let connect = async |_: &Path| Err::<Loopback, _>(std::io::Error::other("no space"));
+    let connect = async |_: &Path| Err::<Loopback, _>(io::Error::other("no space"));
     let result = run(size, WAITS, network.path(), connect, &mut Vec::new()).await;
     assert_eq!(result.err().unwrap().to_string(), "no space");
 
@@ -219,4 +222,81 @@ async fn the_experiment_says_why_it_cant_start() {
     let result = run(size, WAITS, network.path(), connect, &mut Vec::new()).await;
     let error = result.err().unwrap().to_string();
     assert_eq!(error, "can't connect to the test network");
+}
+
+/// Can't reach any other node the first few times.
+struct Unlucky {
+    transport: Loopback,
+    own: OnceLock<OnionAddress>,
+    failures_left: AtomicUsize,
+}
+
+impl Transport for Unlucky {
+    type Stream = <Loopback as Transport>::Stream;
+
+    async fn connect(&self, peer: OnionAddress) -> io::Result<Self::Stream> {
+        let one_less = |left: usize| left.checked_sub(1);
+        // It always reaches itself, which shows that others can reach it.
+        if self.own.get() != Some(&peer)
+            && self
+                .failures_left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
+                .is_ok()
+        {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.transport.connect(peer).await
+    }
+
+    fn host(&self, repo: RepoId) -> io::Result<Host<Self::Stream>> {
+        let host = self.transport.host(repo)?;
+        self.own.set(host.address).unwrap();
+        Ok(host)
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.transport.problem()
+    }
+
+    async fn network(&self) -> Network {
+        self.transport.network().await
+    }
+
+    fn circuit(&self, stream: &Self::Stream) -> Option<String> {
+        self.transport.circuit(stream)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_nobody_answers_tries_again() {
+    let size = Size {
+        nodes: 8,
+        lookups: 2,
+    };
+    let try_with = async |failures: usize| {
+        let network = tempfile::tempdir().unwrap();
+        let connect = async |dir: &Path| {
+            // Only the last node is unlucky. It joins through three others.
+            let failures = if dir.ends_with("7") { failures } else { 0 };
+            Ok(Unlucky {
+                transport: loopback(network.path(), dir),
+                own: OnceLock::new(),
+                failures_left: failures.into(),
+            })
+        };
+        let mut output = Vec::new();
+        let result = run(size, WAITS, Path::new("nodes"), connect, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    };
+    let retried = "Tried again to join, because nobody answered: ";
+    let (result, output) = try_with(0).await;
+    assert!(result.is_ok(), "{output}");
+    assert!(!output.contains(retried), "{output}");
+    let (result, output) = try_with(6).await;
+    assert!(result.is_ok(), "{output}");
+    assert!(output.contains(&format!("{retried}2\n")), "{output}");
+    // It doesn't go on forever.
+    let (result, _) = try_with(1000).await;
+    let error = result.err().unwrap().to_string();
+    assert_eq!(error, "a node couldn't join the DHT");
 }

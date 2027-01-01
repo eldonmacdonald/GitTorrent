@@ -10,6 +10,8 @@ use flate2::bufread::ZlibDecoder;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+use crate::pack;
+
 /// Commits and tags are far smaller. This keeps a bad pack from filling up the
 /// memory.
 const MAX_SIZE: u64 = 10_000_000;
@@ -49,6 +51,19 @@ pub fn list_commits_and_tags(
     is_sha256: bool,
 ) -> io::Result<HashSet<String>> {
     Ok(Objects::read(packs, is_sha256)?.known.into_keys().collect())
+}
+
+/// Returns the commits and tags in this pack, in any order. One that is stored as the
+/// difference to something outside of the pack is left out, because nothing tells that it is
+/// a commit. Git doesn't make such packs.
+pub fn read_commits_and_tags(pack: File, is_sha256: bool) -> io::Result<Vec<pack::Object>> {
+    let known = Objects::read([Ok(pack)], is_sha256)?.known;
+    let objects = known.into_iter().map(|(hash, object)| pack::Object {
+        hash,
+        is_tag: object.kind == Kind::Tag,
+        content: object.content,
+    });
+    Ok(objects.collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +370,34 @@ mod tests {
         let columns =
             |line: &&str| line.contains(" commit ") && line.split_whitespace().count() == 7;
         listed.lines().filter(columns).count()
+    }
+
+    #[test]
+    fn reads_the_commits_and_tags_in_a_pack() {
+        let dir = empty_repo();
+        let dir = dir.path();
+        commit(dir, "one");
+        let first = head(dir);
+        commit_many(dir, 30);
+        let args = ["tag", "--annotate", "v1", "--message=v1"];
+        git(dir, &args);
+        let tag = git(dir, &["rev-parse", "v1"]);
+        let mut pack = new_pack(dir, &[&tag], &[&first]);
+        assert!(differences(dir, &mut pack) > 0);
+
+        let objects = read_commits_and_tags(pack, false).unwrap();
+        assert_eq!(objects.len(), 31);
+        for object in &objects {
+            assert_eq!(object.is_tag, object.hash == tag);
+            let kind = if object.is_tag { "tag" } else { "commit" };
+            let expected = git(dir, &["cat-file", kind, &object.hash]);
+            assert_eq!(String::from_utf8_lossy(&object.content).trim(), expected);
+        }
+
+        let mut noise = tempfile::tempfile().unwrap();
+        noise.write_all(b"not a pack").unwrap();
+        noise.rewind().unwrap();
+        assert!(read_commits_and_tags(noise, false).is_err());
     }
 
     #[test]

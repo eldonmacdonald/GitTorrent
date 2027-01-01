@@ -156,6 +156,17 @@ impl Repo {
         Ok(true)
     }
 
+    /// Leaves out the commits that are in the history of another one of these. All of them
+    /// must be in this repo.
+    pub fn independent(&self, commits: &[&str]) -> io::Result<Vec<String>> {
+        if commits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = [&["merge-base", "--independent"], commits].concat();
+        let output = succeeded(self.run(&args, "")?)?;
+        Ok(text(output)?.lines().map(str::to_owned).collect())
+    }
+
     /// The folder for what GitTorrent keeps about this repo, which may not exist
     /// yet. All of the repo's worktrees share it.
     pub fn data_dir(&self) -> io::Result<PathBuf> {
@@ -437,6 +448,27 @@ pub(crate) mod tests {
     fn assert_fails<T>(result: io::Result<T>, reason: &str) {
         let error = result.err().expect(reason).to_string();
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn commits_in_the_history_of_others_are_left_out() {
+        let dir = repo_with_history();
+        let repo = Repo::open(dir.path()).unwrap();
+        let [old, new, side] =
+            ["old", "new^{commit}", "side"].map(|name| git(dir.path(), &["rev-parse", name]));
+        let independent = |commits: &[&str]| repo.independent(commits).unwrap();
+        assert_eq!(independent(&[]), Vec::<String>::new());
+        assert_eq!(independent(&[&old]), [&old[..]]);
+        assert_eq!(independent(&[&old, &side, &new]), [&side[..]]);
+        git(dir.path(), &["switch", "--create", "other", "old"]);
+        commit(dir.path(), "other");
+        let other = git(dir.path(), &["rev-parse", "other"]);
+        let mut both = independent(&[&other, &old, &new]);
+        both.sort();
+        let mut expected = [new, other];
+        expected.sort();
+        assert_eq!(both, expected);
+        assert!(repo.independent(&[&"0".repeat(40)]).is_err());
     }
 
     #[test]

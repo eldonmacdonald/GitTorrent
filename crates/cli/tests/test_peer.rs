@@ -176,6 +176,7 @@ fn it_joins_a_repo_and_shows_everything_that_it_receives() {
         "request-for-chunk",
         "request-for-chunk",
         "request-for-chunk",
+        "request-for-patches",
     ];
     assert_eq!(names(&messages[received.len()..]), requests);
 
@@ -676,6 +677,131 @@ fn others_hear_nothing_of_a_rejected_push() {
     alice.git(&repo, &["push", "--quiet", "origin", "main"]);
     let new = peer.messages().split_off(before.len());
     assert!(names(&new).contains(&"offer"), "{:?}", names(&new));
+}
+
+#[test]
+fn others_hear_nothing_of_a_rejected_patch() {
+    let network = Network::new();
+    let (alice, bob) = (Node::new(&network), Node::without_identity(&network));
+    let shared = alice.share(&alice.repo("repo"), &[]);
+    let copy = clone(&bob, url(&shared), "copy");
+    let peer = TestPeer::join(&network, &[&alice, &bob], url(&shared), None).unwrap();
+    let output = peer.output();
+    let (_, address) = url(&output).split_once("?peer=").unwrap();
+    let both = format!("{}&peer={address}", url(&shared));
+    bob.git(&copy, &["remote", "set-url", "origin", &both]);
+    let count = peer.messages().len();
+
+    let submit = ["push", "origin", "HEAD:refs/patches/new"];
+    let commit = ["commit", "--quiet", "--allow-empty", "--message=new"];
+    bob.git(&copy, &commit);
+    let without_identity = bob.try_git(&copy, &submit);
+    bob.create_identity_as("Bob");
+    bob.unlock();
+    let by_another = bob.try_git(&copy, &submit);
+    for ((ok, _, error), reason) in [
+        (without_identity, "run: gittorrent identity create"),
+        (by_another, "another name or email: anonymous <"),
+    ] {
+        assert!(!ok && error.contains(reason), "{error}");
+    }
+    // On a busy computer, an answer from when it joined can still arrive.
+    let new = peer.messages().split_off(count);
+    let is_about_patch = |name: &&str| *name == "offer" || name.contains("patch");
+    assert!(!names(&new).iter().any(is_about_patch), "{:?}", names(&new));
+
+    // Otherwise it does hear of it, and of nothing else that is new.
+    bob.git(&copy, &["reset", "--quiet", "--hard", "HEAD~"]);
+    bob.git(&copy, &commit);
+    let (ok, _, error) = bob.try_git(&copy, &submit);
+    assert!(ok, "{error}");
+    let (_, id) = error.split_once("Submitted the patch ").unwrap();
+    let id = id.split('.').next().unwrap();
+    let start = Instant::now();
+    let offer = format!("patch: {id}");
+    while !peer.output().contains(&offer) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{}",
+            peer.output()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!peer.output().contains("number: 2"), "{}", peer.output());
+}
+
+#[test]
+fn a_bad_patch_is_never_stored_and_status_shows_why() {
+    let network = Network::new();
+    let alice = Node::new(&network);
+    let shared = alice.share(&alice.repo("repo"), &[]);
+    for (misbehaviour, sent, reason) in [
+        (
+            Misbehaviour::ChangedPatch,
+            "Sending a changed patch: the title of ",
+            "it sent a patch that isn't a valid one for this repo, or that was changed after its author signed it",
+        ),
+        (
+            Misbehaviour::RevealingPatch,
+            "Sending a patch with a revealing commit: ",
+            "it sent a patch that shows more than its author's GitTorrent name: the commit ",
+        ),
+    ] {
+        let peer = TestPeer::join(&network, &[&alice], url(&shared), Some(misbehaviour)).unwrap();
+        let output = peer.output();
+        let (_, address) = url(&output).split_once("?peer=").unwrap();
+        let mut bob = Node::without_identity(&network);
+        // The rest of the repo is genuine, so bob gets it.
+        let copy = clone(&bob, url(&output), "copy");
+        assert!(peer.output().contains(sent), "{}", peer.output());
+        let dropped = format!("dropped the peer {address}: {reason}");
+        let assert_refused = |status: &str| {
+            assert_eq!(status.matches(&dropped).count(), 1, "{status}");
+            assert_eq!(field(status, "Stored patches"), "0", "{status}");
+            assert!(field(status, "Official state").starts_with("number 1, "));
+        };
+        let status = bob.status(&[]);
+        assert_refused(&status);
+        if misbehaviour == Misbehaviour::RevealingPatch {
+            let details = "(Improve it) has another name or email, an exact time, a timezone";
+            assert!(status.contains(details), "{status}");
+            // Bob needn't see whose name it is.
+            assert!(!status.contains("Real Name"), "{status}");
+        }
+        assert_eq!(patch_files(&bob), 0);
+
+        // A sync finds it too.
+        bob.stop_daemon();
+        bob.sync = Some(300);
+        bob.git(&copy, &["fetch", "--quiet", url(&output)]);
+        wait_for_sync(&bob);
+        assert_refused(&bob.status(&[]));
+        assert_eq!(patch_files(&bob), 0);
+    }
+
+    // The same check lets a good one through.
+    let bob = Node::without_identity(&network);
+    bob.create_identity_as("Bob");
+    bob.unlock();
+    let copy = clone(&bob, url(&shared), "copy");
+    bob.git(
+        &copy,
+        &["commit", "--quiet", "--allow-empty", "--message=new"],
+    );
+    bob.git(
+        &copy,
+        &["push", "--quiet", "origin", "HEAD:refs/patches/new"],
+    );
+    assert_eq!(field(&alice.status(&[]), "Stored patches"), "1");
+    assert_eq!(patch_files(&alice), 3);
+}
+
+/// How many files a node has for the patches of its only repo.
+fn patch_files(node: &Node) -> usize {
+    let mut repos = fs::read_dir(node.data_dir().join("repos")).unwrap();
+    let repo = repos.next().unwrap().unwrap().path();
+    let files = fs::read_dir(repo.join("patches"));
+    files.map_or(0, Iterator::count)
 }
 
 #[test]

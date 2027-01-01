@@ -900,15 +900,25 @@ fn only_a_maintainers_push_changes_what_others_get_through_tor() {
     assert!(status.contains(&state), "{status}");
 
     // She can't change it.
-    let list = "cd copy && git ls-remote origin";
-    let listed = net.shell("carol", list);
+    // If alice's node is slow, only bob's may answer in time, which can still have an old
+    // state. Then there is a warning, but the hashes must be the same.
+    let list = |node| {
+        let (ok, output, error) = net.run(&["shell", node], "cd copy && git ls-remote origin");
+        assert!(ok, "{error}");
+        output
+    };
+    let listed = list("carol");
+    assert!(
+        listed.starts_with(pushed.lines().next().unwrap()),
+        "{listed}"
+    );
     net.create_identity("carol");
     let push = "cd copy &&
         git commit --quiet --allow-empty --message=mine && git push --force origin main";
     let (ok, _, error) = net.run(&["shell", "carol"], push);
     assert!(!ok);
     assert!(error.contains("error: you aren't a maintainer"), "{error}");
-    assert_eq!(net.shell("carol", list), listed);
+    assert_eq!(list("carol"), listed);
 
     // Neither can the test peer, which bob asks along with alice.
     let peer = net.test_peer(&["--misbehave", "forged-state", url]);
@@ -920,7 +930,7 @@ fn only_a_maintainers_push_changes_what_others_get_through_tor() {
     // longer through Tor. Then he has to ask again.
     let start = Instant::now();
     let status = loop {
-        assert_eq!(net.shell("bob", list), listed);
+        assert_eq!(list("bob"), listed);
         net.shell("bob", "cd copy && git fetch --quiet");
         let status = net.shell("bob", "gittorrent status");
         if status.contains(&reason) {
@@ -1348,6 +1358,21 @@ fn submodules_and_lfs_files_never_bypass_tor() {
     assert!(!error.contains("website"), "{error}");
     assert!(!error.contains("lfs.example.com"), "{error}");
 
+    // Without a server of its own, LFS would look up the host `gittorrent`. A clone never
+    // downloads LFS files, but the library that gets them here was shared with `init`.
+    let pull = format!(
+        "git clone --quiet '{library}' second && cd second && git lfs track '*.bin' &&
+         head -c 100000 /dev/urandom > large.bin && git add . &&
+         git commit --quiet --message=lfs && GIT_LFS_SKIP_PUSH=1 git push --quiet origin main &&
+         cd ../library && git pull --quiet origin main && head -n 1 large.bin"
+    );
+    let (ok, output, error) = net.run(&["shell", "alice"], &pull);
+    assert!(ok, "{error}");
+    let pointer = "version https://git-lfs.github.com/spec/v1\n";
+    assert!(output.ends_with(pointer), "{output}");
+    let warning = "warning: this repo has Git LFS files, but doesn't say which server";
+    assert!(error.contains(warning), "{error}");
+
     // What an ordinary partial clone is missing isn't downloaded either.
     let partial = "git init --quiet full && cd full && git config uploadpack.allowFilter true &&
         for text in one two; do echo $text > file; git add file; git commit --quiet --message=$text; done
@@ -1499,7 +1524,7 @@ fn a_founder_chooses_how_to_share_the_history_through_tor() {
     assert_used_only_tor(&net, "bob");
 }
 
-/// How many new states the test peer was offered.
+/// How many new states and patches the test peer was offered.
 fn offers(net: &DevNet) -> usize {
     let messages = net.dir.path().join("testpeer/messages/1");
     let files = fs::read_dir(messages).unwrap();
@@ -1694,6 +1719,138 @@ Another commit",
     peer.stop(&net);
     for node in ["alice", "bob", "testpeer"] {
         assert_used_only_tor(&net, node);
+    }
+}
+
+/// Runs commands in a node's terminal until `gittorrent status` there contains this.
+fn wait_for_status(net: &DevNet, node: &str, commands: &str, expected: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let status = net.shell(node, &format!("{commands}\ngittorrent status"));
+        if status.contains(expected) {
+            return status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(300), "{status}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn a_patch_reaches_other_nodes_and_changes_nothing_official_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    let clone = format!("git clone --quiet '{url}' copy");
+    net.shell("bob", &clone);
+    net.shell("carol", &clone);
+    let list = "git -C copy ls-remote origin";
+    let before = net.shell("carol", list);
+    let stored = |node| {
+        let status = net.shell(node, "gittorrent status");
+        field(&status, "Stored patches").to_owned()
+    };
+    for node in ["alice", "bob", "carol"] {
+        assert_eq!(stored(node), "0");
+    }
+
+    // Without an identity, nothing is submitted.
+    let commit = "cd copy && echo new > file && git add file && git commit --quiet --message=new";
+    net.shell("bob", commit);
+    let submit = "cd copy && git push origin HEAD:refs/patches/new; echo $?";
+    let (_, output, error) = net.run(&["shell", "bob"], submit);
+    assert_eq!(output, "1\n", "{error}");
+    assert!(error.contains("run: gittorrent identity create"), "{error}");
+
+    // Neither is a commit with another name, a time and a timezone.
+    let fingerprint = net.create_identity("bob");
+    let real =
+        "export TZ=Asia/Kolkata GIT_AUTHOR_NAME='Real Name' GIT_AUTHOR_EMAIL=real@example.com\n";
+    let reveal = format!(
+        "{real}cd copy && git -c core.hooksPath=/dev/null commit --quiet --amend --reset-author --no-edit"
+    );
+    net.shell("bob", &reveal);
+    let (_, output, error) = net.run(&["shell", "bob"], submit);
+    assert_eq!(output, "1\n", "{error}");
+    assert!(error.contains("nothing was published"), "{error}");
+    let person = "(new): another name or email: ";
+    assert!(error.contains(person), "{error}");
+    assert!(error.contains("Real Name <real@example.com>"), "{error}");
+    assert!(error.contains("run: gittorrent scrub"), "{error}");
+    for node in ["alice", "bob", "carol"] {
+        assert_eq!(stored(node), "0");
+    }
+
+    net.shell("bob", "cd copy && gittorrent scrub");
+    let (_, output, error) = net.run(&["shell", "bob"], submit);
+    assert_eq!(output, "0\n", "{error}");
+    let (_, id) = error.split_once("Submitted the patch ").expect(&error);
+    let id = id.split('.').next().unwrap();
+    assert_eq!(id.len(), 64, "{error}");
+    let elsewhere = "Another computer has this patch too now";
+    assert!(error.contains(elsewhere), "{error}");
+    assert_eq!(stored("bob"), "1");
+    // Alice's node was the first that his knew, but carol's can have been faster.
+    net.succeed(&["stop", "bob"]);
+    let fetch = "git -C copy fetch --quiet";
+    let has_one = "\n  Stored patches:  1\n";
+    wait_for_status(&net, "carol", fetch, has_one);
+    wait_for_status(&net, "alice", "git -C repo fetch --quiet", has_one);
+    // Both have the same patch, exactly as bob signed it.
+    let folder = "cd ~/.local/share/gittorrent/repos/*/patches && sha256sum * | sort";
+    let files = net.shell("carol", folder);
+    assert!(files.contains(id), "{files}");
+    assert_eq!(files.lines().count(), 3, "{files}");
+    assert_eq!(net.shell("alice", folder), files);
+
+    // Nothing official has changed.
+    assert_eq!(net.shell("carol", list), before);
+    let status = net.shell("alice", "gittorrent status");
+    let state = field(&status, "Official state");
+    assert!(state.starts_with("number 1, "), "{status}");
+    assert!(!status.contains(fingerprint.trim()), "{status}");
+    assert!(status.contains("Recent problems: none"), "{status}");
+    for node in ["alice", "bob", "carol"] {
+        assert_used_only_tor(&net, node);
+    }
+}
+
+#[test]
+fn a_bad_patch_is_never_stored_through_tor() {
+    let net = DevNet::started();
+    net.create_identity("alice");
+    let shared = net.shell("alice", &share("repo"));
+    let url = urls(&shared)[0];
+    for (node, misbehaviour, sent, reason) in [
+        (
+            "bob",
+            "changed-patch",
+            "Sending a changed patch: ",
+            "it sent a patch that isn't a valid one for this repo, or that was changed after its author signed it",
+        ),
+        (
+            "carol",
+            "revealing-patch",
+            "Sending a patch with a revealing commit: ",
+            "(Improve it) has another name or email, an exact time, a timezone",
+        ),
+    ] {
+        let peer = net.test_peer(&["--misbehave", misbehaviour, url]);
+        let (_, address) = peer.url.split_once("?peer=").unwrap();
+        // The rest of the repo is genuine, so the clone works.
+        let clone = format!("git clone --quiet '{}' copy", peer.url);
+        net.shell(node, &clone);
+        let fetch = "git -C copy fetch --quiet";
+        let dropped = format!("dropped the peer {address}: ");
+        let status = wait_for_status(&net, node, fetch, &dropped);
+        assert!(status.contains(reason), "{status}");
+        assert_eq!(field(&status, "Stored patches"), "0", "{status}");
+        let folder = "ls ~/.local/share/gittorrent/repos/*/patches 2>/dev/null; true";
+        assert_eq!(net.shell(node, folder), "");
+        let printed = peer.stop(&net);
+        assert!(printed.contains(sent), "{printed}");
+        assert_used_only_tor(&net, node);
+        assert_used_only_tor(&net, "testpeer");
     }
 }
 

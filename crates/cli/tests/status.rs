@@ -244,7 +244,7 @@ fn verbose_shows_what_each_circuit_was_used_for() {
         let purposes: Vec<_> = circuits.iter().map(|(_, p)| p.to_string()).collect();
         purposes.join(", ")
     };
-    let clone = "getting the official state, downloading";
+    let clone = "getting the official state, downloading, getting patches";
     assert_eq!(purposes(&first), clone, "{status}");
     assert_eq!(purposes(&second), clone, "{status}");
     // Bob doesn't have this repo, but the circuit was still opened for it.
@@ -254,12 +254,12 @@ fn verbose_shows_what_each_circuit_was_used_for() {
     let mut all: Vec<_> = [first, second, third].concat();
     all.sort_unstable();
     all.dedup_by_key(|(circuit, _)| *circuit);
-    assert_eq!(all.len(), 5, "{status}");
+    assert_eq!(all.len(), 7, "{status}");
 
     let status = alice.status(&["--verbose"]);
     let answered = circuits(&status, repo_id(one));
     let answers = answered.iter().filter(|(_, p)| *p == "answering a peer");
-    assert_eq!(answers.count(), 2, "{status}");
+    assert_eq!(answers.count(), 3, "{status}");
 }
 
 #[test]

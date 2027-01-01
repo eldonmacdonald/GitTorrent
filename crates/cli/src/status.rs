@@ -41,6 +41,8 @@ struct Details {
     known: Vec<OnionAddress>,
     /// How many commits it has that git didn't get yet, or why it can't count them.
     new_commits: io::Result<usize>,
+    /// How many patches it has, whoever submitted them.
+    patches: usize,
 }
 
 /// Reads what is stored, which works without the daemon.
@@ -52,7 +54,15 @@ fn repos(data_dir: &Path) -> io::Result<Vec<Repo>> {
             let new_commits = new_commits(&store, &records, id);
             let known = store.known_peers(id)?;
             let known = known.into_iter().map(|peer| peer.address).collect();
-            details(&records, id, address, peers, known, new_commits).map(Some)
+            let proven = records.prove(id).map_err(io::Error::other)?;
+            Ok(Some(Details {
+                proven,
+                address,
+                peers,
+                known,
+                new_commits,
+                patches: store.patches(id)?.len(),
+            }))
         }
         // It was removed in the meantime.
         None => Ok(None),
@@ -75,24 +85,6 @@ fn new_commits(store: &Store, records: &Records, id: RepoId) -> io::Result<usize
     let packs = fetch::new_packs(&state, Some(&fetched));
     let packs = packs.into_iter().map(|pack| store.pack(id, pack));
     count_commits(packs, &fetch::hashes(&state), &fetch::hashes(&fetched))
-}
-
-fn details(
-    records: &Records,
-    id: RepoId,
-    address: Option<OnionAddress>,
-    peers: Vec<OnionAddress>,
-    known: Vec<OnionAddress>,
-    new_commits: io::Result<usize>,
-) -> io::Result<Details> {
-    let proven = records.prove(id).map_err(io::Error::other)?;
-    Ok(Details {
-        proven,
-        address,
-        peers,
-        known,
-        new_commits,
-    })
 }
 
 /// Everything that `gittorrent status` prints. Without the daemon, `daemon` is
@@ -201,6 +193,7 @@ fn describe_repo(daemon: Option<&Status>, id: RepoId, details: &Details, verbose
         syncs.map(|(_, syncs)| syncs)
     });
     text += &describe_syncs(syncs, details);
+    text += &format!("  Stored patches:  {}\n", details.patches);
     text += &format!("  Connected peers: {connected}\n");
     if verbose {
         // The daemon also knows those that it only heard of.
@@ -283,6 +276,8 @@ fn describe_circuits(circuits: &[Circuit], id: RepoId) -> String {
             Purpose::CheckAddress => "checking whether others can reach this node",
             Purpose::FindPeers => "finding more peers",
             Purpose::SendUpdate => "giving others what was pushed here",
+            Purpose::GetPatches => "getting patches",
+            Purpose::SendPatch => "giving others a patch that was submitted here",
             Purpose::Serve => "answering a peer",
         };
         let closed = match circuit.closed {
@@ -356,7 +351,15 @@ mod tests {
             membership: membership.sign(&founder),
             state: state.sign(&maintainer),
         };
-        let details = details(&records, id, address, peers.to_vec(), Vec::new(), Ok(0));
+        let details = Details {
+            proven: records.prove(id).unwrap(),
+            address,
+            peers: peers.to_vec(),
+            known: Vec::new(),
+            new_commits: Ok(0),
+            patches: 3,
+        };
+        let details = Ok(details);
         let repo = Repo { id, details };
         (
             repo,
@@ -419,6 +422,7 @@ mod tests {
         assert_has(&text, &format!("  Founder:         {founder}"));
         let state = format!("  Official state:  number 7, signed by {signer}");
         assert_has(&text, &state);
+        assert_has(&text, "  Stored patches:  3");
         assert_has(&text, "  Connected peers: 2");
         let url = format!("  URL: gittorrent://{id}?peer={}", address(1));
         assert_has(&text, &url);

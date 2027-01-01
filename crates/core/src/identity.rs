@@ -100,6 +100,12 @@ impl PublicKey {
         (key.to_string() == fingerprint).then_some(key)
     }
 
+    /// The email address in the commits of whoever has this key. Nobody can receive mail
+    /// there, because names that end in `.invalid` never exist.
+    pub fn email(&self) -> String {
+        format!("{self}@gittorrent.invalid")
+    }
+
     pub(crate) fn has_signed(&self, message: &[u8], signature: &[u8; 64]) -> bool {
         let signature = Signature::from_bytes(signature);
         VerifyingKey::from_bytes(&self.0)
@@ -123,10 +129,9 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The email address in this identity's commits. Nobody can receive mail there,
-    /// because names that end in `.invalid` never exist.
+    /// The email address in this identity's commits.
     pub fn email(&self) -> String {
-        format!("{}@gittorrent.invalid", self.key)
+        self.key.email()
     }
 }
 

@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use gittorrent_core::identity::Passphrase;
-use gittorrent_core::records::{Genesis, Records, State};
+use gittorrent_core::records::{Genesis, Patch, Records, State};
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 use zeroize::Zeroizing;
 
@@ -36,6 +36,11 @@ pub fn sign_new_repo(
 /// Does the same as `State::sign` with this node's key.
 pub fn sign(data_dir: &Path, state: &State) -> Result<Vec<u8>, Box<dyn Error>> {
     once_unlocked(data_dir, || local::sign(data_dir, state))
+}
+
+/// Does the same as `Patch::sign` with this node's key.
+pub fn sign_patch(data_dir: &Path, patch: &Patch) -> Result<Vec<u8>, Box<dyn Error>> {
+    once_unlocked(data_dir, || local::sign_patch(data_dir, patch))
 }
 
 /// Repeats an action that returns `None` if the key is locked, after asking for the

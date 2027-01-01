@@ -124,17 +124,27 @@ pub(crate) fn short(hash: &str) -> &str {
     &hash[..12]
 }
 
+/// The first line of a commit's message, or a part of it with at most `max` characters. It
+/// can contain any characters.
+pub(crate) fn message_title(commit: &Object, max: usize) -> (String, bool) {
+    let content = String::from_utf8_lossy(&commit.content);
+    let (_, message) = content.split_once("\n\n").unwrap_or_default();
+    let title = message.trim_start().lines().next().unwrap_or_default();
+    let short: String = title.chars().take(max).collect();
+    let is_cut = short.len() < title.len();
+    (short, is_cut)
+}
+
 /// The name of a tag, or the title of a commit.
 pub(crate) fn title(object: &Object) -> String {
-    let content = String::from_utf8_lossy(&object.content);
-    let (headers, message) = content.split_once("\n\n").unwrap_or((&content, ""));
     if object.is_tag {
+        let content = String::from_utf8_lossy(&object.content);
+        let headers = content.split("\n\n").next().unwrap_or_default();
         let name = headers.lines().find_map(|line| line.strip_prefix("tag "));
         return printable(name.unwrap_or_default());
     }
-    let title = message.trim_start().lines().next().unwrap_or_default();
-    let mut short: String = title.chars().take(MAX_TITLE).collect();
-    if short.len() < title.len() {
+    let (mut short, is_cut) = message_title(object, MAX_TITLE);
+    if is_cut {
         short += "...";
     }
     printable(&short)

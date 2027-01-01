@@ -11,8 +11,8 @@ use gittorrent::progress::{self, Line};
 use gittorrent::push::{self, Pushed, Update};
 use gittorrent::seed::{self, Copies};
 use gittorrent::sync::Doubt;
-use gittorrent::{commits, data_dir, fetch, links, local};
-use gittorrent_core::records::{Records, State};
+use gittorrent::{commits, data_dir, fetch, links, local, submit};
+use gittorrent_core::records::{PatchId, Records, State};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_gitio::pack::Show;
 use gittorrent_gitio::repo::Repo;
@@ -44,6 +44,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut official = None;
     let mut is_fetching = false;
     let mut has_fetched = false;
+    let mut is_offline = false;
     let mut updates = Vec::new();
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -83,6 +84,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                         // The user still gets what they asked git for.
                         let _ = seed::share_pack(&data_dir()?, url.repo, &pack);
                     }
+                    if !is_offline {
+                        get_patches(&url, options.quiet);
+                    }
+                }
+            }
+            "" if submit::is_wanted(&updates) => {
+                let (records, _): &(Records, State) =
+                    official.as_ref().ok_or("git asked for a push too early")?;
+                let (repo, data_dir) = (Repo::open(Path::new("."))?, data_dir()?);
+                let dry_run = options.push.dry_run;
+                let patch = submit::submit(&data_dir, &repo, &url, records, &updates, dry_run)?;
+                if let Some(patch) = patch.filter(|_| !options.quiet) {
+                    eprintln!("Submitted the patch {patch}.");
+                }
+                write!(stdout, "ok {}\n\n", submit::NEW)?;
+                updates.clear();
+                // It is submitted, whatever becomes of this.
+                stdout.flush()?;
+                if patch.is_some() {
+                    spread(&data_dir, &url, patch, options.quiet);
                 }
             }
             // The same for each branch and tag to change.
@@ -106,7 +127,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let _ = seed::share_new_pack(&data_dir, &repo, url.repo, pack);
                 }
                 if pushed.number.is_some() {
-                    spread(&data_dir, &url, options.quiet);
+                    spread(&data_dir, &url, None, options.quiet);
                 }
             }
             "" => {
@@ -123,7 +144,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     warn_about_new_links(&repo, state);
                     remember_state(&repo, state, records);
                     let copies = Ok(Copies::new(&data_dir()?));
-                    seed(&url, records, copies, options.quiet);
+                    if seed(&url, records, copies, options.quiet) && !is_offline {
+                        get_patches(&url, options.quiet);
+                    }
                 }
                 break;
             }
@@ -152,6 +175,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if !is_useful {
                             return Err(problem.into());
                         }
+                        is_offline = true;
                         Some(format!(
                             "this gets only what this computer already has, because there was a problem: {problem}"
                         ))
@@ -332,25 +356,39 @@ fn seed(url: &RepoUrl, records: &Records, copies: io::Result<Copies>, quiet: boo
     }
 }
 
-/// Gives what was pushed to someone else who shares the repo, so that this computer isn't
-/// needed any more.
-fn spread(data_dir: &Path, url: &RepoUrl, quiet: bool) {
+/// Gets the patches that others submitted, for this node to pass on.
+fn get_patches(url: &RepoUrl, quiet: bool) {
+    if io::stderr().is_terminal() && !quiet {
+        eprintln!("Looking for new patches. This can take a few seconds...");
+    }
+    // The user still gets what they asked git for, and the next sync tries this again.
+    let _ = data_dir().map(|data_dir| local::get_patches(&data_dir, url.clone()));
+}
+
+/// Gives what was pushed, or else this patch, to someone else who shares the repo, so that
+/// this computer isn't needed any more.
+fn spread(data_dir: &Path, url: &RepoUrl, patch: Option<PatchId>, quiet: bool) {
     if io::stderr().is_terminal() && !quiet {
         eprintln!("Giving it to others who share this repo. This can take a few minutes...");
     }
-    match local::spread(data_dir, url.clone()) {
-        Ok(has_other) if !quiet => eprintln!("{}", describe_spread(has_other)),
+    let what = if patch.is_some() { "patch" } else { "update" };
+    match local::spread(data_dir, url.clone(), patch) {
+        Ok(has_other) if !quiet => eprintln!("{}", describe_spread(what, has_other)),
         Ok(_) => {}
         // It is still published.
-        Err(error) => eprintln!("warning: only this computer has this update so far: {error}"),
+        Err(error) => eprintln!("warning: only this computer has this {what} so far: {error}"),
     }
 }
 
-fn describe_spread(has_other: bool) -> &'static str {
+fn describe_spread(what: &str, has_other: bool) -> String {
     if has_other {
-        "Another computer has this update too now, so others can get it even while this one is off."
+        format!(
+            "Another computer has this {what} too now, so others can get it even while this one is off."
+        )
     } else {
-        "Only this computer has this update so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected."
+        format!(
+            "Only this computer has this {what} so far, because nobody else who shares the repo could take it. Others can get it whenever this computer is on and connected."
+        )
     }
 }
 

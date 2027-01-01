@@ -5,6 +5,7 @@ pub mod compare;
 pub mod misbehaviour;
 mod observe;
 mod oversized;
+mod patch;
 mod readable;
 
 use std::collections::HashSet;
@@ -17,7 +18,7 @@ use futures::StreamExt;
 use gittorrent::local;
 use gittorrent_core::chunks::{CHUNK_SIZE, Manifest, PackId};
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::Records;
+use gittorrent_core::records::{PatchId, Records};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::protocol::{self, Source};
 use gittorrent_net::swarm::{self, Piece, Waits};
@@ -136,6 +137,9 @@ struct Repo {
     /// that it got the repo from. This one doesn't, so that a node that clones from it
     /// can't get around it.
     peers: Vec<String>,
+    /// The signed record of the patch that it made itself, if it made one. It doesn't have
+    /// anyone else's.
+    patch: Option<(PatchId, Vec<u8>)>,
 }
 
 struct Pack {
@@ -183,6 +187,7 @@ async fn download(transport: &impl Transport, url: &RepoUrl, waits: Waits) -> Re
         records,
         packs,
         peers: Vec::new(),
+        patch: None,
     })
 }
 
@@ -231,6 +236,16 @@ impl Source for Shared {
             .pack(id)
             .and_then(|pack| pack.content.chunks(CHUNK_SIZE).nth(index));
         Ok(chunk.map(<[u8]>::to_owned))
+    }
+
+    fn patches(&self) -> io::Result<Vec<PatchId>> {
+        Ok(self.repo.patch.iter().map(|(id, _)| *id).collect())
+    }
+
+    fn patch(&self, id: PatchId) -> io::Result<Option<Vec<u8>>> {
+        self.announce(Part::Patch(id))?;
+        let patch = self.repo.patch.iter().find(|(own, _)| *own == id);
+        Ok(patch.map(|(_, signed)| signed.clone()))
     }
 
     fn peers(&self) -> Vec<String> {

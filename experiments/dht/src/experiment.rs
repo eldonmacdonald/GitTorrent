@@ -20,6 +20,10 @@ use crate::report::{Report, Trial};
 const STARTING: usize = 3;
 /// How many nodes join, or announce something, at once.
 const JOIN_AT_ONCE: usize = 9;
+/// How often a node tries to join, or to announce its repo, if nobody answers. Over Tor,
+/// about 1 in 20 requests gets no answer in time, and those of one node often fail
+/// together. Lookups are never tried again, because they are what is measured.
+const ATTEMPTS: usize = 3;
 /// Lookups that run at once. They are by different nodes, or at least on circuits of
 /// their own.
 const LOOKUPS_AT_ONCE: usize = 4;
@@ -71,7 +75,13 @@ pub async fn run<T: Transport>(
         start.elapsed().as_secs()
     )?;
 
-    join(&nodes).await?;
+    let retries = join(&nodes).await?;
+    if retries > 0 {
+        writeln!(
+            out,
+            "Tried again to join, because nobody answered: {retries}"
+        )?;
+    }
     let known = nodes.iter().map(|running| running.node.known());
     let (least, most) = (known.clone().min(), known.max());
     writeln!(
@@ -82,7 +92,13 @@ pub async fn run<T: Transport>(
         count - 1
     )?;
 
-    let repos = announce(&nodes).await?;
+    let (repos, retries) = announce(&nodes).await?;
+    if retries > 0 {
+        writeln!(
+            out,
+            "Tried again to announce a repo, because nobody answered: {retries}"
+        )?;
+    }
     writeln!(
         out,
         "Announced {} repos, each to the {COPIES} nodes that are closest to it",
@@ -117,38 +133,62 @@ async fn wait_until_reachable<T: Transport>(nodes: &[Running<T>], waits: Waits) 
     }
 }
 
-/// Lets every node join through the first few, then once more, now that all others are
-/// there too.
-async fn join<T: Transport>(nodes: &[Running<T>]) -> io::Result<()> {
-    let addresses: Vec<_> = nodes.iter().map(|running| running.node.address).collect();
-    let starting = &addresses[..STARTING.min(addresses.len())];
-    for _ in 0..2 {
-        let joins = nodes.iter().map(|running| running.node.join(starting));
-        // The starting nodes are the first ones, so they already know each other when
-        // most of the others join.
-        let answers: Vec<_> = stream::iter(joins).buffered(JOIN_AT_ONCE).collect().await;
-        if answers.contains(&0) {
-            return Err(io::Error::other("a node couldn't join the DHT"));
+/// Repeats what a node does until others answered it. `attempt` returns how many did.
+/// Returns how often it had to try again, or `None` if nobody ever answered.
+async fn until_answered(attempt: impl AsyncFn() -> usize) -> Option<usize> {
+    for retries in 0..ATTEMPTS {
+        if attempt().await > 0 {
+            return Some(retries);
         }
     }
-    Ok(())
+    None
 }
 
-/// Each node announces a repo, at an address that isn't its own.
-async fn announce<T: Transport>(nodes: &[Running<T>]) -> io::Result<Vec<Announced>> {
+/// Lets every node join through the first few, then once more, now that all others are
+/// there too. Returns how often one of them had to try again.
+async fn join<T: Transport>(nodes: &[Running<T>]) -> io::Result<usize> {
+    let addresses: Vec<_> = nodes.iter().map(|running| running.node.address).collect();
+    let starting = &addresses[..STARTING.min(addresses.len())];
+    let mut all_retries = 0;
+    for _ in 0..2 {
+        let joins = nodes
+            .iter()
+            .map(|running| until_answered(async || running.node.join(starting).await));
+        // The starting nodes are the first ones, so they already know each other when
+        // most of the others join.
+        let retries: Vec<_> = stream::iter(joins).buffered(JOIN_AT_ONCE).collect().await;
+        for retries in retries {
+            all_retries +=
+                retries.ok_or_else(|| io::Error::other("a node couldn't join the DHT"))?;
+        }
+    }
+    Ok(all_retries)
+}
+
+/// Each node announces a repo, at an address that isn't its own. Also returns how often
+/// one of them had to try again.
+async fn announce<T: Transport>(nodes: &[Running<T>]) -> io::Result<(Vec<Announced>, usize)> {
     let announce = nodes.iter().map(async |running| {
         let hex = blake3::Hash::from(rand::random::<[u8; 32]>()).to_string();
         let repo = RepoId::parse(&hex).ok_or(io::ErrorKind::InvalidData)?;
         // Nobody connects to it.
         let address = OnionAddress::from_public_key(rand::random());
-        if running.node.announce(repo, address).await == 0 {
-            return Err(io::Error::other("a node couldn't announce its repo"));
-        }
+        let retries = until_answered(async || running.node.announce(repo, address).await).await;
+        let retries =
+            retries.ok_or_else(|| io::Error::other("a node couldn't announce its repo"))?;
         let by = running.node.address;
-        Ok(Announced { repo, address, by })
+        Ok((Announced { repo, address, by }, retries))
     });
-    let repos = stream::iter(announce).buffered(JOIN_AT_ONCE);
-    repos.collect::<Vec<_>>().await.into_iter().collect()
+    let announced = stream::iter(announce).buffered(JOIN_AT_ONCE);
+    let announced: Vec<io::Result<_>> = announced.collect().await;
+    let mut repos = Vec::new();
+    let mut all_retries = 0;
+    for result in announced {
+        let (repo, retries) = result?;
+        repos.push(repo);
+        all_retries += retries;
+    }
+    Ok((repos, all_retries))
 }
 
 /// Random nodes look up random repos.

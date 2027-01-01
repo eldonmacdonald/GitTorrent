@@ -17,7 +17,7 @@ use gittorrent_core::chunks::PackId;
 use gittorrent_core::files::{create_private_dir, describe};
 use gittorrent_core::identity::Passphrase;
 use gittorrent_core::onion::OnionAddress;
-use gittorrent_core::records::{Genesis, Records, RepoId, State};
+use gittorrent_core::records::{Genesis, Patch, PatchId, Records, RepoId, State};
 use gittorrent_core::url::RepoUrl;
 use gittorrent_net::monitor::Activity;
 use gittorrent_net::swarm::{Piece, Progress, Summary};
@@ -52,9 +52,13 @@ pub enum Request {
     SignNewRepo(Genesis, State),
     /// Sign the next state of a repo.
     Sign(State),
-    /// Give a repo's newest state to those who share it, including the given peers, until
-    /// one of them has it.
-    Spread(RepoId, Vec<OnionAddress>),
+    /// Give a repo's newest state, or else this patch, to those who share the repo,
+    /// including the given peers, until one of them has it.
+    Spread(RepoId, Vec<OnionAddress>, Option<PatchId>),
+    /// Sign a patch.
+    SignPatch(Patch),
+    /// Get new patches from those who share a repo, including the given peers.
+    GetPatches(RepoId, Vec<OnionAddress>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,7 +76,7 @@ pub enum Answer {
     Signed(Vec<u8>),
     /// It can't sign without the passphrase.
     Locked,
-    /// Whether another node has the state too.
+    /// Whether another node has the state or patch too.
     Spread(bool),
 }
 
@@ -166,13 +170,24 @@ pub fn records(data_dir: &Path, url: RepoUrl) -> Result<(Records, Option<Doubt>)
     }
 }
 
-/// Gives the newest state of the repo at a URL to others who share it. Returns whether one
-/// of them has it. This waits until one does, or none can be reached.
-pub fn spread(data_dir: &Path, url: RepoUrl) -> Result<bool, Box<dyn Error>> {
-    match ask(data_dir, &Request::Spread(url.repo, url.peers))? {
+/// Gives the newest state of the repo at a URL, or else this patch, to others who share the
+/// repo. Returns whether one of them has it. This waits until one does, or none can be
+/// reached.
+pub fn spread(
+    data_dir: &Path,
+    url: RepoUrl,
+    patch: Option<PatchId>,
+) -> Result<bool, Box<dyn Error>> {
+    match ask(data_dir, &Request::Spread(url.repo, url.peers, patch))? {
         Answer::Spread(has_other) => Ok(has_other),
         answer => Err(unexpected(&answer)),
     }
+}
+
+/// Gets new patches for the repo at a URL from others who share it. If some are slow, the
+/// daemon goes on after this returns.
+pub fn get_patches(data_dir: &Path, url: RepoUrl) -> Result<(), Box<dyn Error>> {
+    ask_to_do(data_dir, &Request::GetPatches(url.repo, url.peers))
 }
 
 /// Asks the daemon what is going on. Returns `None` if it isn't running, instead
@@ -228,7 +243,16 @@ pub fn sign_new_repo(
 
 /// Does the same as `State::sign`, or returns `None` if the key is locked.
 pub fn sign(data_dir: &Path, state: &State) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-    match ask(data_dir, &Request::Sign(state.clone()))? {
+    ask_to_sign(data_dir, &Request::Sign(state.clone()))
+}
+
+/// Does the same as `Patch::sign`, or returns `None` if the key is locked.
+pub fn sign_patch(data_dir: &Path, patch: &Patch) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    ask_to_sign(data_dir, &Request::SignPatch(patch.clone()))
+}
+
+fn ask_to_sign(data_dir: &Path, request: &Request) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    match ask(data_dir, request)? {
         Answer::Signed(signed) => Ok(Some(signed)),
         Answer::Locked => Ok(None),
         answer => Err(unexpected(&answer)),

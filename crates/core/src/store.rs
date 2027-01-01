@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use crate::chunks::{CHUNK_SIZE, Manifest, PackId, read_chunk};
 use crate::files::{create_private_dir, describe, write_private};
 use crate::onion::OnionAddress;
-use crate::records::{Records, RepoId, State};
+use crate::records::{Patch, PatchId, Records, RepoId, State};
 
 const GENESIS_FILE: &str = "genesis";
 const MEMBERSHIP_FILE: &str = "membership";
@@ -33,6 +33,9 @@ const SEEN_FILE: &str = "seen";
 const REMOVED_PREFIX: &str = "removed-";
 /// Has two files for each pack, named after its ID.
 const PACKS_DIR: &str = "packs";
+/// Has a file with the signed record of each patch, named after the patch's ID. Their packs
+/// are here too, apart from the official ones. It is missing if there was no patch yet.
+const PATCHES_DIR: &str = "patches";
 
 pub struct Store {
     repos: PathBuf,
@@ -255,7 +258,7 @@ impl Store {
     /// Lists the repos whose removal was started but not finished.
     pub fn unfinished_removals(&self) -> io::Result<Vec<RepoId>> {
         let is_removed = |name: &str| RepoId::parse(name.strip_prefix(REMOVED_PREFIX)?);
-        self.list(is_removed)
+        list(&self.repos, is_removed)
     }
 
     /// Deletes what `start_removal` left, if there is anything.
@@ -356,23 +359,7 @@ impl Store {
     pub fn repos(&self) -> io::Result<Vec<RepoId>> {
         // Anything else is being removed, or is a temporary folder that a crash left
         // behind.
-        self.list(RepoId::parse)
-    }
-
-    /// Lists the repos whose folders have a name from which `parse` gets their ID.
-    fn list(&self, parse: impl Fn(&str) -> Option<RepoId>) -> io::Result<Vec<RepoId>> {
-        let describe = |e| describe(e, "can't read", &self.repos);
-        let entries = match fs::read_dir(&self.repos) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(describe(e)),
-        };
-        let mut repos = Vec::new();
-        for entry in entries {
-            let name = entry.map_err(describe)?.file_name();
-            repos.extend(name.to_str().and_then(&parse));
-        }
-        Ok(repos)
+        list(&self.repos, RepoId::parse)
     }
 
     /// Reads and checks a repo's state, or returns `None` if this node doesn't
@@ -412,7 +399,11 @@ impl Store {
     /// Reads and checks the manifest of a repo's pack, or returns `None` if this
     /// node doesn't have it.
     pub fn manifest(&self, repo: RepoId, pack: PackId) -> io::Result<Option<Manifest>> {
-        let path = manifest_path(&self.dir(repo).join(PACKS_DIR), pack);
+        self.manifest_in(PACKS_DIR, repo, pack)
+    }
+
+    fn manifest_in(&self, dir: &str, repo: RepoId, pack: PackId) -> io::Result<Option<Manifest>> {
+        let path = manifest_path(&self.dir(repo).join(dir), pack);
         let Some(bytes) = if_found(fs::read(&path), &path)? else {
             return Ok(None);
         };
@@ -426,7 +417,17 @@ impl Store {
     /// before it or this node doesn't have it. It isn't checked, because whoever
     /// gets it has to do that anyway.
     pub fn chunk(&self, repo: RepoId, pack: PackId, index: usize) -> io::Result<Option<Vec<u8>>> {
-        let path = pack_path(&self.dir(repo).join(PACKS_DIR), pack);
+        self.chunk_in(PACKS_DIR, repo, pack, index)
+    }
+
+    fn chunk_in(
+        &self,
+        dir: &str,
+        repo: RepoId,
+        pack: PackId,
+        index: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let path = pack_path(&self.dir(repo).join(dir), pack);
         let Some(mut file) = if_found(File::open(&path), &path)? else {
             return Ok(None);
         };
@@ -482,6 +483,60 @@ impl Store {
         Ok(true)
     }
 
+    /// Saves a patch with its pack, which must have been checked. `signed` is what
+    /// `Patch::sign` returned.
+    pub fn add_patch(
+        &self,
+        repo: RepoId,
+        signed: &[u8],
+        (manifest, pack): &mut (Manifest, File),
+    ) -> io::Result<PatchId> {
+        let patch = Patch::verify(signed, repo).filter(|patch| patch.pack == manifest.id());
+        let patch = patch.ok_or_else(|| io::Error::other("this isn't a valid patch"))?;
+        let dir = self.dir(repo).join(PATCHES_DIR);
+        let mut add = || {
+            // Otherwise the repo could be removed at the same time.
+            let _lock = self.lock(repo)?;
+            create_private_dir(&dir)?;
+            // Until the record is there, nobody asks for the pack.
+            save_pack(&dir, manifest, pack)?;
+            write_private(&dir.join(patch.id().to_string()), signed)
+        };
+        add().map_err(|e| describe(e, "can't save the patch in", &dir))?;
+        Ok(patch.id())
+    }
+
+    /// Lists the patches that this node has for a repo.
+    pub fn patches(&self, repo: RepoId) -> io::Result<Vec<PatchId>> {
+        // The other files are packs.
+        let mut patches = list(&self.dir(repo).join(PATCHES_DIR), PatchId::parse)?;
+        // The order on the disk could show something about this computer.
+        patches.sort_unstable();
+        Ok(patches)
+    }
+
+    /// Reads a patch's signed record, or returns `None` if this node doesn't have it. It
+    /// isn't checked, because whoever gets it has to do that anyway.
+    pub fn patch(&self, repo: RepoId, patch: PatchId) -> io::Result<Option<Vec<u8>>> {
+        let path = self.dir(repo).join(PATCHES_DIR).join(patch.to_string());
+        if_found(fs::read(&path), &path)
+    }
+
+    /// Like `manifest`, but for the pack of a patch.
+    pub fn patch_manifest(&self, repo: RepoId, pack: PackId) -> io::Result<Option<Manifest>> {
+        self.manifest_in(PATCHES_DIR, repo, pack)
+    }
+
+    /// Like `chunk`, but for the pack of a patch.
+    pub fn patch_chunk(
+        &self,
+        repo: RepoId,
+        pack: PackId,
+        index: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.chunk_in(PATCHES_DIR, repo, pack, index)
+    }
+
     /// The error for a repo whose files don't match its ID.
     pub fn damaged(&self, id: RepoId) -> io::Error {
         let dir = self.dir(id);
@@ -497,6 +552,20 @@ impl Store {
             format!("{} is damaged. {advice}", dir.display()),
         )
     }
+}
+
+/// Lists what is in the folder `dir` and has a name from which `parse` gets an ID.
+fn list<T>(dir: &Path, parse: impl Fn(&str) -> Option<T>) -> io::Result<Vec<T>> {
+    let describe = |e| describe(e, "can't read", dir);
+    let Some(entries) = if_found(fs::read_dir(dir), dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(describe)?.file_name();
+        ids.extend(name.to_str().and_then(&parse));
+    }
+    Ok(ids)
 }
 
 /// Writes one address on each line.
@@ -671,6 +740,86 @@ mod tests {
         assert!(store.add(state.repo, &newer, &mut packs, &[]).is_err());
         assert_eq!(store.records(state.repo).unwrap(), Some(records));
         assert_eq!(fs::read_dir(&store.repos).unwrap().count(), 1);
+    }
+
+    /// A signed patch of someone who isn't a maintainer, and its pack.
+    fn patch(repo: RepoId, contents: &[u8]) -> (Vec<u8>, (Manifest, File)) {
+        let bob = identity();
+        let manifest = Manifest::of(contents).unwrap();
+        let patch = Patch {
+            repo,
+            author: bob.public_key(),
+            random: [1; 32],
+            revision: 1,
+            nickname: "bob".to_owned(),
+            title: "Title".to_owned(),
+            day: 1,
+            base: vec!["a".repeat(40)],
+            head: "b".repeat(40),
+            pack: manifest.id(),
+        };
+        (patch.sign(&bob), (manifest, file(contents)))
+    }
+
+    #[test]
+    fn patches_are_kept_apart_from_what_is_official() {
+        let (_data_dir, store, state) = store_with_repo();
+        let repo = state.repo;
+        assert_eq!(store.patches(repo).unwrap(), []);
+        let mut ids = Vec::new();
+        for contents in [&PACK[..], b"two", b"three"] {
+            let (signed, mut pack) = patch(repo, contents);
+            let id = store.add_patch(repo, &signed, &mut pack).unwrap();
+            assert_eq!(store.patch(repo, id).unwrap(), Some(signed));
+            let pack = pack.0.id();
+            let manifest = store.patch_manifest(repo, pack).unwrap();
+            assert_eq!(manifest, Some(Manifest::of(contents).unwrap()));
+            let first = contents.chunks(CHUNK_SIZE).next().unwrap();
+            let chunk = |index| store.patch_chunk(repo, pack, index).unwrap();
+            assert_eq!(chunk(0).unwrap(), first);
+            assert_eq!(chunk(2), None);
+            // One of them happens to be the same as an official pack.
+            let official = store.manifest(repo, pack).unwrap();
+            assert_eq!(official.is_some(), pack == state.packs[0]);
+            ids.push(id);
+        }
+        // The order doesn't tell which one came first.
+        ids.sort_unstable();
+        assert_eq!(store.patches(repo).unwrap(), ids);
+        assert_eq!(store.state(repo).unwrap(), Some(state));
+        let other = PatchId::parse(&"0".repeat(64)).unwrap();
+        assert_eq!(store.patch(repo, other).unwrap(), None);
+
+        // Only the user can read them.
+        let dir = store.dir(repo).join(PATCHES_DIR);
+        for entry in fs::read_dir(dir).unwrap() {
+            let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        store.remove(repo).unwrap();
+        assert_eq!(store.patches(repo).unwrap(), []);
+    }
+
+    #[test]
+    fn a_patch_is_saved_only_with_its_own_repo_and_pack() {
+        let (_data_dir, store, state) = store_with_repo();
+        let other = add_repo_with(&store, b"other");
+        let (signed, mut pack) = patch(state.repo, b"one");
+        assert!(store.add_patch(other.repo, &signed, &mut pack).is_err());
+        let mut wrong = patch(state.repo, b"two").1;
+        assert!(store.add_patch(state.repo, &signed, &mut wrong).is_err());
+        let mut changed = signed.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(store.add_patch(state.repo, &changed, &mut pack).is_err());
+        for repo in [state.repo, other.repo] {
+            assert_eq!(store.patches(repo).unwrap(), []);
+            assert!(!store.dir(repo).join(PATCHES_DIR).exists());
+        }
+
+        // Nor for a repo that was removed in the meantime.
+        store.remove(state.repo).unwrap();
+        assert!(store.add_patch(state.repo, &signed, &mut pack).is_err());
+        assert!(!store.dir(state.repo).exists());
     }
 
     #[test]

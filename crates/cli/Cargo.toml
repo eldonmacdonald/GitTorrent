@@ -76,6 +76,10 @@ name = "parallel"
 required-features = ["test-transport"]
 
 [[test]]
+name = "patches"
+required-features = ["test-transport"]
+
+[[test]]
 name = "push"
 required-features = ["test-transport"]
 
